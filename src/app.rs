@@ -13,18 +13,21 @@ use bowu_core::icons::Icons;
 use bowu_core::theme::{self, Theme};
 use bowu_core::watch::Watcher;
 use bowu_ui::keys::Key;
-use bowu_ui::paint::{Apart, Painter, Pixels, Quad};
+use bowu_ui::paint::{Apart, Kind, Painter, Pixels, Quad};
 use bowu_ui::window::{Button, Cursor, Event, Program, Waker, Window};
 
+use crate::brush::{Ring, Strip, ease, slope};
 use crate::find::{self, Answer, Case, Offer};
-use crate::formats::{Facts, Kind};
+use crate::formats::{self, Facts};
 use crate::home::{self, Kept, No};
 use crate::install::{self, Doing, Job, News, Shown, Stop, Why};
+use crate::look::{Look, look};
 use crate::pacman::{self, Local, Plan, Trouble};
 use crate::pictures::{Got, Pictures, Want};
 use crate::read::{self, Said};
 use crate::stage::{self, Now, Stage};
 use crate::versions;
+use crate::view::{self, FACE, LARGE};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act { /** The coloured button. */ Main, /** 取消 or 关闭. */ Leave, /** What's there already, although it isn't whole. */ Open, Again, Log, /** Takes an AppImage's icon to the folder. */ Carry, /** Starts it where it is. */ Run, Remove, /** Opens a row, or closes it. */ Row(usize) }
@@ -58,7 +61,8 @@ pub struct App {
     pub page: Page, pub facts: Option<Facts>, /** What the menu calls it. */ pub called: Option<String>, pub face: Option<PathBuf>, /** Its icon's name, once it's installed. */ mark: Option<String>, /** All of the file has been read. */ pub whole: bool, /** Whether to go on waiting for the package's own icon. */ patient: bool,
     pub locals: Option<Vec<Local>>, sum: Option<Option<String>>, pub plan: Option<Result<Plan, Trouble>>, pub sign: Option<Sign>,
     case: Option<Arc<Case>>, /** What was offered, for trying again. */ offer: Option<Box<Offer>>, /** The menu entry of what's installed, but not whole. It may be so on purpose. */ pub old: Option<PathBuf>, /** Why the package itself can't be installed. */ hurdle: Option<Trouble>, /** What comes with it. */ pub needs: Vec<String>, /** The password is being asked for. */ pub asking: bool, job: Running,
-    /** How high the window is by itself. */ pub tall: f32, /** The text under the head, and how many lines it takes. */ pub measured: Option<(String, f32)>, /** Something else is there than before. */ turn: bool, /** What was, and since when it's giving way. */ last: Option<(crate::view::El, Instant)>, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, pub down: Option<Act>, tree: Option<crate::view::El>, mouse: Option<(f32, f32)>, family: String,
+    /** When it began with what it does. */ pub since: Instant, made: Made, motion: Option<Motion>, /** The picture of that, for this frame. */ pub moving: Option<Rc<Pixels>>, /** What pacman or makepkg said last. */ pub lines: Vec<String>, /** How many there were by then. */ heard: u64, /** When the last ones came, and whether the newest is still on its way up. */ came_up: (Instant, bool),
+    /** The text under the head, and how many lines it takes. */ pub measured: Option<(String, f32)>, /** Something else is there than before. */ turn: bool, /** What was, since when it's giving way, and whether that comes first. */ last: Option<(view::El, Instant, bool)>, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, pub down: Option<Act>, tree: Option<view::El>, mouse: Option<(f32, f32)>, family: String,
 }
 
 /// What's being installed, and what people call it. It goes on when the window doesn't.
@@ -67,22 +71,41 @@ pub type Running = Arc<Mutex<Option<(Arc<Stop>, std::thread::JoinHandle<News>, S
 /// So long an icon may take before another one stands in for it.
 const PATIENCE: Duration = Duration::from_millis(600);
 /// So long after the start the window opens, whatever is still missing. For icons alone it doesn't wait as long.
-const LATEST: Duration = Duration::from_millis(400);
+pub const LATEST: Duration = Duration::from_millis(400);
 const ICONS: Duration = Duration::from_millis(200);
-/// How long a page takes to give way to the next.
-const FADE: Duration = Duration::from_millis(150);
+/// How long a page takes to give way to the next, and how long that waits if there's too much of both.
+const FADE: f32 = 0.25;
+const LATER: f32 = 0.22;
+/// A line's way up into its place.
+const RISE: Duration = Duration::from_millis(250);
+/// How often what others say is looked at.
+const OFTEN: Duration = Duration::from_millis(100);
+/// About sixty pictures a second, however many the screen could show.
+const TICK: Duration = Duration::from_millis(14);
+const EASE: [f32; 4] = [0.25, 0.1, 0.25, 1.0];
+
+/// Something in the window that moves for as long as it takes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Moves { /** Packages passing by. */ Strip, /** What's being installed, and how much of that is done. */ Ring(What, f32) }
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum What { Package, /** What an AppImage can't start without. */ Tool, Image }
+struct Motion { what: Option<What>, since: Instant, /** How far the ring is filled, and when that was. */ part: f32, at: Instant }
+/// Pictures made here, by what they are and their size. They're kept until the colours change.
+#[derive(Default)]
+struct Made { kept: RefCell<HashMap<(u8, u32), (Rc<Pixels>, u32)>>, count: Cell<u32>, ring: Option<Ring>, strip: Option<Strip> }
+/// Their numbers begin here. Those of files begin at 0.
+const OWN: u32 = 1 << 24;
+impl Made { fn next(&self) -> u32 { self.count.set((self.count.get() + 1) % OWN); OWN + self.count.get() } }
 
 impl App {
-    pub fn new(theme: Theme, pics: Pictures, w: &mut Window, path: PathBuf, (from, to): (mpsc::Receiver<Msg>, mpsc::Sender<Msg>), file: Option<(File, install::Stamp)>, job: Running, began: Instant) -> Self {
-        w.wake_after(LATEST.saturating_sub(began.elapsed()));
-        let waker = w.waker();
+    pub fn new(theme: Theme, pics: Pictures, waker: Waker, path: PathBuf, (from, to): (mpsc::Receiver<Msg>, mpsc::Sender<Msg>), file: Option<(File, install::Stamp)>, job: Running, began: Instant) -> Self {
         // What was sent before there was one.
         waker.wake();
         let file_name = crate::formats::clean(&path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
         let stage = stage::is_for(&file_name, file.as_ref().map(|f| &f.0)).then(Stage::new);
         App {
             stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, bad: HashSet::new(), began, waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
-            locals: None, sum: None, plan: None, sign: None, case: None, offer: None, old: None, hurdle: None, needs: vec![], asking: false, job, tall: 0.0, measured: None, turn: false, last: None, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, tree: None, mouse: None, family: String::new(),
+            locals: None, sum: None, plan: None, sign: None, case: None, offer: None, old: None, hurdle: None, needs: vec![], asking: false, job, since: began, made: Made::default(), motion: None, moving: None, lines: vec![], heard: 0, came_up: (began, false), measured: None, turn: false, last: None, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, tree: None, mouse: None, family: String::new(),
         }
     }
     /// Does something on another thread, and has what comes of it sent here.
@@ -90,9 +113,8 @@ impl App {
 
     fn take(&mut self, m: Msg, w: &mut Window) {
         let new = matches!(m, Msg::Locals(_) | Msg::Plan(_) | Msg::Said(Said::Facts(_)));
-        let kind = std::mem::discriminant::<Doing>;
         // How far something is changes all the time.
-        self.turn |= !matches!((&m, &self.page), (Msg::News(News::Now(d, ..)), Page::Work { doing: Some(o), .. }) if kind(d) == kind(o));
+        self.turn |= !matches!((&m, &self.page), (Msg::News(News::Now(d, ..)), Page::Work { doing: Some(o), .. }) if same(d, o));
         match m {
             Msg::Bad(s) if self.stage.is_some() => self.stage_bad(s),
             Msg::Bad(s) => self.page = Page::Bad(s.into()),
@@ -113,7 +135,7 @@ impl App {
             }
             Msg::Said(Said::Broken) => {
                 // One that only its icon can't be read from is still good enough to search for.
-                if self.facts.as_ref().is_none_or(|f| f.kind == Kind::Arch) { self.stop(); self.page = Page::Bad("安装包已损坏".into()); }
+                if self.facts.as_ref().is_none_or(|f| f.kind == formats::Kind::Arch) { self.stop(); self.page = Page::Bad("安装包已损坏".into()); }
             }
             Msg::Said(Said::Other) if [".deb", ".rpm"].iter().any(|e| self.file_name.to_ascii_lowercase().ends_with(e)) => { self.stage = None; self.page = Page::Bad("安装包已损坏".into()); }
             Msg::Said(Said::Other) => { self.stage = None; if pass_on(&self.path) { w.close(); } else { self.page = Page::Bad("不是安装包".into()); } }
@@ -134,18 +156,18 @@ impl App {
                 if t == self.theme { return; }
                 if t.icon_theme != self.theme.icon_theme { self.icons = Icons::new(&t.icon_theme); self.shown.borrow_mut().clear(); }
                 (self.theme, self.measured) = (t, None);
-                if let Some(s) = &mut self.stage { s.forget(); }
+                self.made.kept.borrow_mut().clear();
             }
         }
         if new { self.learn(); }
-        self.at = self.at.filter(|a| crate::view::stops(self).contains(a));
+        self.at = self.at.filter(|a| view::stops(self).contains(a));
     }
 
     /// Once it's known what the file is and what's installed.
     fn go_on(&mut self) {
         let (Some(f), Some(l)) = (&self.facts, &self.locals) else { return };
         if !matches!(self.page, Page::Reading) { return; }
-        if f.kind != Kind::Arch { let (f, l) = (f.clone(), l.clone()); return self.spawn(move || { let (c, a) = find::begin(&f, &l); Msg::Case(c, a) }); }
+        if f.kind != formats::Kind::Arch { let (f, l) = (f.clone(), l.clone()); return self.spawn(move || { let (c, a) = find::begin(&f, &l); Msg::Case(c, a) }); }
         if !pacman::runs_here(&f.arch) { self.page = Page::Bad("不适用于这台电脑".into()); return; }
         self.page = Page::Ask;
         let Some((file, _)) = &self.file else { return };
@@ -184,8 +206,8 @@ impl App {
     }
     /// What follows for a package from it and what's installed. That's asked for in every frame, and takes far too long for one.
     fn learn(&mut self) {
-        if self.facts.as_ref().is_none_or(|f| f.kind != Kind::Arch) || self.locals.is_none() { return; }
-        (self.hurdle, self.needs) = (self.trouble(), crate::view::needs(self));
+        if self.facts.as_ref().is_none_or(|f| f.kind != formats::Kind::Arch) || self.locals.is_none() { return; }
+        (self.hurdle, self.needs) = (self.trouble(), view::needs(self));
     }
     fn trouble(&self) -> Option<Trouble> {
         let f = self.facts.as_ref()?;
@@ -236,13 +258,25 @@ impl App {
     fn news(&mut self, n: News) {
         let over = is_last(&n);
         match n {
-            News::Begun => { self.asking = false; self.open = None; self.page = Page::Work { doing: None, part: 0.0, safe: true }; }
-            News::Now(d, p, s) => if let Page::Work { doing, part, safe } = &mut self.page { *doing = Some(d); *part = part.max(p); *safe = s; },
+            News::Begun => { self.asking = false; self.open = None; self.begun(); self.page = Page::Work { doing: None, part: 0.0, safe: true }; }
+            News::Now(d, p, s) => if let Page::Work { doing, part, safe } = &mut self.page { if !doing.as_ref().is_some_and(|o| same(o, &d)) { self.since = Instant::now(); } *doing = Some(d); *part = part.max(p); *safe = s; },
             News::Done(v, bad) => { let n = self.offer.as_ref().map(|o| o.name.clone()).or(self.facts.as_ref().map(|f| f.name.clone())).unwrap_or_default(); self.done(&n, v, bad); }
             News::Back => self.ask_again(),
-            News::Failed(y) => { self.asking = false; self.page = if y == Why::Pacman(Trouble::Left) { Page::Left } else { Page::Failed(y) }; }
+            News::Failed(y) => { self.asking = false; self.hear(); self.page = if y == Why::Pacman(Trouble::Left) { Page::Left } else { Page::Failed(y) }; }
         }
         if over { self.joined(); }
+    }
+    /// The job goes on after the password.
+    pub fn begun(&mut self) { self.lines.clear(); self.since = Instant::now(); }
+    /// The last lines, if there are new ones. One that nothing came before for a while moves up into its place.
+    pub fn hear(&mut self) {
+        let Some(v) = install::lines(&mut self.heard) else { return };
+        if v != self.lines { self.came_up = (Instant::now(), self.came_up.0.elapsed() > RISE); self.lines = v; }
+    }
+    /// How far below its place the newest line still is, and how much of it shows.
+    pub fn rise(&self) -> (f32, f32) {
+        let t = if self.came_up.1 && self.motion.is_some() { ease(EASE, self.came_up.0.elapsed().as_secs_f32() / RISE.as_secs_f32()) } else { 1.0 };
+        (8.0 * (1.0 - t), t)
     }
     fn ask_again(&mut self) { self.asking = false; self.page = match &self.offer { Some(o) => Page::Match(o.clone()), None => Page::Ask }; }
     fn done(&mut self, name: &str, version: String, bad: bool) {
@@ -264,14 +298,13 @@ impl App {
             Act::Open => if let Some(p) = &self.old { launch(p); w.close(); },
             Act::Leave => if let Page::Work { safe, .. } = &self.page { if *safe { self.stop(); } } else { self.stop(); w.close(); },
             Act::Again => match &self.page { Page::Offline(_) => self.search(), p => { let left = matches!(p, Page::Left); self.ask_again(); self.locals = Some(pacman::locals()); self.learn(); self.install(left); } },
-            // Its folder, if nothing opens texts.
-            Act::Log => { std::thread::spawn(|| { let l = install::log_file(); if !std::process::Command::new("gio").arg("open").arg(&l).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) && let Some(d) = l.parent() { bowu_core::apps::open(&[d.to_owned()]).ok(); } }); }
+            Act::Log => view::log(),
             Act::Row(i) => { self.open = if self.open == Some(i) { None } else { Some(i) }; self.scroll = 0.0; }
             Act::Carry | Act::Run | Act::Remove => {}
         }
     }
     fn key(&mut self, k: Key, w: &mut Window) {
-        let stops = crate::view::stops(self);
+        let stops = view::stops(self);
         match k {
             // Nothing else while it's in somebody's hand.
             _ if self.stage_is_held() => if k == Key::Escape { self.stage_up(w, false); },
@@ -296,11 +329,44 @@ impl App {
     /// What a press there would do.
     fn under(&self, x: f32, y: f32) -> Option<Act> { self.tree.as_ref()?.hit(x, y, &|e| e.action.is_some())?.action }
     fn fit(&mut self, p: &mut Painter, w: &mut Window) {
-        self.measured = crate::view::measure(self, p, self.scale.get());
-        let (wide, tall) = crate::view::size(self);
-        // The pages take turns in one place, so it never shrinks once somebody has seen it.
-        self.tall = if w.is_early() { tall } else { self.tall.max(tall) };
-        w.resize(wide.round() as i32, self.tall.round() as i32);
+        self.measured = view::measure(self, p, self.scale.get());
+        let (wide, high) = view::size(self);
+        w.resize(wide.round() as i32, high.round() as i32);
+    }
+    /// One of our own pictures, made if it isn't there. `f` gets its number, and may give something back that goes with it.
+    pub fn made(&self, kind: u8, px: u32, f: impl FnOnce(u32) -> (Rc<Pixels>, u32)) -> (Rc<Pixels>, u32) { self.made.kept.borrow_mut().entry((kind, px)).or_insert_with(|| f(self.made.next())).clone() }
+    fn moves(&self) -> Option<Moves> {
+        match (&self.stage, &self.page) { (Some(s), _) => s.moves(), (_, Page::Work { part, .. }) => Some(Moves::Ring(What::Package, *part)), (_, Page::Search) => Some(Moves::Strip), _ => None }
+    }
+    /// Makes the picture that moves as it is now, and sees to it that the next one comes.
+    fn move_on(&mut self, l: &Look, w: &mut Window) {
+        // What's fading away goes on for so long.
+        let Some(m) = self.moves().or(self.last.as_ref().filter(|l| l.2).map(|_| Moves::Strip)) else { (self.motion, self.moving) = (None, None); return };
+        let (now, what) = (Instant::now(), match m { Moves::Strip => None, Moves::Ring(w, _) => Some(w) });
+        let o = self.motion.take().filter(|o| o.what == what).unwrap_or(Motion { what, since: now, part: 0.0, at: now });
+        let (t, q) = (now.duration_since(o.since).as_secs_f32(), self.scale.get() * view::grown(self));
+        let mut part = o.part;
+        let (p, next) = match m {
+            Moves::Strip => {
+                let s = self.made.strip.take().filter(|s| s.is_for(q)).unwrap_or_else(|| Strip::new(q, view::SIZE.0));
+                let draw = |id| s.draw(id, t, l.faint, l.ring, l.glass);
+                let r = match Strip::rests(t) { Some(r) => (self.made(4, q.to_bits(), |id| (draw(id), 0)).0, Duration::from_secs_f32(r + 0.002)), None => (draw(self.made.next()), TICK) };
+                self.made.strip = Some(s);
+                r
+            }
+            Moves::Ring(w, to) => {
+                if w != What::Image && now.duration_since(self.came_up.0) >= OFTEN { self.hear(); }
+                // Never quite empty, for the light to have a place, and never full, as then it would be done. It gets there bit by bit, and never back.
+                part += (to.clamp(0.04, 0.98) - part).max(0.0) * (1.0 - (-now.duration_since(o.at).as_secs_f32() / 0.15).exp());
+                let side = (view::RING * q).round() as u32;
+                let r = self.made.ring.take().filter(|r| r.is_for(side)).unwrap_or_else(|| Ring::new(side));
+                let p = r.draw(self.made.next(), part, Some(t), l.ring, l.soft);
+                self.made.ring = Some(r);
+                (p, TICK)
+            }
+        };
+        (self.motion, self.moving) = (Some(Motion { part, at: now, ..o }), Some(p));
+        w.redraw_briefly_in(next);
     }
 
     /// An icon `size` points wide, once it's there.
@@ -317,6 +383,8 @@ impl App {
         None
     }
     pub fn is_good(&self, f: &PathBuf) -> bool { !self.bad.contains(f) }
+    /// The icon of whatever the window is for.
+    pub fn own_face(&self, size: f32) -> Option<Rc<Pixels>> { if self.stage.is_some() { self.stage_icon(size) } else { self.face(size) } }
     pub fn icon(&self, names: &[&str], size: f32) -> Option<Rc<Pixels>> { self.picture(self.icons.find(names, size, (size * self.scale.get()).round() as u32)?, size) }
     /// The program's own icon. The theme's version of it looks like everything else, so that comes first.
     pub fn face(&self, size: f32) -> Option<Rc<Pixels>> {
@@ -403,7 +471,7 @@ impl Program for App {
     fn event(&mut self, e: Event, w: &mut Window) {
         match e {
             Event::Wake => while let Ok(m) = self.from.try_recv() { self.take(m, w); },
-            Event::Timer => { let t = self.began.elapsed(); if t >= PATIENCE { (self.patient, self.turn) = (false, true); } else if !w.is_early() { w.wake_after(PATIENCE - t); } }
+            Event::Timer => { let t = self.began.elapsed(); if t >= PATIENCE { self.turn |= std::mem::take(&mut self.patient); } else if !w.is_early() { w.wake_after(PATIENCE - t); } }
             Event::Close => { self.stop(); w.close(); }
             Event::Key(k) => self.key(k, w),
             Event::Motion(x, y) => {
@@ -432,8 +500,9 @@ impl Program for App {
         self.scale.set(w.scale());
         self.fit(p, w);
         // Asks for the pictures.
-        if self.stage.is_some() { self.stage_ask(); } else { crate::view::view(self); }
-        let bare = self.came < self.asked.borrow().len() || self.stage.is_some() && !self.stage_has_icon() || matches!(self.page, Page::Ask | Page::Done { .. }) && !self.whole && self.face(crate::view::FACE).is_none();
+        if self.stage.is_some() { self.stage_ask(); } else { view::view(self, &look(&self.theme)); }
+        let face = view::grown(self) * if matches!(self.page, Page::Done { .. }) { LARGE } else { FACE };
+        let bare = self.came < self.asked.borrow().len() || self.stage.is_some() && !self.stage_has_icon() || matches!(self.page, Page::Ask | Page::Done { .. }) && !self.whole && self.face(face).is_none();
         if bare && t < ICONS { w.wake_after(ICONS - t); return false; }
         w.wake_after(PATIENCE.saturating_sub(t));
         self.spawn(|| { theme::refresh_interface(); Msg::Interface });
@@ -457,25 +526,46 @@ impl Program for App {
         self.scale.set(k);
         if self.family != self.theme.font { if !self.family.is_empty() { p.fonts = bowu_ui::font::Fonts::new(&self.theme.font); p.forget(); } self.family = self.theme.font.clone(); }
         self.fit(p, w);
+        if self.stage.is_some() { self.stage_step(); }
+        let l = look(&self.theme);
+        self.move_on(&l, w);
+        // It stays in the middle of a window that somebody else made larger.
+        let (wide, high) = view::size(self);
+        self.origin = [((size.0 / k - wide) / 2.0).max(0.0).round(), ((size.1 / k - high) / 2.0).max(0.0).round()];
+        put(p, &self.made(0, 0, |id| (slope(id, l.a, l.b), 0)).0, [0.0, 0.0, size.0, size.1], 1.0);
         if self.stage.is_some() {
-            let t = self.stage_draw(p, w, size, k);
+            let t = self.stage_draw(p, w, &l, k);
             if let Some((x, y)) = self.mouse && !self.stage_is_held() { self.hot = t.hit(x, y, &|e| e.action.is_some()).map_or(String::new(), |e| e.key.clone()); }
             self.tree = Some(t);
             return;
         }
-        let mut t = crate::view::view(self);
-        t.layout(p, k, [0.0, 0.0, size.0 / k, size.1 / k]);
-        if let Some(e) = t.find(&|e| e.key == "open") { self.scroll = e.scroll.unwrap_or(0.0); }
-        if std::mem::take(&mut self.turn) && self.last.is_none() { self.last = self.tree.take().filter(|o| o.rect == t.rect).map(|o| (o, Instant::now())); }
+        let place = [self.origin[0], self.origin[1], wide, high];
+        let strip = |t: &view::El| t.find(&|e| e.key == "strip").is_some();
         // Its first step comes at once.
-        let part = |since: Instant| (since.elapsed() + Duration::from_millis(16)).as_secs_f32() / FADE.as_secs_f32();
-        self.last.take_if(|l| part(l.1) >= 1.0 || l.0.rect != t.rect);
-        if let Some((o, _)) = &self.last { o.paint(p, k, "", false); }
+        let part = |since: Instant, late: f32| ease(EASE, (since.elapsed().as_secs_f32() + 0.016 - late) / FADE);
+        let late = |l: &(view::El, Instant, bool)| if l.2 { LATER } else { 0.0 };
+        self.last.take_if(|l| part(l.1, late(l)) >= 1.0 || l.0.rect != place);
+        // A page that's still on its way is let in before the next one takes its place.
+        let held = if self.turn && self.last.is_some() { self.tree.take().filter(|o| o.rect == place) } else { None };
+        let t = match held {
+            Some(mut t) => { if let Some(m) = &self.moving { renew(&mut t, m); } t }
+            None => {
+                let mut t = view::view(self, &l);
+                t.layout(p, k, place);
+                if let Some(e) = t.find(&|e| e.key == "open") { self.scroll = e.scroll.unwrap_or(0.0); }
+                if std::mem::take(&mut self.turn) && self.last.is_none() { self.last = self.tree.take().filter(|o| o.rect == t.rect).map(|o| { let first = strip(&o) && !strip(&t); (o, Instant::now(), first) }); }
+                t
+            }
+        };
+        let ground = std::mem::take(&mut p.quads);
+        if let (Some((o, _, true)), Some(m)) = (&mut self.last, &self.moving) { renew(o, m); }
+        if let Some((o, ..)) = &self.last { o.paint(p, k, "", false); }
         let old = std::mem::take(&mut p.quads);
         t.paint(p, k, &self.hot, self.down.is_some());
-        if let Some((_, since)) = &self.last {
-            if old == p.quads { self.last = None; } else { p.quads = mix(&old, &p.quads, part(*since).min(1.0)); w.redraw_briefly(); }
+        if let Some(l) = &self.last {
+            if old == p.quads { self.last = None; } else { p.quads = mix(&old, &p.quads, 1.0 - part(l.1, 0.0), part(l.1, late(l))); w.redraw_briefly(); }
         }
+        p.quads.splice(0..0, ground);
         // Something else may be under the pointer now.
         if let Some((x, y)) = self.mouse { self.hot = t.hit(x, y, &|e| e.action.is_some()).map_or(String::new(), |e| e.key.clone()); }
         self.tree = Some(t);
@@ -484,30 +574,48 @@ impl Program for App {
 
 fn is_last(n: &News) -> bool { matches!(n, News::Done(..) | News::Back | News::Failed(_)) }
 
-/// Between two pages: what only one of them has fades, and what both have stays as it is.
-fn mix(old: &[Quad], new: &[Quad], part: f32) -> Vec<Quad> {
+/// Whether it's the same it's doing, only further.
+pub fn same(a: &Doing, b: &Doing) -> bool { std::mem::discriminant(a) == std::mem::discriminant(b) }
+
+/// The packages go on passing by on a page that's fading.
+fn renew(e: &mut view::El, now: &Rc<Pixels>) {
+    if e.key == "strip" && let Some(p) = &mut e.pic && p.0.w == now.w { p.0 = now.clone(); }
+    for k in &mut e.kids { renew(k, now); }
+}
+
+/// A picture just there.
+pub fn put(p: &mut Painter, i: &Rc<Pixels>, rect: [f32; 4], shown: f32) {
+    if !p.apart.iter().any(|a| a.id == i.id) { p.apart.push(i.clone()); }
+    p.push(Quad { rect, clip: [0.0; 4], uv: [0.0, 0.0, i.w as f32, i.h as f32], color: [255, 255, 255, (shown.clamp(0.0, 1.0) * 255.0).round() as u8], radius: 0.0, line: 0.0, kind: Kind::Apart, apart: i.id });
+}
+
+/// Between two pages: what only one of them has fades, `gone` and `come` being how much of it shows. What both have stays as it is, also if it moves.
+fn mix(old: &[Quad], new: &[Quad], gone: f32, come: f32) -> Vec<Quad> {
     let at = |q: &Quad, k: f32| { let mut q = *q; q.color[3] = (f32::from(q.color[3]) * k).round() as u8; q };
+    let same = |a: &Quad, b: &Quad| a == b || a.kind == Kind::Apart && b.kind == Kind::Apart && a.apart.min(b.apart) >= OWN && a.rect == b.rect;
     let (mut out, mut i) = (Vec::with_capacity(old.len() + new.len()), 0);
     for q in new {
-        let Some(n) = old[i..].iter().position(|o| o == q) else { out.push(at(q, part)); continue };
-        out.extend(old[i..i + n].iter().map(|q| at(q, 1.0 - part)));
+        let Some(n) = old[i..].iter().position(|o| same(o, q)) else { out.push(at(q, come)); continue };
+        out.extend(old[i..i + n].iter().map(|q| at(q, gone)));
         out.push(*q);
         i += n + 1;
     }
-    out.extend(old[i..].iter().map(|q| at(q, 1.0 - part)));
+    out.extend(old[i..].iter().map(|q| at(q, gone)));
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bowu_ui::paint::Kind;
     #[test]
     fn between_two_pages() {
         let q = |x: f32, a: u8| Quad { rect: [x, 0.0, 9.0, 9.0], clip: [0.0; 4], uv: [0.0; 4], color: [1, 2, 3, a], radius: 0.0, line: 0.0, kind: Kind::Rect, apart: 0 };
         let (old, new) = ([q(0.0, 255), q(1.0, 200), q(9.0, 255)], [q(0.0, 255), q(2.0, 100), q(9.0, 255), q(3.0, 100)]);
-        assert_eq!(mix(&old, &new, 0.25), [q(0.0, 255), q(2.0, 25), q(1.0, 150), q(9.0, 255), q(3.0, 25)]);
-        assert_eq!(mix(&new, &new, 0.5), new);
+        assert_eq!(mix(&old, &new, 0.75, 0.25), [q(0.0, 255), q(2.0, 25), q(1.0, 150), q(9.0, 255), q(3.0, 25)]);
+        assert_eq!(mix(&new, &new, 0.5, 0.5), new);
+        // One that moves is another picture every time.
+        let m = |n: u32, x: f32| Quad { kind: Kind::Apart, apart: n, ..q(x, 255) };
+        assert_eq!(mix(&[m(OWN + 1, 0.0), m(3, 5.0)], &[m(OWN + 2, 0.0), m(4, 5.0)], 0.0, 0.5), [m(OWN + 2, 0.0), Quad { color: [1, 2, 3, 128], ..m(4, 5.0) }, Quad { color: [1, 2, 3, 0], ..m(3, 5.0) }]);
     }
     #[test]
     fn whose_signature() {

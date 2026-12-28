@@ -225,7 +225,7 @@ write_srcinfo_content 2>/dev/null
 "#;
 
 /// How far it is.
-pub enum Step { /** Bytes, all of them if known, and bytes a second. */ Load(u64, Option<u64>, u64), Build }
+pub enum Step { /** A file, and where it's from. */ From(String, String), /** Bytes, all of them if known, and bytes a second. */ Load(u64, Option<u64>, u64), Build }
 #[derive(Debug)]
 pub struct Built { pub file: PathBuf, pub name: String, pub version: String }
 
@@ -241,7 +241,7 @@ pub fn build(r: &Recipe, allowed: &Allowed, p: &Progress, tell: &(dyn Fn(Step) +
     let asks = r.wants_browser();
     let whole: Mutex<(u64, Vec<Option<u64>>)> = Mutex::new((0, vec![None; far.len()]));
     for (n, (name, url)) in far.iter().enumerate() {
-        log(&format!("==> {url}"));
+        tell(Step::From(name.clone(), url.clone()));
         let (to, head) = (d.join("from").join(name), d.join("head"));
         let (began, last) = (Instant::now(), Mutex::new((Instant::now(), 0u64, 0u64)));
         let tick = |_| {

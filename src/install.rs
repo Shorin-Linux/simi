@@ -6,7 +6,8 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use bowu_core::ops::Progress;
@@ -74,15 +75,45 @@ fn free_log(d: &std::path::Path) -> Option<(File, PathBuf)> {
     }
     own
 }
+/// What pacman and makepkg have said last, as it came, and how many lines it's been. That's all the window ever has of it.
+static SAID: Mutex<(u64, VecDeque<String>)> = Mutex::new((0, VecDeque::new()));
+static TONGUE: OnceLock<crate::tongue::Tongue> = OnceLock::new();
+/// How many lines the window shows, and how long they are at most.
+const LINES: usize = 3;
+const LONG: usize = 200;
+/// The last lines in the user's language, if there are others than after `seen`.
+pub fn lines(seen: &mut u64) -> Option<Vec<String>> {
+    let v: Vec<String> = { let s = SAID.lock().ok()?; if s.0 == *seen { return None; } *seen = s.0; s.1.iter().cloned().collect() };
+    let mut v: Vec<String> = v.iter().map(|l| crate::tongue::bare(l)).filter(|l| !l.trim().is_empty()).map(|l| TONGUE.get().map_or(l.clone(), |t| t.say(&l)).chars().take(LONG).collect()).collect();
+    v.drain(..v.len().saturating_sub(LINES));
+    Some(v)
+}
+
 struct Log;
 impl Log {
     fn new() -> Self {
+        // It takes a moment, and the window hasn't got one.
+        TONGUE.get_or_init(|| crate::tongue::Tongue::new(&crate::formats::lang()));
+        if let Ok(mut s) = SAID.lock() { s.0 += 1; s.1.clear(); }
         let mut l = LOG.lock().unwrap();
         if l.is_none() { *l = free_log(&logs()); }
         if let Some((f, _)) = &*l { f.set_len(0).ok(); }
         Log
     }
-    fn add(&self, l: &str) { if let Ok(mut f) = LOG.lock() && let Some((f, _)) = &mut *f { writeln!(f, "{l}").ok(); } }
+    /// Something pacman or makepkg says.
+    fn add(&self, l: &str) {
+        self.note(l);
+        let Ok(mut s) = SAID.lock() else { return };
+        // Questions are answered already, and nobody is to think it waits for them.
+        for l in l.lines().filter(|l| !l.trim().is_empty() && !l.trim_end().ends_with("[Y/n]") && !l.trim_end().ends_with("[y/N]")) {
+            s.0 += 1;
+            // Some may turn out to be nothing but colours.
+            if s.1.len() >= LINES * 2 { s.1.pop_front(); }
+            s.1.push_back(l.chars().take(4096).collect());
+        }
+    }
+    /// Only for the file.
+    fn note(&self, l: &str) { if let Ok(mut f) = LOG.lock() && let Some((f, _)) = &mut *f { writeln!(f, "{l}").ok(); } }
 }
 
 /// `left`: the user wants to go on although the last time was cut off. What comes of it is also what the thread returns, for when the window's gone.
@@ -91,7 +122,7 @@ pub fn start(job: Job, left: bool, stop: Arc<Stop>, tell: impl Fn(News) + Send +
         let log = Log::new();
         let r = run(&job, left, &stop, &log, &tell);
         *stop.to.lock().unwrap() = None;
-        let n = match r { Ok((v, bad)) => News::Done(v, bad), Err(End::Back) => News::Back, Err(End::Why(w)) => { log.add(&format!("==> {w:?}")); News::Failed(w) } };
+        let n = match r { Ok((v, bad)) => News::Done(v, bad), Err(End::Back) => News::Back, Err(End::Why(w)) => { log.note(&format!("==> {w:?}")); News::Failed(w) } };
         tell(n.clone());
         n
     })
@@ -128,7 +159,7 @@ fn run(job: &Job, left: bool, stop: &Stop, log: &Log, tell: &(dyn Fn(News) + Syn
                 let part = Mutex::new(at);
                 let b = aur::build(r, &o.allowed(), &stop.now, &|s| {
                     let mut p = part.lock().unwrap();
-                    let d = match s { aur::Step::Load(n, all, v) => { *p = p.max(all.map_or(at, |a| along((at, at + each * 0.7), n as f32 / a.max(1) as f32))); Doing::Load(n, all, v) } aur::Step::Build => { *p = at + each * 0.75; Doing::Build } };
+                    let d = match s { aur::Step::From(name, url) => { log.note(&format!("==> {url}")); return log.add(&format!("  -> Downloading {name}...")); } aur::Step::Load(n, all, v) => { *p = p.max(all.map_or(at, |a| along((at, at + each * 0.7), n as f32 / a.max(1) as f32))); Doing::Load(n, all, v) } aur::Step::Build => { *p = at + each * 0.75; Doing::Build } };
                     tell(News::Now(d, *p, true));
                 }, &|l| log.add(l));
                 built.push(b.map_err(|t| if stop.is_on() { End::Back } else { End::Why(match t { Trouble::Other(_) => Why::Build, t => Why::Pacman(t) }) })?);
@@ -173,7 +204,7 @@ impl<'a> Root<'a> {
             err.read_to_string(&mut e).ok();
             stop.asking.store(0, Relaxed);
             let code = c.wait().ok().and_then(|s| s.code());
-            log.add(&e);
+            log.note(&e);
             return Err(if e.contains("No authentication agent") || e.contains("No session for") { End::Why(Why::NoAgent) }
                 // Refused or closed. The one that asked has said so already.
                 else if code == Some(126) || e.contains("Not authorized") || e.contains("dismissed") || stop.is_on() { End::Back }
@@ -206,7 +237,7 @@ impl<'a> Root<'a> {
         self.wait([spans[1], spans[2]], plan.len())
     }
     fn send(&mut self, head: &str, files: &[Sent], span: Span) -> R<()> {
-        self.log.add(head.trim_end());
+        self.log.note(head.trim_end());
         let mut lock = self.stop.to.lock().unwrap();
         let Some(to) = &mut *lock else { return Err(End::Back) };
         if self.stop.is_on() { return Err(End::Back); }
@@ -234,7 +265,7 @@ impl<'a> Root<'a> {
 
     /// Until the job's over. `n` packages are installed. Whether a script failed.
     fn wait(&mut self, [load, write]: [Span; 2], n: usize) -> R<bool> {
-        let (mut said, mut l) = (String::new(), String::new());
+        let (mut said, mut l, mut after) = (String::new(), String::new(), false);
         let (mut last, mut now, mut part, mut speed, mut safe, mut loads) = ((Instant::now(), 0u64), 0, load.0, 0u64, true, false);
         loop {
             l.clear();
@@ -255,8 +286,10 @@ impl<'a> Root<'a> {
                     said += v;
                     said.push('\n');
                     if safe { continue; }
-                    if ["installing ", "upgrading ", "reinstalling ", "downgrading "].iter().any(|w| v.starts_with(w)) && v.ends_with("...") { now += 1; part = along(write, now as f32 / n.max(1) as f32 * 0.7); }
-                    else if let Some((i, all)) = v.strip_prefix('(').and_then(|v| v.split_once(')')).and_then(|v| v.0.split_once('/')).and_then(|(i, n)| Some((i.trim().parse::<f32>().ok()?, n.parse::<f32>().ok()?))) { part = part.max(along(write, 0.7 + 0.3 * i / all.max(1.0))); }
+                    if ["installing ", "upgrading ", "reinstalling ", "downgrading "].iter().any(|w| v.starts_with(w)) && v.ends_with("...") { part = part.max(along(write, now as f32 / n.max(1) as f32 * 0.7)); now += 1; }
+                    else if v.starts_with(":: Running post-transaction hooks") { after = true; part = part.max(along(write, 0.7)); }
+                    // Those before it write nothing yet. Each says so when it begins.
+                    else if after && let Some((i, all)) = v.strip_prefix('(').and_then(|v| v.split_once(')')).and_then(|v| v.0.split_once('/')).and_then(|(i, n)| Some((i.trim().parse::<f32>().ok()?, n.parse::<f32>().ok()?))) { part = part.max(along(write, 0.7 + 0.3 * (i - 1.0) / all.max(1.0))); }
                     else { continue; }
                     (self.tell)(News::Now(Doing::Install, part, false));
                 }
@@ -269,7 +302,7 @@ impl<'a> Root<'a> {
                     (self.tell)(News::Now(Doing::Load(have, Some(all), speed), part, true));
                 }
                 // Then it starts all over, and what it said before is of no use.
-                "wait" => { said.clear(); safe = true; (self.tell)(News::Now(Doing::Wait, part, true)); }
+                "wait" => { said.clear(); (now, after) = (0, false); safe = true; (self.tell)(News::Now(Doing::Wait, part, true)); }
                 "write" => { safe = false; part = part.max(write.0); (self.tell)(News::Now(Doing::Install, part, false)); }
                 _ => {}
             }
@@ -289,9 +322,9 @@ impl Drop for Root<'_> {
     fn drop(&mut self) {
         // It ends once its input does, and removes what was only there for building.
         *self.stop.to.lock().unwrap() = None;
-        if self.cleans { (self.tell)(News::Now(Doing::Clean, 1.0, false)); }
+        if self.cleans { (self.tell)(News::Now(Doing::Clean, 0.0, false)); }
         let mut l = String::new();
-        while self.from.read_line(&mut l).is_ok_and(|n| n > 0) { if let Some(l) = l.strip_prefix("say ") { self.log.add(&crate::formats::clean(l)); } l.clear(); }
+        while self.from.read_line(&mut l).is_ok_and(|n| n > 0) { if let Some(l) = l.strip_prefix("say ") { self.log.note(&crate::formats::clean(l)); } l.clear(); }
         self.child.wait().ok();
     }
 }
@@ -303,6 +336,18 @@ mod tests {
     fn what_wasnt_written() {
         assert_eq!(gaps("installing a...\ninstalling b...\nwarning: warning given when extracting /usr/b (Can't create '/usr/b')\nwarning: warning given when extracting /usr/c (x)\nupgrading c...\n:: Running post-transaction hooks..."), ["b"]);
         assert!(gaps("loading package files...\ninstalling a...\n").is_empty());
+    }
+    #[test]
+    fn the_last_lines() {
+        // Nothing of it goes into a file, as there's none.
+        let mut seen = 0;
+        Log.add("resolving dependencies...\n\n:: Proceed with installation? [Y/n] \n");
+        assert_eq!(lines(&mut seen).unwrap(), ["resolving dependencies..."]);
+        assert!(lines(&mut seen).is_none());
+        for i in 0..5000 { Log.add(&format!("\u{1b}[1m{i}\u{1b}[0m {}", "x".repeat(9000))); }
+        Log.add("\u{1b}[0m");
+        let v = lines(&mut seen).unwrap();
+        assert!(v.len() == LINES && v[2].starts_with("4999 xx") && v.iter().all(|l| l.chars().count() == LONG) && SAID.lock().unwrap().1.len() <= LINES * 2, "{v:?}");
     }
     #[test]
     fn a_log_for_each_window() {

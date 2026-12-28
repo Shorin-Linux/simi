@@ -10,6 +10,7 @@ mod formats;
 mod home;
 mod image;
 mod install;
+mod look;
 mod makers;
 mod pacman;
 mod pick;
@@ -18,6 +19,7 @@ mod read;
 mod squash;
 mod stage;
 mod table;
+mod tongue;
 mod thumb;
 mod unpack;
 mod versions;
@@ -34,6 +36,9 @@ mod shut;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
+
+/// How large the window is with an ordinary font.
+const START: (i32, i32) = (view::SIZE.0 as i32, view::SIZE.1 as i32);
 
 /// Pictures from this program in a process of its own. What a stranger's icon wants to have drawn may take for ever, so one that isn't done soon counts as one that can't be drawn.
 fn drawing(how: &'static str, done: impl Fn(pictures::Got) + Send + 'static) -> pictures::Pictures {
@@ -78,9 +83,10 @@ fn main() {
     let family = theme.font.clone();
     let running = app::Running::default();
     let (path, job) = (path.clone(), running.clone());
-    let r = bowu_ui::window::run("simi", "安装软件包", None, (440, 286), (440, 286), &family, |w| {
+    let r = bowu_ui::window::run("simi", "安装软件包", None, START, START, &family, |w| {
         *waker.lock().unwrap() = Some(w.waker());
-        app::App::new(theme, pics, w, path, (from, to), file, job, began)
+        w.wake_after(app::LATEST.saturating_sub(began.elapsed()));
+        app::App::new(theme, pics, w.waker(), path, (from, to), file, job, began)
     });
     // The window is gone, but pacman mustn't be left half way. What can still be stopped is.
     let job = running.lock().ok().and_then(|mut j| j.take());
