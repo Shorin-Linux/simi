@@ -1,0 +1,385 @@
+//! The window: what it's showing, and what the rest of the program has to say to it.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use bowu_core::icons::Icons;
+use bowu_core::theme::{self, Theme};
+use bowu_ui::keys::Key;
+use bowu_ui::paint::{Painter, Pixels};
+use bowu_ui::window::{Button, Cursor, Event, Program, Waker, Window};
+
+use crate::find::{self, Answer, Offer};
+use crate::formats::{Facts, Kind};
+use crate::install::{self, Doing, Job, News, Shown, Stop, Why};
+use crate::pacman::{self, Local, Plan, Trouble};
+use crate::pictures::{Got, Pictures, Want};
+use crate::read::{self, Said};
+use crate::versions;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Act { /** The coloured button. */ Main, /** 取消 or 关闭. */ Leave, Again, Log, /** Opens a row, or closes it. */ Row(usize) }
+
+/// How well the file's signature holds, and whose it is.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Sign { /** The same file is in this repository. */ Repo(String), By(String), /** Nobody known. */ Strange, /** The file isn't what was signed. */ Wrong, None }
+
+pub enum Msg {
+    Said(Said), Locals(Vec<Local>),
+    /** It can't be read at all: why. */ Bad(&'static str),
+    /** The file's sum, and when it was read. */ Sum(Option<String>), Plan(Result<Plan, Trouble>), Sign(Sign),
+    Found(Answer), News(News), Picture(Got), Interface,
+}
+
+/// What's in the window.
+pub enum Page {
+    Reading, /** An Arch package. */ Ask, Search, Match(Box<Offer>), Nothing, Offline,
+    /** Can't be used: why. */ Bad(String),
+    Work { doing: Option<Doing>, part: f32, safe: bool },
+    Done { version: String, open: Option<PathBuf> },
+    Failed(Why, /** While downloading. */ bool),
+}
+
+pub struct App {
+    pub theme: Theme, icons: Icons, pics: Pictures, shown: RefCell<HashMap<(PathBuf, u32), Option<Rc<Pixels>>>>, asked: RefCell<Vec<(PathBuf, u32)>>, pub scale: Cell<f32>,
+    waker: Waker, to: mpsc::Sender<Msg>, from: mpsc::Receiver<Msg>,
+    path: PathBuf, pub file_name: String, file: Option<(File, install::Stamp)>,
+    pub page: Page, pub facts: Option<Facts>, /** What the menu calls it. */ pub called: Option<String>, face: Option<PathBuf>, /** Its icon's name, once it's installed. */ mark: Option<String>, /** All of the file has been read. */ whole: bool, /** Whether to go on waiting for the package's own icon. */ patient: bool,
+    pub locals: Option<Vec<Local>>, sum: Option<Option<String>>, pub plan: Option<Result<Plan, Trouble>>, pub sign: Option<Sign>,
+    /** What was offered, for trying again. */ offer: Option<Box<Offer>>, /** The password is being asked for. */ pub asking: bool, job: Running,
+    tall: f32, /** What that height is for. */ stage: u8, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, down: Option<Act>, tree: crate::view::El, mouse: Option<(f32, f32)>, family: String,
+}
+
+/// What's being installed. It goes on when the window doesn't.
+pub type Running = Arc<Mutex<Option<(Arc<Stop>, std::thread::JoinHandle<()>)>>>;
+
+/// So long an icon may take before another one stands in for it.
+const PATIENCE: Duration = Duration::from_millis(600);
+
+impl App {
+    pub fn new(theme: Theme, waker: Waker, path: PathBuf, from: mpsc::Receiver<Msg>, to: mpsc::Sender<Msg>, file: Option<(File, install::Stamp)>, job: Running) -> Self {
+        let (t, w) = (to.clone(), waker.clone());
+        let pics = Pictures::new(move |g| { t.send(Msg::Picture(g)).ok(); w.wake(); });
+        let file_name = crate::formats::clean(&path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
+        App {
+            icons: Icons::new(&theme.icon_theme), theme, pics, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
+            locals: None, sum: None, plan: None, sign: None, offer: None, asking: false, job, tall: 0.0, stage: 0, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, tree: bowu_ui::el::el(), mouse: None, family: String::new(),
+        }
+    }
+    /// Does something on another thread, and has what comes of it sent here.
+    fn spawn(&self, f: impl FnOnce() -> Msg + Send + 'static) { let (t, w) = (self.to.clone(), self.waker.clone()); std::thread::spawn(move || { t.send(f()).ok(); w.wake(); }); }
+
+    /// Waits for a moment, so that the window opens with what it's about already in it.
+    pub fn first(&mut self, w: &mut Window) {
+        let end = Instant::now() + Duration::from_millis(250);
+        while (self.facts.is_none() || self.locals.is_none() || self.facts.as_ref().is_some_and(|f| f.kind == Kind::Arch) && self.face.is_none() && !self.whole && Instant::now() + Duration::from_millis(170) < end) && !matches!(self.page, Page::Bad(_)) {
+            let Ok(m) = self.from.recv_timeout(end.saturating_duration_since(Instant::now())) else { break };
+            self.take(m, w);
+        }
+        self.fit(w);
+        w.wake_after(PATIENCE);
+        self.spawn(|| { theme::refresh_interface(); Msg::Interface });
+    }
+
+    fn take(&mut self, m: Msg, w: &mut Window) {
+        match m {
+            Msg::Bad(s) => self.page = Page::Bad(s.into()),
+            Msg::Locals(l) => { self.locals = Some(l); self.go_on(); }
+            Msg::Said(Said::Facts(f)) => { self.facts = Some(*f); self.go_on(); }
+            Msg::Said(Said::Name(n)) => self.called = Some(n),
+            Msg::Said(Said::Icon(b)) => self.face = keep(&b),
+            Msg::Said(Said::Whole(more)) => {
+                self.whole = true;
+                if let Some(f) = &mut self.facts && !more.is_empty() { if !f.script.is_empty() { f.script += "\n\n"; } f.script += &more; }
+            }
+            Msg::Said(Said::Broken) => {
+                // One that only its icon can't be read from is still good enough to search for.
+                if self.facts.as_ref().is_none_or(|f| f.kind == Kind::Arch) { self.stop(); self.page = Page::Bad("安装包已损坏".into()); }
+            }
+            Msg::Said(Said::Other) if [".deb", ".rpm"].iter().any(|e| self.file_name.to_ascii_lowercase().ends_with(e)) => self.page = Page::Bad("安装包已损坏".into()),
+            Msg::Said(Said::Other) => if pass_on(&self.path) { w.close(); } else { self.page = Page::Bad("不是安装包".into()); },
+            Msg::Sum(s) => { if s.is_none() { self.page = Page::Bad("无法读取文件".into()); } self.sum = Some(s); }
+            Msg::Plan(p) => self.plan = Some(p),
+            Msg::Sign(s) => { if s == Sign::Wrong { self.page = Page::Bad("安装包与签名不符，可能已损坏".into()); } self.sign = Some(s); }
+            Msg::Found(a) => match a {
+                Answer::Offer(o) => self.page = Page::Match(o),
+                Answer::Have { title, name, version } => { if title.is_some() { self.called = title; } self.done(&name, version); }
+                Answer::None => self.page = Page::Nothing,
+                Answer::Offline => self.page = Page::Offline,
+            },
+            Msg::News(n) => self.news(n),
+            Msg::Picture(g) => { if let Some(k) = self.asked.borrow().get(g.id as usize).cloned() { self.shown.borrow_mut().insert(k, (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), apart: None }))); } }
+            Msg::Interface => { let t = theme::load(); if t != self.theme { self.icons = Icons::new(&t.icon_theme); self.theme = t; self.shown.borrow_mut().clear(); } }
+        }
+        self.at = self.at.filter(|a| crate::view::stops(self).contains(a));
+    }
+
+    /// Once it's known what the file is and what's installed.
+    fn go_on(&mut self) {
+        let (Some(f), Some(l)) = (&self.facts, &self.locals) else { return };
+        if !matches!(self.page, Page::Reading) { return; }
+        if f.kind != Kind::Arch { return self.search(); }
+        if f.arch != "any" && f.arch != pacman::machine() { self.page = Page::Bad("不适用于这台电脑".into()); return; }
+        self.page = Page::Ask;
+        let Some((file, _)) = &self.file else { return };
+        let (Ok(a), Ok(b), Ok(c)) = (file.try_clone(), file.try_clone(), file.try_clone()) else { return };
+        let l = l.clone();
+        self.spawn(move || Msg::Plan(pacman::plan_file(&a, &l)));
+        let (t, w, name, version, path) = (self.to.clone(), self.waker.clone(), f.name.clone(), f.version.clone(), self.path.clone());
+        std::thread::spawn(move || {
+            let s = install::sum(&b);
+            t.send(Msg::Sum(s.clone())).ok();
+            w.wake();
+            let Some(s) = s else { return };
+            t.send(Msg::Sign(sign(&c, &path, &s, &name, &version))).ok();
+            w.wake();
+        });
+    }
+    fn search(&mut self) {
+        self.page = Page::Search;
+        if let (Some(f), Some(l)) = (self.facts.clone(), self.locals.clone()) { self.spawn(move || Msg::Found(find::find(&f, &l))); }
+    }
+
+    /// The version that's there already.
+    pub fn have(&self) -> Option<&str> { let n = &self.facts.as_ref()?.name; self.locals.as_ref()?.iter().find(|l| l.name == *n).map(|l| l.version.as_str()) }
+    /// Why the package can't be installed.
+    pub fn but(&self) -> Option<Trouble> {
+        if let Page::Match(o) = &self.page { return o.but.clone(); }
+        let f = self.facts.as_ref()?;
+        let own = Local { name: f.name.clone(), version: f.version.clone(), url: String::new(), conflicts: f.conflicts.clone(), provides: f.provides.clone() };
+        let hit = pacman::conflicts(&[own], self.locals.as_deref().unwrap_or(&[]));
+        if !hit.is_empty() { return Some(Trouble::Conflict(hit)); }
+        match self.plan.as_ref()? { Err(t) => Some(t.clone()), Ok(p) => find::but(p, &[&f.name], self.locals.as_deref().unwrap_or(&[])) }
+    }
+    /// Whether the button can be pressed: everything it takes is known.
+    pub fn ready(&self) -> bool { !self.asking && match &self.page { Page::Ask => self.whole && self.sign.is_some() && matches!(self.sum, Some(Some(_))) && matches!(self.plan, Some(Ok(_))) && self.but().is_none(), Page::Match(o) => o.but.is_none(), Page::Done { open, .. } => open.is_some(), _ => false } }
+    pub fn verb(&self) -> &'static str {
+        match (self.have(), &self.facts, &self.page) {
+            (Some(old), Some(f), Page::Ask) => match versions::compare(&f.version, old) { std::cmp::Ordering::Greater => "更新", std::cmp::Ordering::Equal => "重新安装", _ => "降级" },
+            _ => "安装",
+        }
+    }
+    /// What people call it.
+    pub fn title(&self) -> String {
+        if let Page::Match(o) = &self.page { return self.title_of(o); }
+        if let Some(o) = &self.offer { return self.title_of(o); }
+        self.called.clone().or_else(|| self.facts.as_ref().map(|f| f.name.clone())).unwrap_or_else(|| self.file_name.clone())
+    }
+    fn title_of(&self, o: &Offer) -> String { o.title.clone().or_else(|| self.called.clone()).unwrap_or_else(|| o.name.clone()) }
+
+    fn install(&mut self) {
+        let job = match std::mem::replace(&mut self.page, Page::Reading) {
+            Page::Match(o) => { self.offer = Some(o.clone()); self.page = Page::Match(o.clone()); Job::Offer(o) }
+            p => {
+                self.page = p;
+                let (Some((f, stamp)), Some(Some(sum)), Some(Ok(plan)), Some(facts)) = (&self.file, &self.sum, &self.plan, &self.facts) else { return };
+                let Ok(file) = f.try_clone() else { return };
+                Job::File(Shown { file, stamp: *stamp, sum: sum.clone(), name: facts.name.clone(), version: facts.version.clone() }, plan.clone())
+            }
+        };
+        let (stop, t, w) = (Arc::new(Stop::default()), self.to.clone(), self.waker.clone());
+        self.asking = true;
+        let h = install::start(job, stop.clone(), move |n| { t.send(Msg::News(n)).ok(); w.wake(); });
+        *self.job.lock().unwrap() = Some((stop, h));
+    }
+    fn news(&mut self, n: News) {
+        let over = matches!(n, News::Done(_) | News::Back | News::Failed(_));
+        match n {
+            News::Begun => { self.asking = false; self.open = None; self.page = Page::Work { doing: None, part: 0.0, safe: true }; }
+            News::Now(d, p, s) => if let Page::Work { doing, part, safe } = &mut self.page { *doing = Some(d); *part = part.max(p); *safe = s; },
+            News::Done(v) => { let n = self.offer.as_ref().map(|o| o.name.clone()).or(self.facts.as_ref().map(|f| f.name.clone())).unwrap_or_default(); self.done(&n, v); }
+            News::Back => self.ask_again(),
+            News::Failed(y) => { let load = matches!(self.page, Page::Work { doing: Some(Doing::Load(..)), .. }); self.asking = false; self.page = Page::Failed(y, load); }
+        }
+        if over && let Some((_, h)) = self.job.lock().unwrap().take() { h.join().ok(); }
+    }
+    fn ask_again(&mut self) { self.asking = false; self.page = match &self.offer { Some(o) => Page::Match(o.clone()), None => Page::Ask }; }
+    fn done(&mut self, name: &str, version: String) {
+        let lang = crate::formats::lang();
+        let near = |p: &PathBuf| p.file_stem().is_some_and(|s| name.starts_with(&*s.to_string_lossy()));
+        let v: Vec<(PathBuf, crate::formats::Entry)> = pacman::entries(name, &version).into_iter().filter_map(|p| { let e = crate::formats::entry(&std::fs::read_to_string(&p).ok()?, &lang).filter(|e| !e.hidden)?; Some((p, e)) }).collect();
+        let open = v.iter().find(|e| near(&e.0)).or(v.first()).cloned();
+        if self.called.is_none() { self.called = open.as_ref().map(|e| e.1.name.clone()); }
+        // By now the icon theme has it.
+        if let Some(i) = open.as_ref().map(|e| e.1.icon.clone()).filter(|i| !i.is_empty()) { self.icons = Icons::new(&self.theme.icon_theme); self.mark = Some(i); }
+        self.asking = false;
+        self.page = Page::Done { version, open: open.map(|e| e.0) };
+    }
+    fn stop(&self) { if let Some((s, _)) = &*self.job.lock().unwrap() { s.stop(); } }
+
+    pub fn act(&mut self, a: Act, w: &mut Window) {
+        match a {
+            Act::Main if !self.ready() => {}
+            Act::Main => if let Page::Done { open: Some(p), .. } = &self.page { bowu_core::apps::spawn(std::process::Command::new("gio").arg("launch").arg(p)).ok(); w.close(); } else { self.install(); },
+            Act::Leave => if let Page::Work { safe, .. } = &self.page { if *safe { self.stop(); } } else { self.stop(); w.close(); },
+            Act::Again => match &self.page { Page::Offline => self.search(), _ => { self.ask_again(); self.locals = Some(pacman::locals()); self.install(); } },
+            // Its folder, if nothing opens texts.
+            Act::Log => { std::thread::spawn(|| { let l = install::log_file(); if !std::process::Command::new("gio").arg("open").arg(&l).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) && let Some(d) = l.parent() { bowu_core::apps::open(&[d.to_owned()]).ok(); } }); }
+            Act::Row(i) => { self.open = if self.open == Some(i) { None } else { Some(i) }; self.scroll = 0.0; }
+        }
+    }
+    fn key(&mut self, k: Key, w: &mut Window) {
+        let stops = crate::view::stops(self);
+        match k {
+            Key::Tab => {
+                let (n, back) = (stops.len(), w.mods().shift);
+                let i = self.at.and_then(|a| stops.iter().position(|s| *s == a));
+                // The first one after the button that's meant anyway.
+                self.at = if n == 0 { None } else { Some(stops[match i { None => if back { n - 1 } else { 0 }, Some(i) => (i + if back { n - 1 } else { 1 }) % n }]) };
+            }
+            Key::Enter | Key::Text(_) if w.is_repeat() => {}
+            Key::Enter => self.act(self.at.unwrap_or(if self.ready() || matches!(self.page, Page::Reading | Page::Search | Page::Ask | Page::Match(_) | Page::Work { .. }) { Act::Main } else if stops.contains(&Act::Again) { Act::Again } else { Act::Leave }), w),
+            Key::Text(t) if t == " " => if let Some(a) = self.at { self.act(a, w); },
+            Key::Escape if w.is_repeat() => {}
+            Key::Escape => if let Some(i) = self.open { self.act(Act::Row(i), w); } else { self.act(Act::Leave, w); },
+            Key::Up | Key::Down if self.open.is_some() => self.scroll += if k == Key::Down { 40.0 } else { -40.0 },
+            Key::PageUp | Key::PageDown if self.open.is_some() => self.scroll += if k == Key::PageDown { 160.0 } else { -160.0 },
+            Key::Left | Key::Right => { let b: Vec<Act> = stops.iter().filter(|a| !matches!(a, Act::Row(_))).copied().collect(); if let Some(i) = b.iter().position(|a| Some(*a) == self.at) { self.at = b.get(if k == Key::Right { i + 1 } else { i.wrapping_sub(1) }).copied().or(self.at); } else { self.at = b.last().copied(); } }
+            _ => {}
+        }
+    }
+    fn fit(&mut self, w: &mut Window) {
+        // It may grow when there's more to say, but only shrinks when there's no question any more.
+        let (wide, tall) = crate::view::size(self);
+        let stage = match &self.page { Page::Work { .. } | Page::Done { .. } | Page::Failed(..) => 2, Page::Ask if self.but().is_some() => 1, Page::Bad(_) => 3, _ => 0 };
+        if stage != self.stage { (self.stage, self.tall) = (stage, 0.0); }
+        self.tall = self.tall.max(tall);
+        w.resize(wide.round() as i32, self.tall.round() as i32);
+    }
+
+    /// An icon `size` points wide, once it's there.
+    fn picture(&self, f: PathBuf, size: f32) -> Option<Rc<Pixels>> {
+        let k = (f, (size * self.scale.get()).round() as u32);
+        if let Some(p) = self.shown.borrow().get(&k) { return p.clone(); }
+        self.shown.borrow_mut().insert(k.clone(), None);
+        let mut a = self.asked.borrow_mut();
+        let mask = k.0.file_stem().is_some_and(|n| n.to_string_lossy().ends_with("-symbolic"));
+        self.pics.ask(Want { id: a.len() as u32, file: k.0.clone(), px: k.1, high: k.1, mask, stop: None });
+        a.push(k);
+        None
+    }
+    pub fn icon(&self, names: &[&str], size: f32) -> Option<Rc<Pixels>> { self.picture(self.icons.find(names, size, (size * self.scale.get()).round() as u32)?, size) }
+    /// The program's own icon. The theme's version of it looks like everything else, so that comes first.
+    pub fn face(&self, size: f32) -> Option<Rc<Pixels>> {
+        let own = self.offer.as_deref().or(if let Page::Match(o) = &self.page { Some(o) } else { None }).map(|o| o.name.as_str());
+        let mut names: Vec<&str> = self.mark.as_deref().into_iter().chain(own).chain(self.facts.as_ref().map(|f| f.name.as_str())).collect();
+        for n in names.clone() { for e in ["-bin", "-stable", "-desktop"] { if let Some(n) = n.strip_suffix(e) { names.push(n); } } }
+        let px = (size * self.scale.get()).round() as u32;
+        if let Some(f) = self.icons.find(&names, size, px).or_else(|| self.face.clone()) { return self.picture(f, size); }
+        if self.patient && !self.whole { return None; }
+        self.icon(&["package-x-generic", "application-x-executable"], size)
+    }
+}
+impl Drop for App { fn drop(&mut self) { if let Some(f) = &self.face { std::fs::remove_file(f).ok(); } } }
+
+/// The package's icon in a file, where the helper that draws it can read it.
+fn keep(b: &[u8]) -> Option<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let end = if b.starts_with(b"\x89PNG") { "png" } else { "svg" };
+    let d = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute())?;
+    let f = d.join(format!("simi-{}.{end}", std::process::id()));
+    std::fs::remove_file(&f).ok();
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&f).and_then(|mut o| o.write_all(b)).ok()?;
+    Some(f)
+}
+
+/// Where a package is from, if anything vouches for that.
+fn sign(f: &File, path: &std::path::Path, sum: &str, name: &str, version: &str) -> Sign {
+    if let Some((r, _)) = pacman::known_sum(name, version).into_iter().find(|k| k.1 == sum) { return Sign::Repo(r); }
+    let mut s = path.as_os_str().to_owned();
+    s.push(".sig");
+    if !std::fs::metadata(&s).is_ok_and(|m| m.is_file() && m.len() < 1 << 16) { return Sign::None; }
+    let Ok(f) = f.try_clone() else { return Sign::Strange };
+    // With pacman's keys, which everybody can read. The file by its descriptor, as something else could be at its path by now.
+    let o = std::process::Command::new("/usr/bin/gpg").args(["--homedir", "/etc/pacman.d/gnupg", "--no-permission-warning", "--no-autostart", "--batch", "--no-tty", "--status-fd", "1", "--verify", "--"]).arg(&s).arg("/proc/self/fd/0").env("LC_ALL", "C").stdin(f).output();
+    o.map_or(Sign::Strange, |o| signed(&String::from_utf8_lossy(&o.stdout)))
+}
+/// From what gpg reports.
+fn signed(s: &str) -> Sign {
+    let of = |k: &str| s.lines().find_map(|l| l.strip_prefix("[GNUPG:] ")?.strip_prefix(k));
+    if of("BADSIG ").is_some() { return Sign::Wrong; }
+    match of("GOODSIG ") { Some(who) if of("TRUST_FULLY").is_some() || of("TRUST_ULTIMATE").is_some() => Sign::By(crate::formats::clean(who.split_once(' ').map_or("", |x| x.1).split(" <").next().unwrap_or(""))), _ => Sign::Strange }
+}
+
+/// Gives a file that isn't a package to the program that would have had it.
+fn pass_on(path: &std::path::Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().replace(".pkg.tar", ".tar");
+    let apps = bowu_core::apps::installed();
+    let mime = bowu_core::mime::of_name(&name);
+    bowu_core::apps::for_mime(&apps, mime).into_iter().find(|a| a.id != "simi.desktop").is_some_and(|a| bowu_core::apps::open_with(a, &[path.to_owned()]).is_ok())
+}
+
+/// Everything about the file, on threads of its own, started before there's a window.
+pub fn begin(path: &std::path::Path, to: &mpsc::Sender<Msg>, wake: impl Fn() + Send + Clone + 'static) -> Option<(File, install::Stamp)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let bad = |s| { to.send(Msg::Bad(s)).ok(); None };
+    // Something else than a file may never answer.
+    let f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path) {
+        Ok(f) => f,
+        Err(e) => return bad(match e.kind() { std::io::ErrorKind::NotFound => "文件不存在", std::io::ErrorKind::PermissionDenied => "没有读取权限", _ => "无法读取文件" }),
+    };
+    if !f.metadata().is_ok_and(|m| m.is_file()) { return bad("不是安装包"); }
+    let stamp = install::stamp(&f)?;
+    let (g, t, w) = (f.try_clone().ok()?, to.clone(), wake.clone());
+    std::thread::spawn(move || read::read(&g, |s| { t.send(Msg::Said(s)).ok(); w(); }));
+    let t = to.clone();
+    std::thread::spawn(move || { t.send(Msg::Locals(pacman::locals())).ok(); wake(); });
+    Some((f, stamp))
+}
+
+impl Program for App {
+    fn event(&mut self, e: Event, w: &mut Window) {
+        match e {
+            Event::Wake => while let Ok(m) = self.from.try_recv() { self.take(m, w); },
+            Event::Timer => self.patient = false,
+            Event::Close => { self.stop(); w.close(); }
+            Event::Key(k) => self.key(k, w),
+            Event::Motion(x, y) => {
+                self.mouse = Some((x, y));
+                let hot = self.tree.hit(x, y, &|e| e.action.is_some());
+                let (key, on) = (hot.map_or(String::new(), |e| e.key.clone()), hot.is_some());
+                w.set_cursor(if on { Cursor::Pointer } else { Cursor::Default });
+                if key == self.hot { return; }
+                self.hot = key;
+            }
+            Event::Leave => { self.mouse = None; self.hot.clear(); self.down = None; }
+            Event::Down { button: Button::Left, x, y, .. } => { self.down = self.tree.hit(x, y, &|e| e.action.is_some()).and_then(|e| e.action); self.at = None; }
+            Event::Up { button: Button::Left, x, y } => { let up = self.tree.hit(x, y, &|e| e.action.is_some()).and_then(|e| e.action); if let Some(a) = self.down.take() && up == Some(a) { self.act(a, w); } }
+            Event::Scroll { dy, .. } if self.open.is_some() => self.scroll += dy,
+            _ => return,
+        }
+        self.fit(w);
+        w.redraw();
+    }
+    fn draw(&mut self, p: &mut Painter, _: &mut Window, size: (f32, f32), k: f32) {
+        self.scale.set(k);
+        if self.family != self.theme.font { if !self.family.is_empty() { p.fonts = bowu_ui::font::Fonts::new(&self.theme.font); p.forget(); } self.family = self.theme.font.clone(); }
+        let mut t = crate::view::view(self);
+        t.layout(p, k, [0.0, 0.0, size.0 / k, size.1 / k]);
+        if let Some(e) = t.find(&|e| e.key == "open") { self.scroll = e.scroll.unwrap_or(0.0); }
+        t.paint(p, k, &self.hot, self.down.is_some());
+        self.tree = t;
+        // Something else may be under the pointer now.
+        if let Some((x, y)) = self.mouse { self.hot = self.tree.hit(x, y, &|e| e.action.is_some()).map_or(String::new(), |e| e.key.clone()); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn whose_signature() {
+        let good = "[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG 498EF247F340C1E0 Fabian Bornschein <fabiscafe@archlinux.org>\n[GNUPG:] VALIDSIG 5E6D 2026\n[GNUPG:] TRUST_FULLY 0 pgp\n";
+        assert_eq!(signed(good), Sign::By("Fabian Bornschein".into()));
+        assert_eq!(signed(&good.replace("TRUST_FULLY", "TRUST_UNDEFINED")), Sign::Strange);
+        assert_eq!(signed("[GNUPG:] BADSIG 498EF247F340C1E0 Fabian\n"), Sign::Wrong);
+        assert_eq!(signed("[GNUPG:] ERRSIG 1 2 3\n[GNUPG:] NO_PUBKEY 1\n"), Sign::Strange);
+        assert_eq!(signed(""), Sign::Strange);
+    }
+}

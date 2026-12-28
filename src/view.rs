@@ -1,0 +1,232 @@
+//! What each page looks like.
+
+use bowu_core::human_size;
+use bowu_core::theme::Rgba;
+use bowu_ui::el::{Color, Cut, col, el, picture, row, text};
+
+use crate::app::{Act, App, Page, Sign};
+use crate::install::{Doing, Why};
+use crate::pacman::Trouble;
+use crate::warn;
+
+pub type El = bowu_ui::el::El<Act>;
+
+fn c(v: Rgba) -> Color { v.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8) }
+fn a(c: Color, k: f32) -> Color { [c[0], c[1], c[2], (c[3] as f32 * k).round() as u8] }
+
+struct Look { chrome: Color, card: Color, text: Color, dim: Color, accent: Color, accent_text: Color, rule: Color, field: Color, hover: Color, warn: Color, /** The font's size, which everything else goes by. */ u: f32 }
+fn look(s: &App) -> Look {
+    let t = &s.theme;
+    let (text, dark) = (c(t.text), t.view[1] < 0.31);
+    Look { chrome: c(t.chrome), card: c(t.view), text, dim: a(text, 0.6), accent: c(t.accent), accent_text: c(t.accent_text), rule: a(c(t.border), if t.airy { 1.0 } else { 0.6 }), field: a(text, if t.airy { 0.06 } else { 0.1 }), hover: a(text, if t.airy { 0.05 } else { 0.07 }), warn: if dark { [0xf0, 0xb4, 0x5c, 255] } else { [0xb0, 0x68, 0x08, 255] }, u: t.font_size }
+}
+
+const PAD: f32 = 24.0;
+const GAP: f32 = 16.0;
+const FACE: f32 = 60.0;
+const BUTTON: f32 = 36.0;
+impl Look {
+    /// The mock-up's sizes at its own size of the text.
+    fn k(&self) -> f32 { (self.u / 14.667).max(1.0) }
+    fn wide(&self) -> f32 { 440.0 * self.k() }
+    fn line(&self) -> f32 { self.u * 1.5 }
+    fn row(&self) -> f32 { self.line() + 18.0 }
+    fn t(&self, s: impl Into<String>) -> El { text(s, self.u, self.text).line(self.line()) }
+    fn s(&self, s: impl Into<String>) -> El { text(s, self.u, self.dim).line(self.line()) }
+}
+
+/// A row of the card.
+struct Fact { label: &'static str, value: String, warn: bool, /** All of it, if it doesn't fit. */ more: Option<String> }
+fn facts(s: &App) -> Vec<Fact> {
+    let (Page::Ask, Some(f)) = (&s.page, &s.facts) else { return vec![] };
+    let mut v = vec![];
+    let mut add = |label, value: String, warn, more| v.push(Fact { label, value, warn, more });
+    if f.size > 0 { add("占用空间", human_size(f.size), false, None); }
+    // Not what's said above the card already.
+    let needs = if let Some(Trouble::Needs(_) | Trouble::Old) = s.but() { vec![] } else { needs(s) };
+    match &needs[..] { [] => {} v if v.len() <= 3 => add("依赖", v.join("、"), false, None), v => add("依赖", format!("{} 等 {} 个", v[..2].join("、"), v.len()), false, Some(v.join("\n"))) }
+    if !f.script.is_empty() { add("安装脚本", "以管理员身份运行".into(), false, Some(f.script.clone())); }
+    let (value, warn) = match &s.sign { None => (String::new(), false), Some(Sign::Repo(r)) => (r.clone(), false), Some(Sign::By(n)) => (n.clone(), false), Some(Sign::Strange) => ("未知签名".into(), true), Some(Sign::Wrong | Sign::None) => ("没有签名".into(), true) };
+    add("来源", value, warn, None);
+    v
+}
+/// What would be installed with it: those it names itself first, then what these need.
+fn needs(s: &App) -> Vec<String> {
+    let (Some(f), Some(l)) = (&s.facts, &s.locals) else { return vec![] };
+    let mut v: Vec<String> = crate::pacman::missing(&f.depends, l).iter().map(|d| crate::versions::wish(d).0.to_owned()).collect();
+    if let Some(Ok(p)) = &s.plan {
+        let all: Vec<&str> = p.items.iter().filter(|i| i.repo != "local").map(|i| i.name.as_str()).collect();
+        // One that's only provided under that name shows as what it is.
+        v.retain(|n| all.contains(&n.as_str()));
+        for n in all.into_iter().rev() { if !v.iter().any(|o| o == n) { v.push(n.into()); } }
+    }
+    v
+}
+
+pub fn words(t: &Trouble) -> String {
+    match t {
+        Trouble::Old => "请先更新系统".into(), Trouble::Needs(n) => format!("缺少依赖 {n}"), Trouble::Conflict(v) if v.is_empty() => "与已安装的软件冲突".into(), Trouble::Conflict(v) => format!("与已安装的 {} 冲突", v.join("、")),
+        Trouble::Offline => "网络连接失败".into(), Trouble::Locked => "正在进行另一项安装，请稍后再试".into(), Trouble::Space => "磁盘空间不足".into(), Trouble::Files => "与其他软件的文件冲突".into(), Trouble::Write => "写入文件失败".into(), Trouble::Other(s) => format!("pacman：{s}"),
+    }
+}
+/// A Latin name keeps a little distance.
+fn join(a: &str, b: &str) -> String { let latin = |c: Option<char>| c.is_some_and(|c| c.is_ascii_graphic()); format!("{a}{}{b}", if latin(a.chars().last()) || latin(b.chars().next()) && !a.is_empty() { " " } else { "" }) }
+
+/// The text between the head and the card.
+fn note(s: &App) -> Option<String> {
+    Some(match &s.page {
+        Page::Ask => match (s.but(), &s.facts) { (Some(t), _) => format!("{}。", words(&t)), (None, Some(f)) if !f.about.is_empty() => f.about.clone(), _ => return None },
+        Page::Search => "正在查找适配的软件包…".into(),
+        Page::Match(o) => match &o.but { Some(t) => format!("{}。", words(t)), None => "已自动为您找到适配的软件包，是否安装？".into() },
+        Page::Nothing => "没有找到适配的软件包。".into(),
+        Page::Offline => "网络连接失败，无法查找适配的软件包。".into(),
+        _ => return None,
+    })
+}
+/// How many lines that takes. A guess that's rather too high, as nothing has been measured yet.
+fn lines(l: &Look, t: &str) -> f32 { let w: f32 = t.chars().map(|c| if c.is_ascii() { 0.56 } else { 1.0 }).sum::<f32>() * l.u; if w > l.wide() - PAD * 2.0 { 2.0 } else { 1.0 } }
+
+/// Everything that takes keys, in order.
+pub fn stops(s: &App) -> Vec<Act> {
+    let mut v: Vec<Act> = facts(s).iter().enumerate().filter(|f| f.1.more.is_some()).map(|f| Act::Row(f.0)).filter(|r| s.open.is_none_or(|o| *r == Act::Row(o))).collect();
+    v.extend(buttons(s).iter().filter(|b| b.3).map(|b| b.2));
+    v
+}
+/// Label, whether it's the coloured one, what it does, and whether it can be pressed.
+fn buttons(s: &App) -> Vec<(&'static str, bool, Act, bool)> {
+    let leave = |t| (t, false, Act::Leave, true);
+    match &s.page {
+        Page::Ask | Page::Match(_) => if s.but().is_some() { vec![leave("关闭")] } else { vec![leave("取消"), (s.verb(), true, Act::Main, s.ready())] },
+        Page::Reading | Page::Search => vec![leave("取消")],
+        Page::Nothing | Page::Bad(_) => vec![leave("关闭")],
+        Page::Offline => vec![leave("关闭"), ("重试", true, Act::Again, true)],
+        Page::Work { safe, .. } => if *safe { vec![leave("取消")] } else { vec![] },
+        Page::Done { open, .. } => if open.is_some() { vec![leave("关闭"), ("打开", true, Act::Main, true)] } else { vec![leave("关闭")] },
+        Page::Failed(Why::NoAgent | Why::Pacman(Trouble::Locked), _) => vec![leave("关闭"), ("重试", true, Act::Again, true)],
+        Page::Failed(Why::Changed, _) => vec![leave("关闭")],
+        Page::Failed(Why::Pacman(Trouble::Offline), _) => vec![("查看日志", false, Act::Log, true), leave("关闭"), ("重试", true, Act::Again, true)],
+        Page::Failed(..) => vec![("查看日志", false, Act::Log, true), leave("关闭")],
+    }
+}
+
+/// How large the window has to be for this page.
+pub fn size(s: &App) -> (f32, f32) {
+    let l = look(s);
+    let mut h = PAD * 2.0 + FACE + GAP + BUTTON;
+    if let Some(t) = note(s) { h += GAP + lines(&l, &t) * l.line(); }
+    match &s.page {
+        Page::Ask => { let n = facts(s).len() as f32; h += GAP + n * l.row() + 8.0 + (n - 1.0).max(0.0); }
+        Page::Match(_) => h += GAP + l.line() * 2.0 + 28.0,
+        // The bar, which leaves its place behind.
+        Page::Work { .. } | Page::Done { .. } | Page::Failed(..) => h += GAP + 6.0,
+        _ => {}
+    }
+    (l.wide(), h)
+}
+
+fn head(s: &App, l: &Look) -> El {
+    let sign = match &s.page { Page::Search | Page::Match(_) | Page::Nothing | Page::Offline | Page::Bad(_) => true, _ => false };
+    let title = s.title();
+    let (big, small, cut) = match &s.page {
+        Page::Reading => (s.file_name.clone(), String::new(), Cut::Middle),
+        Page::Bad(why) => (why.clone(), s.file_name.clone(), Cut::Middle),
+        Page::Search | Page::Match(_) | Page::Nothing | Page::Offline => ("不支持此安装包".into(), s.file_name.clone(), Cut::Middle),
+        Page::Ask => {
+            let f = s.facts.as_ref();
+            let (name, new) = f.map_or(("", ""), |f| (&f.name, &f.version));
+            let v = match s.have() { Some(old) if old != new => format!("{old} → {new}"), _ => new.to_owned() };
+            (title.clone(), if name == title { v } else { format!("{name} {v}") }, Cut::End)
+        }
+        Page::Work { doing, .. } => (join("正在安装", &title), at_work(doing.as_ref()), Cut::End),
+        Page::Done { version, .. } => (join(&title, "已安装"), version.clone(), Cut::End),
+        Page::Failed(why, load) => (join(&title, "安装失败"), match why {
+            Why::NoAgent => "没有运行认证代理，无法输入密码".into(), Why::Changed => "软件包已有变化，请重新打开".into(), Why::Build => "构建失败".into(),
+            // The log says it all.
+            Why::Pacman(Trouble::Other(_)) => "pacman 出错".into(),
+            Why::Pacman(Trouble::Old) if *load => "下载失败，请先更新系统".into(), Why::Pacman(t) => words(t),
+        }, Cut::Wrap(2)),
+    };
+    let icon = if sign { warn::sign(s.scale.get(), 52.0 * l.k()) } else { s.face(FACE) };
+    let icon = if sign { row().size(FACE, FACE).center().child(picture(icon, 52.0, l.text)) } else { picture(icon, FACE, l.text) };
+    let mut t = col().grow(1.0).child(text(big, l.u * 1.24, l.text).bold().line(l.u * 1.7).w_full().cut(if matches!(s.page, Page::Bad(_)) { Cut::Wrap(2) } else { cut }));
+    if !small.is_empty() { t = t.child(l.s(small).w_full().cut(cut)); }
+    row().w_full().h(FACE).gap(GAP).center_y().child(icon).child(t)
+}
+fn at_work(d: Option<&Doing>) -> String {
+    match d {
+        None => "准备中".into(),
+        Some(Doing::Build) => "正在构建".into(),
+        Some(Doing::Install) => "正在写入".into(),
+        Some(Doing::Load(have, all, speed)) => {
+            let mut v = vec![match all { Some(n) => format!("下载 {}%", (*have as f64 / (*n).max(1) as f64 * 100.0).min(100.0) as u32), None => format!("下载 {}", human_size(*have)) }];
+            if *speed > 0 {
+                v.push(format!("{}/s", human_size(*speed)));
+                // Only once it's worth knowing.
+                if let Some(n) = all { let t = n.saturating_sub(*have) / speed; if t >= 5 { v.push(if t < 60 { format!("剩余 {t} 秒") } else if t < 3600 { format!("剩余 {} 分钟", t.div_ceil(60)) } else { format!("剩余 {} 小时", t / 3600) }); } }
+            }
+            v.join("\u{3000}")
+        }
+    }
+}
+
+pub fn view(s: &App) -> El {
+    let l = look(s);
+    let ring = |e: El, act: Act, r: f32| if s.at == Some(act) { e.child(el().pin(Some(-4.0), Some(-4.0), Some(-4.0), Some(-4.0)).radius(r + 4.0).ring(l.accent, 2.0)) } else { e };
+    let mut v = col().w_full().h_full().padding(PAD).gap(GAP).fill(l.chrome).child(head(s, &l));
+    let facts = facts(s);
+    if let Some(i) = s.open && let Some(f) = facts.get(i) {
+        // All of the room there is, under the row it belongs to.
+        let mono = f.label == "安装脚本";
+        let lines = f.more.as_deref().unwrap_or("").lines().map(|t| { let t = if mono { text(t, l.u * 0.86, l.text).mono() } else { text(t, l.u, l.text) }; t.w_full().cut(Cut::Wrap(20)) });
+        let list = col().key("open").w_full().grow(1.0).px(15.0).py(10.0).gap(2.0).scroll(s.scroll).children(lines);
+        v = v.child(card(&l).grow(1.0).child(ring(fact(&l, i, f, true), Act::Row(i), 7.0)).child(el().w_full().h(1.0).fill(l.rule)).child(list));
+    } else {
+        if let Some(t) = note(s) { let but = matches!(&s.page, Page::Ask) && s.but().is_some(); v = v.child(l.t(t.clone()).w_full().h(lines(&l, &t) * l.line()).cut(Cut::Wrap(2)).key(if but { "but" } else { "" })); }
+        match &s.page {
+            Page::Ask => {
+                let mut c = card(&l).py(4.0);
+                for (i, f) in facts.iter().enumerate() { if i > 0 { c = c.child(row().w_full().px(15.0).child(el().w_full().h(1.0).fill(l.rule))); } c = c.child(ring(fact(&l, i, f, false), Act::Row(i), 7.0)); }
+                v = v.child(c);
+            }
+            Page::Match(o) => {
+                // It's larger on the next page, and shouldn't be missing there at first.
+                s.face(FACE);
+                let t = col().grow(1.0).child(l.t(s.title()).bold().w_full().cut(Cut::End)).child(l.s(format!("{} {} · {}", o.name, o.version, o.from)).w_full().cut(Cut::End));
+                v = v.child(card(&l).child(row().w_full().px(15.0).py(14.0).gap(13.0).center_y().child(picture(s.face(40.0), 40.0, l.text)).child(t)));
+            }
+            Page::Work { part, .. } => {
+                let w = l.wide() - PAD * 2.0;
+                v = v.child(row().w_full().h(6.0).radius(3.0).fill(l.field).child(el().size((w * part.clamp(0.0, 1.0)).max(6.0), 6.0).radius(3.0).fill(l.accent)));
+            }
+            _ => {}
+        }
+    }
+    let push = |(label, main, act, on): (&'static str, bool, Act, bool)| {
+        let e = row().key(label).label(label).h(BUTTON).px(24.0).center().radius(10.0).fill(if main { l.accent } else { l.field }).child(text(label, l.u, if main { l.accent_text } else { l.text }));
+        let e = if on { e.hover(if main { a(l.card, 0.15) } else { l.hover }).on_press(act) } else { e.shown(0.45) };
+        ring(e, act, 10.0)
+    };
+    let last = row().w_full().h(BUTTON).gap(10.0).child(el().grow(1.0)).children(buttons(s).into_iter().map(push));
+    // At the bottom, however much is above.
+    v.child(if s.open.is_some() { last } else { col().w_full().grow(1.0).child(el().grow(1.0)).child(last) })
+}
+fn card(l: &Look) -> El { col().w_full().radius(11.0).fill(l.card).border(l.rule) }
+fn fact(l: &Look, i: usize, f: &Fact, open: bool) -> El {
+    let mut r = row().w_full().h(l.row()).px(15.0).gap(GAP).center_y().child(l.s(f.label)).child(el().grow(1.0));
+    let v = text(f.value.clone(), l.u, if f.warn { l.warn } else { l.text }).cut(Cut::End);
+    r = r.child(v);
+    if f.more.is_some() { r = r.key(format!("row{i}")).label(f.label).radius(7.0).hover(l.hover).on_press(Act::Row(i)).child(text(if open { "⌄" } else { "›" }, l.u * 1.2, l.dim)); }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn names_and_words() {
+        assert_eq!([join("微信", "已安装"), join("Google Chrome", "已安装"), join("正在安装", "QQ"), join("正在安装", "微信")], ["微信已安装", "Google Chrome 已安装", "正在安装 QQ", "正在安装微信"]);
+        assert_eq!(at_work(Some(&Doing::Load(62 << 20, Some(100 << 20), 18 << 20))), "下载 62%　18.0 MiB/s");
+        assert_eq!(at_work(Some(&Doing::Load(1 << 20, Some(100 << 20), 1 << 20))), "下载 1%　1.0 MiB/s　剩余 2 分钟");
+        assert_eq!(at_work(Some(&Doing::Load(5, None, 0))), "下载 5 B");
+    }
+}

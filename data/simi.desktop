@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=simi
+Name[zh_CN]=安装软件包
+Name[zh_TW]=安裝套件
+GenericName=Package Installer
+GenericName[zh_CN]=安装软件包
+GenericName[zh_TW]=安裝套件
+Exec=simi %f
+Icon=simi
+Categories=System;PackageManager;
+MimeType=application/x-alpm-package;application/vnd.debian.binary-package;application/x-deb;application/x-debian-package;application/x-rpm;application/x-redhat-package-manager;
+NoDisplay=true
+StartupNotify=true

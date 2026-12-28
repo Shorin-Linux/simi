@@ -1,0 +1,244 @@
+//! Installing, on a thread of its own: the password, what has to be built, and the part that runs as root.
+
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use bowu_core::ops::Progress;
+
+use crate::aur;
+use crate::check::Item;
+use crate::find::Offer;
+use crate::pacman::{Plan, Trouble, trouble};
+
+const PKEXEC: &str = "/usr/bin/pkexec";
+fn helper() -> String { std::env::var("SIMI_ROOT").ok().filter(|_| cfg!(debug_assertions)).unwrap_or_else(|| "/usr/lib/simi/simi-root".into()) }
+
+/// What a file was when it was read. Only to say early that it's another one: what's installed goes by its bytes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Stamp(u64, u64, u64, i64, i64);
+pub fn stamp(f: &File) -> Option<Stamp> { let m = f.metadata().ok()?; Some(Stamp(m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec())) }
+pub fn sum(f: &File) -> Option<String> {
+    // By its descriptor's own name, for a place in the file of its own.
+    let o = Command::new("/usr/bin/sha256sum").arg("/proc/self/fd/0").stdin(f.try_clone().ok()?).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).get(..64).map(str::to_owned))?.filter(|s| crate::check::is_sum(s))
+}
+
+/// What was shown, to the last byte.
+pub struct Shown { pub file: File, pub stamp: Stamp, pub sum: String, pub name: String, pub version: String }
+pub enum Job { File(Shown, Plan), Offer(Box<Offer>) }
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Why { Pacman(Trouble), /** Nobody asks for the password. */ NoAgent, /** The file isn't what was shown any more, or the repositories aren't. */ Changed, Build }
+#[derive(Clone, PartialEq, Debug)]
+pub enum Doing { /** Done, of all if known, and bytes a second. */ Load(u64, Option<u64>, u64), Build, Install }
+#[derive(Clone, PartialEq, Debug)]
+pub enum News {
+    /** The password was right. */ Begun,
+    /** What it's at, how much of everything is done, and whether it can still be stopped. */ Now(Doing, f32, bool),
+    Done(String), /** No password, or stopped: as if nothing had been asked. */ Back, Failed(Why),
+}
+
+/// How the window stops it.
+#[derive(Default)]
+pub struct Stop { pub now: Progress, to: Mutex<Option<ChildStdin>>, /** pkexec while it asks. */ asking: AtomicU32 }
+impl Stop {
+    pub fn stop(&self) {
+        self.now.cancel.store(true, Relaxed);
+        // SAFETY: a child of ours that isn't collected as long as its number stands here. After the password it's root's and doesn't mind.
+        match self.asking.load(Relaxed) { 0 => {} pid => unsafe { libc::kill(pid as i32, libc::SIGTERM); } }
+        // While a file is being handed over it's locked, and whoever does that looks for `now`.
+        if let Ok(mut t) = self.to.try_lock() && let Some(t) = &mut *t { t.write_all(b"cancel\n").and_then(|()| t.flush()).ok(); }
+    }
+    fn is_on(&self) -> bool { self.now.cancel.load(Relaxed) }
+}
+
+/// Of the last time only.
+pub fn log_file() -> PathBuf {
+    let d = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| bowu_core::home().join(".local/state"));
+    d.join("simi/install.log")
+}
+struct Log(Mutex<Option<File>>);
+impl Log {
+    fn new() -> Self { let p = log_file(); p.parent().map(fs::create_dir_all); fs::remove_file(&p).ok(); Log(Mutex::new(File::create(p).ok())) }
+    fn add(&self, l: &str) { if let Ok(mut f) = self.0.lock() && let Some(f) = &mut *f { writeln!(f, "{l}").ok(); } }
+}
+
+pub fn start(job: Job, stop: Arc<Stop>, tell: impl Fn(News) + Send + Sync + 'static) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let log = Log::new();
+        let r = run(&job, &stop, &log, &tell);
+        *stop.to.lock().unwrap() = None;
+        tell(match r { Ok(v) => News::Done(v), Err(_) if stop.is_on() => News::Back, Err(End::Back) => News::Back, Err(End::Why(w)) => { log.add(&format!("==> {w:?}")); News::Failed(w) } });
+    })
+}
+
+enum End { Back, Why(Why) }
+impl From<Trouble> for End { fn from(t: Trouble) -> Self { End::Why(Why::Pacman(t)) } }
+type R<T> = Result<T, End>;
+/// Part of the bar.
+type Span = (f32, f32);
+fn along((a, b): Span, k: f32) -> f32 { a + (b - a) * k.clamp(0.0, 1.0) }
+
+fn run(job: &Job, stop: &Stop, log: &Log, tell: &(dyn Fn(News) + Sync)) -> R<String> {
+    if std::path::Path::new("/var/lib/pacman/db.lck").exists() { return Err(Trouble::Locked.into()); }
+    let mut root = Root::new(stop, log, tell)?;
+    tell(News::Begun);
+    match job {
+        Job::File(s, plan) => {
+            if stamp(&s.file) != Some(s.stamp) { return Err(End::Why(Why::Changed)); }
+            let far = plan.items.iter().any(|i| i.repo != "local");
+            root.put(&[Sent { file: &s.file, size: s.stamp.2, sum: &s.sum, name: &s.name, version: &s.version }], &plan.items, if far { [(0.0, 0.1), (0.1, 0.7), (0.7, 1.0)] } else { [(0.0, 0.3), (0.3, 0.3), (0.3, 1.0)] })?;
+            Ok(s.version.clone())
+        }
+        Job::Offer(o) if o.recipes.is_empty() => { root.get(o, false, [(0.0, 0.75), (0.75, 1.0)])?; Ok(o.version.clone()) }
+        Job::Offer(o) => {
+            let mut at = 0.02;
+            if !o.targets.is_empty() { root.get(o, true, [(0.02, 0.12), (0.12, 0.2)])?; at = 0.2; }
+            let (each, mut rooms, mut made) = ((0.85 - at) / o.recipes.len() as f32, vec![], vec![]);
+            for (i, r) in o.recipes.iter().enumerate() {
+                let at = at + each * i as f32;
+                let part = Mutex::new(at);
+                let (room, b) = aur::build(r, &o.allowed(), &stop.now, &|s| {
+                    let mut p = part.lock().unwrap();
+                    let d = match s { aur::Step::Load(n, all, v) => { *p = p.max(all.map_or(at, |a| along((at, at + each * 0.7), n as f32 / a.max(1) as f32))); Doing::Load(n, all, v) } aur::Step::Build => { *p = at + each * 0.75; Doing::Build } };
+                    tell(News::Now(d, *p, true));
+                }, &|l| log.add(l)).map_err(|t| End::Why(match t { Trouble::Other(_) => Why::Build, t => Why::Pacman(t) }))?;
+                rooms.push(room);
+                made.extend(b);
+            }
+            let mut files = vec![];
+            for b in &made { let f = File::open(&b.file).map_err(|_| End::Why(Why::Build))?; let (s, h) = (f.metadata().map_or(0, |m| m.len()), sum(&f).ok_or(End::Why(Why::Build))?); files.push((f, s, h, b)); }
+            let plan: Vec<Item> = made.iter().map(|b| Item { repo: "local".into(), name: b.name.clone(), version: b.version.clone() }).collect();
+            root.put(&files.iter().map(|(file, size, sum, b)| Sent { file, size: *size, sum, name: &b.name, version: &b.version }).collect::<Vec<_>>(), &plan, [(0.85, 0.9), (0.9, 0.9), (0.9, 1.0)])?;
+            Ok(made.iter().find(|b| b.name == o.name).map_or(o.version.clone(), |b| b.version.clone()))
+        }
+    }
+}
+
+fn line(i: &Item) -> String { format!("{} {} {}", i.repo, i.name, i.version) }
+struct Sent<'a> { file: &'a File, size: u64, sum: &'a str, name: &'a str, version: &'a str }
+/// The part that runs as root, for as long as this one needs it.
+struct Root<'a> { child: Child, from: BufReader<std::process::ChildStdout>, stop: &'a Stop, log: &'a Log, tell: &'a (dyn Fn(News) + Sync) }
+
+impl<'a> Root<'a> {
+    fn new(stop: &'a Stop, log: &'a Log, tell: &'a (dyn Fn(News) + Sync)) -> R<Self> {
+        let other = |e: std::io::Error| End::Why(Why::Pacman(Trouble::Other(format!("pkexec：{e}"))));
+        let mut c = Command::new(PKEXEC).args(["--disable-internal-agent", &helper()]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(other)?;
+        stop.asking.store(c.id(), Relaxed);
+        // Stopped before the number was there.
+        if stop.is_on() { stop.stop(); }
+        let (to, mut from, mut err) = (c.stdin.take(), BufReader::new(c.stdout.take().unwrap()), c.stderr.take().unwrap());
+        let mut l = String::new();
+        from.read_line(&mut l).ok();
+        if l.trim() != "ready" {
+            let mut e = String::new();
+            err.read_to_string(&mut e).ok();
+            stop.asking.store(0, Relaxed);
+            let code = c.wait().ok().and_then(|s| s.code());
+            log.add(&e);
+            return Err(if e.contains("No authentication agent") || e.contains("No session for") { End::Why(Why::NoAgent) }
+                // Refused or closed. The one that asked has said so already.
+                else if code == Some(126) || e.contains("Not authorized") || e.contains("dismissed") || stop.is_on() { End::Back }
+                else { End::Why(Why::Pacman(Trouble::Other(crate::formats::clean(e.lines().next().unwrap_or("pkexec"))))) });
+        }
+        stop.asking.store(0, Relaxed);
+        // Whatever it complains about later.
+        std::thread::spawn(move || { let mut b = [0u8; 4096]; while err.read(&mut b).is_ok_and(|n| n > 0) {} });
+        *stop.to.lock().unwrap() = to;
+        Ok(Root { child: c, from, stop, log, tell })
+    }
+
+    fn get(&mut self, o: &Offer, aside: bool, spans: [Span; 2]) -> R<()> {
+        let mut s = String::from(if aside { "get aside\n" } else { "get\n" });
+        for i in o.plan.items.iter().filter(|i| o.targets.contains(&format!("{}/{}", i.repo, i.name))) { s += &format!("want {}\n", line(i)); }
+        for i in &o.plan.items { s += &format!("plan {}\n", line(i)); }
+        self.send(&(s + "go\n"), &[], (0.0, 0.0))?;
+        self.wait([spans[0], spans[1]], o.plan.items.len())
+    }
+    fn put(&mut self, files: &[Sent], plan: &[Item], spans: [Span; 3]) -> R<()> {
+        let mut s = String::from("put\n");
+        for f in files { s += &format!("file {} {} {} {}\n", f.size, f.sum, f.name, f.version); }
+        for i in plan { s += &format!("plan {}\n", line(i)); }
+        self.send(&(s + "go\n"), files, spans[0])?;
+        self.wait([spans[1], spans[2]], plan.len())
+    }
+    fn send(&mut self, head: &str, files: &[Sent], span: Span) -> R<()> {
+        self.log.add(head.trim_end());
+        let mut lock = self.stop.to.lock().unwrap();
+        let Some(to) = &mut *lock else { return Err(End::Back) };
+        if self.stop.is_on() { return Err(End::Back); }
+        // If it's gone, why shows in what it said last.
+        if to.write_all(head.as_bytes()).is_err() { return Ok(()); }
+        let all: u64 = files.iter().map(|f| f.size).sum();
+        let (mut done, mut b, mut last) = (0u64, vec![0u8; 1 << 18], Instant::now());
+        for f in files {
+            let mut at = 0;
+            while at < f.size {
+                if self.stop.is_on() { *lock = None; return Err(End::Back); }
+                let n = b.len().min((f.size - at) as usize);
+                let n = f.file.read_at(&mut b[..n], at).unwrap_or(0);
+                // It got shorter.
+                if n == 0 { *lock = None; return Err(End::Why(Why::Changed)); }
+                if to.write_all(&b[..n]).is_err() { return Ok(()); }
+                at += n as u64;
+                done += n as u64;
+                if last.elapsed().as_millis() > 100 { last = Instant::now(); (self.tell)(News::Now(Doing::Install, along(span, done as f32 / all as f32), true)); }
+            }
+        }
+        to.flush().ok();
+        Ok(())
+    }
+
+    /// Until the job's over. `n` packages are installed.
+    fn wait(&mut self, [load, write]: [Span; 2], n: usize) -> R<()> {
+        let (mut said, mut l) = (String::new(), String::new());
+        let (mut last, mut now, mut part, mut speed, mut safe) = ((Instant::now(), 0u64), 0, load.0, 0u64, true);
+        loop {
+            l.clear();
+            if self.from.read_line(&mut l).unwrap_or(0) == 0 { return Err(Trouble::Other("simi-root".into()).into()); }
+            let (k, v) = l.trim_end().split_once(' ').unwrap_or((l.trim_end(), ""));
+            match k {
+                "done" => return Ok(()),
+                "stopped" => return Err(End::Back),
+                "fail" => return Err(match v.split(' ').next().unwrap_or("") {
+                    "changed" | "sum" => End::Why(Why::Changed),
+                    "space" => Trouble::Space.into(),
+                    _ => match trouble(&said) { Trouble::Other(s) if s.is_empty() => Trouble::Other(v.into()), t => t }.into(),
+                }),
+                "say" => {
+                    let v = &crate::formats::clean(&v.replace("\u{1b}[?25h", ""));
+                    self.log.add(v);
+                    said += v;
+                    said.push('\n');
+                    if safe { continue; }
+                    if ["installing ", "upgrading ", "reinstalling ", "downgrading "].iter().any(|w| v.starts_with(w)) && v.ends_with("...") { now += 1; part = along(write, now as f32 / n.max(1) as f32 * 0.7); }
+                    else if let Some((i, all)) = v.strip_prefix('(').and_then(|v| v.split_once(')')).and_then(|v| v.0.split_once('/')).and_then(|(i, n)| Some((i.trim().parse::<f32>().ok()?, n.parse::<f32>().ok()?))) { part = part.max(along(write, 0.7 + 0.3 * i / all.max(1.0))); }
+                    else { continue; }
+                    (self.tell)(News::Now(Doing::Install, part, false));
+                }
+                "load" => {
+                    let Some((have, all)) = v.split_once(' ').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) else { continue };
+                    let t = last.0.elapsed().as_secs_f64();
+                    if t > 0.4 { let v = (have.saturating_sub(last.1) as f64 / t) as u64; speed = if speed == 0 { v } else { (speed * 3 + v) / 4 }; last = (Instant::now(), have); }
+                    part = part.max(along(load, have as f32 / all.max(1) as f32));
+                    (self.tell)(News::Now(Doing::Load(have, Some(all), speed), part, true));
+                }
+                "write" => { safe = false; part = part.max(write.0); (self.tell)(News::Now(Doing::Install, part, false)); }
+                _ => {}
+            }
+        }
+    }
+}
+impl Drop for Root<'_> {
+    fn drop(&mut self) {
+        // It ends once its input does.
+        *self.stop.to.lock().unwrap() = None;
+        self.child.wait().ok();
+    }
+}

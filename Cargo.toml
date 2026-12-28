@@ -1,0 +1,22 @@
+[package]
+name = "simi"
+version.workspace = true
+edition.workspace = true
+description = "Installs a downloaded package file, or what fits this system in its place"
+
+[[bin]]
+name = "simi"
+path = "src/main.rs"
+
+# The part that runs as root. It links nothing but the C library.
+[[bin]]
+name = "simi-root"
+path = "src/root/main.rs"
+
+[dependencies]
+bowu-core = { path = "../core" }
+bowu-ui = { path = "../ui" }
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
