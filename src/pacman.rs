@@ -38,15 +38,45 @@ pub fn entries(name: &str, version: &str) -> Vec<PathBuf> {
     s.lines().filter(|l| l.starts_with("usr/share/applications/") && l.ends_with(".desktop")).map(|l| Path::new("/").join(l)).collect()
 }
 
-/// Whether an installed package's files are there and as they were packed. It's in the list of what's installed even if pacman was stopped while writing them.
+/// Whether an installed package's files are there and as large as they were packed. It's in the list of what's installed even if pacman was stopped while writing them. What the power took is shorter than it was, so it doesn't take reading them all.
 pub fn is_whole(name: &str) -> bool {
-    // Without its lists, pacman finds nothing wrong.
-    if std::fs::read_dir(LOCAL).into_iter().flatten().flatten().any(|e| check::name_of(&e.path()) == Some(name) && check::is_torn(&e.path())) { return false; }
-    let Ok(o) = Command::new(PACMAN).args(["-Qkk", "--", name]).env("LC_ALL", "C").stdin(Stdio::null()).output() else { return true };
-    o.status.success() || !lacks(&String::from_utf8_lossy(&o.stderr))
+    let Some(d) = std::fs::read_dir(LOCAL).into_iter().flatten().flatten().map(|e| e.path()).find(|p| check::name_of(p) == Some(name) && !check::is_half(p)) else { return true };
+    if check::is_torn(&d) { return false; }
+    let Ok(o) = Command::new("/usr/bin/bsdcat").arg(d.join("mtree")).stdin(Stdio::null()).stderr(Stdio::null()).output() else { return true };
+    let files = std::fs::read_to_string(d.join("files")).unwrap_or_default();
+    match lacks(&String::from_utf8_lossy(&o.stdout), &files, Path::new("/")) {
+        Lacks::Nothing => true, Lacks::Some => false,
+        // pacman knows what it was told to leave out.
+        Lacks::Files => !Command::new(PACMAN).args(["-Qk", "--", name]).env("LC_ALL", "C").stdin(Stdio::null()).output().is_ok_and(|o| String::from_utf8_lossy(&o.stderr).lines().any(|l| l.ends_with("(No such file or directory)"))),
+    }
 }
+/// Whether they're also what was packed, for when there's a reason to doubt it: that takes reading them all.
+pub fn is_sound(name: &str) -> bool { Command::new(PACMAN).args(["-Qkk", "--", name]).env("LC_ALL", "C").stdin(Stdio::null()).output().is_ok_and(|o| !spoilt(&String::from_utf8_lossy(&o.stderr))) }
 /// Settings may be changed, and rights or times too. Those pacman names on another line or for another reason.
-fn lacks(s: &str) -> bool { s.lines().any(|l| l.starts_with("warning: ") && ["(No such file or directory)", "(Size mismatch)", "checksum mismatch)", "(File type mismatch)", "(Symlink path mismatch)"].iter().any(|e| l.ends_with(e))) }
+fn spoilt(s: &str) -> bool { s.lines().any(|l| l.starts_with("warning: ") && ["(No such file or directory)", "(Size mismatch)", "checksum mismatch)", "(File type mismatch)", "(Symlink path mismatch)"].iter().any(|e| l.ends_with(e))) }
+#[derive(PartialEq, Debug)]
+enum Lacks { Nothing, /** A file isn't as large as it was. */ Some, /** One isn't there at all. */ Files }
+/// Settings may be changed: those that `files` names after the others.
+fn lacks(mtree: &str, files: &str, root: &Path) -> Lacks {
+    let own: HashSet<&str> = files.split_once("%BACKUP%").map_or("", |x| x.1).lines().filter_map(|l| Some(l.split_once('\t')?.0)).collect();
+    let mut gone = false;
+    for l in mtree.lines() {
+        let Some((p, rest)) = l.strip_prefix("./").filter(|l| !l.starts_with('.')).and_then(|l| l.split_once(' ')) else { continue };
+        let Some(p) = plain(p) else { continue };
+        let size = rest.split(' ').find_map(|w| w.strip_prefix("size=")?.parse::<u64>().ok());
+        match std::fs::symlink_metadata(root.join(&p)) {
+            Ok(m) => if let Some(n) = size && (!m.is_file() || m.len() != n) && !own.contains(p.as_str()) { return Lacks::Some; },
+            Err(e) => gone |= e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+    if gone { Lacks::Files } else { Lacks::Nothing }
+}
+/// A name as an mtree writes it, with some bytes as "\\040".
+fn plain(s: &str) -> Option<String> {
+    let (mut out, mut b) = (vec![], s.bytes());
+    while let Some(c) = b.next() { out.push(if c == b'\\' { (0..3).try_fold(0u32, |a, _| Some(a * 8 + (b.next()? as char).to_digit(8)?)).and_then(|n| u8::try_from(n).ok())? } else { c }); }
+    String::from_utf8(out).ok()
+}
 
 /// What goes wrong when asking, or later when installing.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -349,8 +379,14 @@ mod tests {
     }
     #[test]
     fn files_that_are_missing() {
-        assert!(lacks("warning: big: /usr/bin/big (No such file or directory)\n") && lacks("warning: big: /usr/share/a (SHA256 checksum mismatch)\n") && lacks("warning: big: /usr/share/a b (Size mismatch)\n"));
-        assert!(!lacks("backup file: big: /etc/big.conf (SHA256 checksum mismatch)\nwarning: big: /usr/share/big (Permissions mismatch)\nwarning: big: /usr/share/x (Permission denied)\nwarning: big: /usr/share/x (Modification time mismatch)\n"));
+        let d = tempfile::tempdir().unwrap();
+        for (p, s) in [("usr/bin/big", "12345"), ("usr/share/a b/微", "123"), ("etc/big.conf", "changed")] { let p = d.path().join(p); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, s).unwrap(); }
+        let m = |more: &str| lacks(&format!("#mtree\n/set type=file uid=0\n./.PKGINFO time=1 size=9\n./usr time=1 type=dir\n./usr/bin/big time=1.0 size=5 sha256digest=ab\n./etc/big.conf time=1 size=2\n{more}"), "%FILES%\netc/big.conf\n\n%BACKUP%\netc/big.conf\tab12\n", d.path());
+        assert_eq!(m("./usr/share/a\\040b/\\345\\276\\256 time=1 size=3\n"), Lacks::Nothing);
+        assert_eq!((m("./usr/bin time=1 size=3\n"), m("./usr/share/a\\040b/\\345\\276\\256 size=4\n")), (Lacks::Some, Lacks::Some));
+        assert_eq!((m("./usr/gone time=1 type=link link=x\n"), m("./usr/gone size=1\n./usr/bin/big size=6\n")), (Lacks::Files, Lacks::Some));
+        assert!(spoilt("warning: big: /usr/bin/big (No such file or directory)\n") && spoilt("warning: big: /usr/share/a (SHA256 checksum mismatch)\n") && spoilt("warning: big: /usr/share/a b (Size mismatch)\n"));
+        assert!(!spoilt("backup file: big: /etc/big.conf (SHA256 checksum mismatch)\nwarning: big: /usr/share/big (Permissions mismatch)\nwarning: big: /usr/share/x (Permission denied)\nwarning: big: /usr/share/x (Modification time mismatch)\n"));
     }
     #[test]
     fn without_what_is_half_there() {

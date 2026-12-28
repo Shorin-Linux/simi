@@ -35,21 +35,28 @@ impl Offer { pub fn allowed(&self) -> Allowed<'_> { match &self.row { Some(r) =>
 #[derive(Debug)]
 pub enum Answer { Offer(Box<Offer>), /** It's installed. */ Have { title: Option<String>, name: String, version: String }, None, /** Nobody could be asked. */ Offline, /** Nobody who'd know gave an answer. */ Server }
 
-/// Also what's installed already, although not all of it is there or as it was.
-pub fn find(f: &Facts, locals: &[Local]) -> (Answer, Option<Local>) {
+/// What's known about a file without asking anybody.
+pub struct Case { row: Option<Row>, makers: Vec<String>, names: Vec<String>, /** Installed already. */ pub local: Option<Local> }
+/// Quickly. The answer as well, if that's all it takes.
+pub fn begin(f: &Facts, locals: &[Local]) -> (Case, Option<Answer>) {
     let row = table::find(&f.name);
     let (makers, names) = if row.is_none() && crate::check::is_name(&f.name) { (makers(f), alike(&f.name)) } else { (vec![], vec![]) };
-    let l = match &row { Some(r) => r.packages.iter().find_map(|p| locals.iter().find(|l| l.name == p[0])), None => names.iter().find_map(|n| locals.iter().find(|l| l.name == *n && is_by(&l.url, &makers))) };
-    let have = |l: &Local| Answer::Have { title: row.as_ref().map(|r| r.title.clone()), name: l.name.clone(), version: l.version.clone() };
-    if let Some(l) = l && pacman::is_whole(&l.name) { return (have(l), None); }
-    let a = match &row { Some(r) => by_table(r.clone(), locals), None => by_name(&names, &makers, locals) };
-    // There's nothing to put it right with.
-    if let (Answer::None, Some(l)) = (&a, l) { return (have(l), None); }
-    (a, l.cloned())
+    let local = match &row { Some(r) => r.packages.iter().find_map(|p| locals.iter().find(|l| l.name == p[0])), None => names.iter().find_map(|n| locals.iter().find(|l| l.name == *n && is_by(&l.url, &makers))) }.cloned();
+    let c = Case { row, makers, names, local };
+    let a = match &c.local { Some(l) => pacman::is_whole(&l.name).then(|| c.have(l)), None => (c.row.is_none() && c.makers.is_empty()).then_some(Answer::None) };
+    (c, a)
+}
+impl Case {
+    fn have(&self, l: &Local) -> Answer { Answer::Have { title: self.row.as_ref().map(|r| r.title.clone()), name: l.name.clone(), version: l.version.clone() } }
+    /// Asks the repositories, then the servers. What's installed isn't whole then.
+    pub fn find(&self, locals: &[Local]) -> Answer {
+        let a = match &self.row { Some(r) => by_table(r.clone(), locals), None => by_name(&self.names, &self.makers, locals) };
+        // There's nothing to put it right with.
+        if let (Answer::None, Some(l)) = (&a, &self.local) { self.have(l) } else { a }
+    }
 }
 
 fn by_name(names: &[String], makers: &[String], locals: &[Local]) -> Answer {
-    if makers.is_empty() { return Answer::None; }
     if let Some(t) = same(names, makers, &pacman::there(names)) { return from_repo(None, &[t], locals); }
     // Whether it's only that one: the AUR would answer then.
     let nobody = |m| if m == Miss::Down && aur::ask(Place::Aur, &names[..1]) == Err(Miss::Down) { Answer::Offline } else { Answer::Server };

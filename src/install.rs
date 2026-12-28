@@ -242,7 +242,7 @@ impl<'a> Root<'a> {
             let (k, v) = l.trim_end().split_once(' ').unwrap_or((l.trim_end(), ""));
             match k {
                 // pacman is content with either.
-                "done" => return if gaps(&said).iter().all(|n| pacman::is_whole(n)) { Ok(said.contains("command failed to execute correctly")) } else { Err(Trouble::Write.into()) },
+                "done" => return if gaps(&said).iter().all(|n| pacman::is_whole(n) && pacman::is_sound(n)) { Ok(said.contains("command failed to execute correctly")) } else { Err(Trouble::Write.into()) },
                 "stopped" => return Err(End::Back),
                 "fail" => return Err(match v.split(' ').next().unwrap_or("") {
                     "changed" | "sum" => End::Why(Why::Changed),

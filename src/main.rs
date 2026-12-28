@@ -30,7 +30,7 @@ fn main() {
     let Some(a) = std::env::args_os().nth(1) else { eprintln!("用法：simi 文件"); std::process::exit(2) };
     match a.to_str() {
         Some("--read") => return read::serve(),
-        Some("--pictures") => return pictures::serve(),
+        Some("--pictures") => return pictures::serve(true),
         Some("--version") => return println!("simi {}", option_env!("BOWU_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))),
         _ => {}
     }
@@ -39,20 +39,26 @@ fn main() {
     // Nobody else of this user's may look over our shoulder, or into the pipe that leads to root.
     // SAFETY: only tells the kernel.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0); }
-    let theme = bowu_core::theme::load();
+    let began = std::time::Instant::now();
     let (to, from) = mpsc::channel();
     // There's no window to wake yet when the first answers come.
     let waker: Arc<Mutex<Option<bowu_ui::window::Waker>>> = Arc::default();
     let w = waker.clone();
-    let file = app::begin(&path, &to, move || if let Ok(w) = w.lock() && let Some(w) = &*w { w.wake(); });
+    let wake = move || if let Ok(w) = w.lock() && let Some(w) = &*w { w.wake(); };
+    let (t, k) = (to.clone(), wake.clone());
+    let pics = pictures::Pictures::new(move |g| { t.send(app::Msg::Picture(g)).ok(); k(); });
+    // It takes longer to start than anything else that's needed.
+    pics.prepare();
+    let file = app::begin(&path, &to, wake);
+    // The very first window has to be right too.
+    if !bowu_core::theme::is_known() { bowu_core::theme::refresh_interface(); }
+    let theme = bowu_core::theme::load();
     let family = theme.font.clone();
     let running = app::Running::default();
     let (path, job) = (path.clone(), running.clone());
     let r = bowu_ui::window::run("simi", "安装软件包", None, (440, 286), (440, 286), &family, |w| {
         *waker.lock().unwrap() = Some(w.waker());
-        let mut a = app::App::new(theme, w.waker(), path, from, to, file, job);
-        a.first(w);
-        a
+        app::App::new(theme, pics, w, path, (from, to), file, job, began)
     });
     // The window is gone, but pacman mustn't be left half way. What can still be stopped is.
     let job = running.lock().ok().and_then(|mut j| j.take());

@@ -3,6 +3,7 @@
 use bowu_core::human_size;
 use bowu_core::theme::Rgba;
 use bowu_ui::el::{Color, Cut, col, el, picture, row, text};
+use bowu_ui::paint::Painter;
 
 use crate::app::{Act, App, Page, Sign};
 use crate::install::{Doing, Why};
@@ -23,7 +24,7 @@ fn look(s: &App) -> Look {
 
 const PAD: f32 = 24.0;
 const GAP: f32 = 16.0;
-const FACE: f32 = 60.0;
+pub const FACE: f32 = 60.0;
 const BUTTON: f32 = 36.0;
 impl Look {
     /// The mock-up's sizes at its own size of the text.
@@ -31,6 +32,8 @@ impl Look {
     fn wide(&self) -> f32 { 440.0 * self.k() }
     fn line(&self) -> f32 { self.u * 1.5 }
     fn row(&self) -> f32 { self.line() + 18.0 }
+    /// The card with what was found, with this many rows under it.
+    fn found(&self, rows: usize) -> f32 { self.line() * 2.0 + 28.0 + rows as f32 * (self.row() + 1.0) }
     fn t(&self, s: impl Into<String>) -> El { text(s, self.u, self.text).line(self.line()) }
     fn s(&self, s: impl Into<String>) -> El { text(s, self.u, self.dim).line(self.line()) }
 }
@@ -48,8 +51,8 @@ fn facts(s: &App) -> Vec<Fact> {
     let (Page::Ask, Some(f)) = (&s.page, &s.facts) else { return v };
     if f.size > 0 { add("占用空间", human_size(f.size), false, None); }
     // Not what's said above the card already.
-    let needs = if let Some(Trouble::Needs(_) | Trouble::Old | Trouble::Aged) = s.but() { vec![] } else { needs(s) };
-    if !needs.is_empty() { let (t, all) = list(&needs); add("依赖", t, false, all); }
+    let needs = if let Some(Trouble::Needs(_) | Trouble::Old | Trouble::Aged) = s.but() { &[][..] } else { &s.needs };
+    if !needs.is_empty() { let (t, all) = list(needs); add("依赖", t, false, all); }
     if !f.script.is_empty() { add("安装脚本", "以管理员身份运行".into(), false, Some(f.script.clone())); }
     let (value, warn) = match &s.sign { None => (String::new(), false), Some(Sign::Repo(r)) => (r.clone(), false), Some(Sign::By(n)) => (n.clone(), false), Some(Sign::Strange) => ("未知签名".into(), true), Some(Sign::Wrong | Sign::None) => ("没有签名".into(), true) };
     add("来源", value, warn, None);
@@ -62,7 +65,7 @@ fn list(v: &[String]) -> (String, Option<String>) {
     (format!("{} 等 {} 个", v[..if long(2) { 1 } else { 2 }].join("、"), v.len()), Some(v.join("\n")))
 }
 /// What would be installed with it: those it names itself first, then what these need.
-fn needs(s: &App) -> Vec<String> {
+pub fn needs(s: &App) -> Vec<String> {
     let (Some(f), Some(l)) = (&s.facts, &s.locals) else { return vec![] };
     let mut v: Vec<String> = crate::pacman::missing(&f.depends, l).iter().map(|d| crate::versions::wish(d).0.to_owned()).collect();
     if let Some(Ok(p)) = &s.plan {
@@ -102,8 +105,17 @@ fn note(s: &App) -> Option<String> {
         _ => return None,
     })
 }
-/// How many lines that takes. A guess that's rather too high, as nothing has been measured yet.
-fn lines(l: &Look, t: &str) -> f32 { let w: f32 = t.chars().map(|c| if c.is_ascii() { 0.56 } else { 1.0 }).sum::<f32>() * l.u; if w > l.wide() - PAD * 2.0 { 2.0 } else { 1.0 } }
+/// How many lines that takes.
+fn lines(s: &App, t: &str) -> f32 { s.measured.as_ref().filter(|m| m.0 == t).map_or(1.0, |m| m.1) }
+
+pub fn measure(s: &App, p: &mut Painter, k: f32) -> Option<(String, f32)> {
+    let (l, t) = (look(s), note(s)?);
+    if s.measured.as_ref().is_some_and(|m| m.0 == t) { return s.measured.clone(); }
+    let mut e: El = col().child(l.t(t.clone()).w_full().cut(Cut::Wrap(2)));
+    e.layout(p, k, [0.0, 0.0, l.wide() - PAD * 2.0, 999.0]);
+    let n = (e.kids[0].rect[3] / l.line()).round();
+    Some((t, n))
+}
 
 /// Everything that takes keys, in order.
 pub fn stops(s: &App) -> Vec<Act> {
@@ -134,10 +146,12 @@ fn buttons(s: &App) -> Vec<(&'static str, bool, Act, bool)> {
 pub fn size(s: &App) -> (f32, f32) {
     let l = look(s);
     let mut h = PAD * 2.0 + FACE + GAP + BUTTON;
-    if let Some(t) = note(s) { h += GAP + lines(&l, &t) * l.line(); }
+    if let Some(t) = note(s) { h += GAP + lines(s, &t) * l.line(); }
     match &s.page {
         Page::Ask => { let n = facts(s).len() as f32; h += GAP + n * l.row() + 8.0 + (n - 1.0).max(0.0); }
-        Page::Match(_) => h += GAP + l.line() * 2.0 + 28.0 + facts(s).len() as f32 * (l.row() + 1.0),
+        // As large as what's found may be, so that nothing has to move for it.
+        Page::Reading | Page::Search => h = PAD * 2.0 + FACE + GAP * 3.0 + BUTTON + l.line() + l.found(1),
+        Page::Match(_) => h += GAP + l.found(facts(s).len()),
         // The bar, which leaves its place behind.
         Page::Work { .. } | Page::Done { .. } | Page::Failed(_) | Page::Left => h += GAP + 6.0,
         _ => {}
@@ -200,7 +214,7 @@ pub fn view(s: &App) -> El {
         let list = col().key("open").w_full().grow(1.0).px(15.0).py(10.0).gap(2.0).scroll(s.scroll).children(lines);
         v = v.child(card(&l).grow(1.0).child(ring(fact(&l, i, f, true), Act::Row(i), 7.0)).child(el().w_full().h(1.0).fill(l.rule)).child(list));
     } else {
-        if let Some(t) = note(s) { let but = matches!(&s.page, Page::Ask) && s.but().is_some(); v = v.child(l.t(t.clone()).w_full().h(lines(&l, &t) * l.line()).cut(Cut::Wrap(2)).key(if but { "but" } else { "" })); }
+        if let Some(t) = note(s) { let but = matches!(&s.page, Page::Ask) && s.but().is_some(); v = v.child(l.t(t.clone()).w_full().h(lines(s, &t) * l.line()).cut(Cut::Wrap(2)).key(if but { "but" } else { "" })); }
         match &s.page {
             Page::Ask => {
                 let mut c = card(&l).py(4.0);
@@ -211,13 +225,15 @@ pub fn view(s: &App) -> El {
                 // It's larger on the next page, and shouldn't be missing there at first.
                 s.face(FACE);
                 let t = col().grow(1.0).child(l.t(s.title()).bold().w_full().cut(Cut::End)).child(l.s(format!("{} {} · {}", o.name, o.version, o.from)).w_full().cut(Cut::End));
-                let mut c = card(&l).child(row().w_full().px(15.0).py(14.0).gap(13.0).center_y().child(picture(s.face(40.0), 40.0, l.text)).child(t));
+                // It takes the place a row was kept for.
+                let mut c = card(&l).h(l.found(facts.len()) + (s.tall - size(s).1).clamp(0.0, l.row() + 1.0)).child(row().w_full().grow(1.0).px(15.0).py(14.0).gap(13.0).center_y().child(picture(s.face(40.0), 40.0, l.text)).child(t));
                 for (i, f) in facts.iter().enumerate() { c = c.child(row().w_full().px(15.0).child(el().w_full().h(1.0).fill(l.rule))).child(ring(fact(&l, i, f, false), Act::Row(i), 7.0)); }
                 v = v.child(c);
             }
             Page::Work { part, .. } => {
                 let w = l.wide() - PAD * 2.0;
-                v = v.child(row().w_full().h(6.0).radius(3.0).fill(l.field).child(el().size((w * part.clamp(0.0, 1.0)).max(6.0), 6.0).radius(3.0).fill(l.accent)));
+                let bar = row().w_full().h(6.0).radius(3.0).fill(l.field).child(el().size((w * part.clamp(0.0, 1.0)).max(6.0), 6.0).radius(3.0).fill(l.accent));
+                v = v.child(col().w_full().grow(1.0).child(el().grow(1.0)).child(bar).child(el().grow(1.0)));
             }
             _ => {}
         }
@@ -229,7 +245,7 @@ pub fn view(s: &App) -> El {
     };
     let last = row().w_full().h(BUTTON).gap(10.0).child(el().grow(1.0)).children(buttons(s).into_iter().map(push));
     // At the bottom, however much is above.
-    v.child(if s.open.is_some() { last } else { col().w_full().grow(1.0).child(el().grow(1.0)).child(last) })
+    v.child(if s.open.is_some() || matches!(s.page, Page::Work { .. }) { last } else { col().w_full().grow(1.0).child(el().grow(1.0)).child(last) })
 }
 fn card(l: &Look) -> El { col().w_full().radius(11.0).fill(l.card).border(l.rule) }
 fn fact(l: &Look, i: usize, f: &Fact, open: bool) -> El {

@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use bowu_core::icons::Icons;
 use bowu_core::theme::{self, Theme};
 use bowu_ui::keys::Key;
-use bowu_ui::paint::{Painter, Pixels};
+use bowu_ui::paint::{Painter, Pixels, Quad};
 use bowu_ui::window::{Button, Cursor, Event, Program, Waker, Window};
 
-use crate::find::{self, Answer, Offer};
+use crate::find::{self, Answer, Case, Offer};
 use crate::formats::{Facts, Kind};
 use crate::install::{self, Doing, Job, News, Shown, Stop, Why};
 use crate::pacman::{self, Local, Plan, Trouble};
@@ -33,7 +33,7 @@ pub enum Msg {
     Said(Said), Locals(Vec<Local>),
     /** It can't be read at all: why. */ Bad(&'static str),
     /** The file's sum, and when it was read. */ Sum(Option<String>), Plan(Result<Plan, Trouble>), Sign(Sign),
-    Found(Answer, Option<Local>), News(News), Picture(Got), Interface,
+    /** What's known without asking anybody, and the answer if that's enough. */ Case(Case, Option<Answer>), Found(Answer), News(News), Picture(Got), Interface,
 }
 
 /// What's in the window.
@@ -47,12 +47,12 @@ pub enum Page {
 
 pub struct App {
     pub theme: Theme, icons: Icons, pics: Pictures, shown: RefCell<HashMap<(PathBuf, u32), Option<Rc<Pixels>>>>, asked: RefCell<Vec<(PathBuf, u32)>>, pub scale: Cell<f32>,
-    waker: Waker, to: mpsc::Sender<Msg>, from: mpsc::Receiver<Msg>,
+    /** Pictures that have come. */ came: usize, began: Instant, waker: Waker, to: mpsc::Sender<Msg>, from: mpsc::Receiver<Msg>,
     path: PathBuf, pub file_name: String, file: Option<(File, install::Stamp)>,
     pub page: Page, pub facts: Option<Facts>, /** What the menu calls it. */ pub called: Option<String>, face: Option<PathBuf>, /** Its icon's name, once it's installed. */ mark: Option<String>, /** All of the file has been read. */ whole: bool, /** Whether to go on waiting for the package's own icon. */ patient: bool,
     pub locals: Option<Vec<Local>>, sum: Option<Option<String>>, pub plan: Option<Result<Plan, Trouble>>, pub sign: Option<Sign>,
-    /** What was offered, for trying again. */ offer: Option<Box<Offer>>, /** The menu entry of what's installed, but not whole. It may be so on purpose. */ pub old: Option<PathBuf>, /** The password is being asked for. */ pub asking: bool, job: Running,
-    tall: f32, /** What that height is for. */ stage: u8, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, down: Option<Act>, tree: crate::view::El, mouse: Option<(f32, f32)>, family: String,
+    case: Option<Arc<Case>>, /** What was offered, for trying again. */ offer: Option<Box<Offer>>, /** The menu entry of what's installed, but not whole. It may be so on purpose. */ pub old: Option<PathBuf>, /** Why the package itself can't be installed. */ hurdle: Option<Trouble>, /** What comes with it. */ pub needs: Vec<String>, /** The password is being asked for. */ pub asking: bool, job: Running,
+    /** How high the window is by itself. */ pub tall: f32, /** The text under the head, and how many lines it takes. */ pub measured: Option<(String, f32)>, /** Something else is there than before. */ turn: bool, /** What was, and since when it's giving way. */ last: Option<(crate::view::El, Instant)>, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, down: Option<Act>, tree: Option<crate::view::El>, mouse: Option<(f32, f32)>, family: String,
 }
 
 /// What's being installed, and what people call it. It goes on when the window doesn't.
@@ -60,33 +60,32 @@ pub type Running = Arc<Mutex<Option<(Arc<Stop>, std::thread::JoinHandle<News>, S
 
 /// So long an icon may take before another one stands in for it.
 const PATIENCE: Duration = Duration::from_millis(600);
+/// So long after the start the window opens, whatever is still missing. For icons alone it doesn't wait as long.
+const LATEST: Duration = Duration::from_millis(400);
+const ICONS: Duration = Duration::from_millis(200);
+/// How long a page takes to give way to the next.
+const FADE: Duration = Duration::from_millis(150);
 
 impl App {
-    pub fn new(theme: Theme, waker: Waker, path: PathBuf, from: mpsc::Receiver<Msg>, to: mpsc::Sender<Msg>, file: Option<(File, install::Stamp)>, job: Running) -> Self {
-        let (t, w) = (to.clone(), waker.clone());
-        let pics = Pictures::new(move |g| { t.send(Msg::Picture(g)).ok(); w.wake(); });
+    pub fn new(theme: Theme, pics: Pictures, w: &mut Window, path: PathBuf, (from, to): (mpsc::Receiver<Msg>, mpsc::Sender<Msg>), file: Option<(File, install::Stamp)>, job: Running, began: Instant) -> Self {
+        w.wake_after(LATEST.saturating_sub(began.elapsed()));
+        let waker = w.waker();
+        // What was sent before there was one.
+        waker.wake();
         let file_name = crate::formats::clean(&path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
         App {
-            icons: Icons::new(&theme.icon_theme), theme, pics, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
-            locals: None, sum: None, plan: None, sign: None, offer: None, old: None, asking: false, job, tall: 0.0, stage: 0, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, tree: bowu_ui::el::el(), mouse: None, family: String::new(),
+            icons: Icons::new(&theme.icon_theme), theme, pics, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, began, waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
+            locals: None, sum: None, plan: None, sign: None, case: None, offer: None, old: None, hurdle: None, needs: vec![], asking: false, job, tall: 0.0, measured: None, turn: false, last: None, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, tree: None, mouse: None, family: String::new(),
         }
     }
     /// Does something on another thread, and has what comes of it sent here.
     fn spawn(&self, f: impl FnOnce() -> Msg + Send + 'static) { let (t, w) = (self.to.clone(), self.waker.clone()); std::thread::spawn(move || { t.send(f()).ok(); w.wake(); }); }
 
-    /// Waits for a moment, so that the window opens with what it's about already in it.
-    pub fn first(&mut self, w: &mut Window) {
-        let end = Instant::now() + Duration::from_millis(250);
-        while (self.facts.is_none() || self.locals.is_none() || self.facts.as_ref().is_some_and(|f| f.kind == Kind::Arch) && self.face.is_none() && !self.whole && Instant::now() + Duration::from_millis(170) < end) && !matches!(self.page, Page::Bad(_)) {
-            let Ok(m) = self.from.recv_timeout(end.saturating_duration_since(Instant::now())) else { break };
-            self.take(m, w);
-        }
-        self.fit(w);
-        w.wake_after(PATIENCE);
-        self.spawn(|| { theme::refresh_interface(); Msg::Interface });
-    }
-
     fn take(&mut self, m: Msg, w: &mut Window) {
+        let new = matches!(m, Msg::Locals(_) | Msg::Plan(_) | Msg::Said(Said::Facts(_)));
+        let kind = std::mem::discriminant::<Doing>;
+        // How far something is changes all the time.
+        self.turn |= !matches!((&m, &self.page), (Msg::News(News::Now(d, ..)), Page::Work { doing: Some(o), .. }) if kind(d) == kind(o));
         match m {
             Msg::Bad(s) => self.page = Page::Bad(s.into()),
             Msg::Locals(l) => { self.locals = Some(l); self.go_on(); }
@@ -106,17 +105,18 @@ impl App {
             Msg::Sum(s) => { if s.is_none() { self.page = Page::Bad("无法读取文件".into()); } self.sum = Some(s); }
             Msg::Plan(p) => { if p == Err(Trouble::Broken) { self.page = Page::Bad("安装包已损坏".into()); } self.plan = Some(p); }
             Msg::Sign(s) => { if s == Sign::Wrong { self.page = Page::Bad("安装包与签名不符，可能已损坏".into()); } self.sign = Some(s); }
-            Msg::Found(a, old) => { self.old = old.and_then(|l| entry(&l.name, &l.version)).map(|e| e.0); match a {
-                Answer::Offer(o) => self.page = Page::Match(o),
-                Answer::Have { title, name, version } => { if title.is_some() { self.called = title; } self.done(&name, version, false); }
-                Answer::None => self.page = Page::Nothing,
-                Answer::Offline => self.page = Page::Offline(Trouble::Offline),
-                Answer::Server => self.page = Page::Offline(Trouble::Server),
-            } }
+            Msg::Case(c, a) => {
+                if let Some((p, e)) = c.local.as_ref().and_then(|l| entry(&l.name, &l.version)) { (self.old, self.mark) = (Some(p), Some(e.icon).filter(|i| !i.is_empty())); }
+                self.case = Some(Arc::new(c));
+                match a { Some(a) => self.found(a), None => self.search() }
+            }
+            Msg::Found(a) => self.found(a),
             Msg::News(n) => self.news(n),
-            Msg::Picture(g) => { if let Some(k) = self.asked.borrow().get(g.id as usize).cloned() { self.shown.borrow_mut().insert(k, (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), apart: None }))); } }
-            Msg::Interface => { let t = theme::load(); if t != self.theme { self.icons = Icons::new(&t.icon_theme); self.theme = t; self.shown.borrow_mut().clear(); } }
+            // One is only the helper saying it's ready.
+            Msg::Picture(g) => if let Some(k) = self.asked.borrow().get(g.id as usize).cloned() { self.came += 1; self.shown.borrow_mut().insert(k, (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), apart: None }))); },
+            Msg::Interface => { let t = theme::load(); if t != self.theme { self.icons = Icons::new(&t.icon_theme); self.theme = t; self.measured = None; self.shown.borrow_mut().clear(); } }
         }
+        if new { self.learn(); }
         self.at = self.at.filter(|a| crate::view::stops(self).contains(a));
     }
 
@@ -124,7 +124,7 @@ impl App {
     fn go_on(&mut self) {
         let (Some(f), Some(l)) = (&self.facts, &self.locals) else { return };
         if !matches!(self.page, Page::Reading) { return; }
-        if f.kind != Kind::Arch { return self.search(); }
+        if f.kind != Kind::Arch { let (f, l) = (f.clone(), l.clone()); return self.spawn(move || { let (c, a) = find::begin(&f, &l); Msg::Case(c, a) }); }
         if !pacman::runs_here(&f.arch) { self.page = Page::Bad("不适用于这台电脑".into()); return; }
         self.page = Page::Ask;
         let Some((file, _)) = &self.file else { return };
@@ -143,14 +143,30 @@ impl App {
     }
     fn search(&mut self) {
         self.page = Page::Search;
-        if let (Some(f), Some(l)) = (self.facts.clone(), self.locals.clone()) { self.spawn(move || { let (a, old) = find::find(&f, &l); Msg::Found(a, old) }); }
+        if let (Some(c), Some(l)) = (self.case.clone(), self.locals.clone()) { self.spawn(move || Msg::Found(c.find(&l))); }
+    }
+    fn found(&mut self, a: Answer) {
+        match a {
+            Answer::Offer(o) => self.page = Page::Match(o),
+            Answer::Have { title, name, version } => { if title.is_some() { self.called = title; } self.done(&name, version, false); }
+            Answer::None => self.page = Page::Nothing,
+            Answer::Offline => self.page = Page::Offline(Trouble::Offline),
+            Answer::Server => self.page = Page::Offline(Trouble::Server),
+        }
     }
 
     /// The version that's there already.
     pub fn have(&self) -> Option<&str> { let n = if let Page::Match(o) = &self.page { &o.name } else { &self.facts.as_ref()?.name }; self.locals.as_ref()?.iter().find(|l| l.name == *n).map(|l| l.version.as_str()) }
     /// Why the package can't be installed.
     pub fn but(&self) -> Option<Trouble> {
-        if let Page::Match(o) = &self.page { return o.but.clone(); }
+        if let Page::Match(o) = &self.page { o.but.clone() } else { self.hurdle.clone() }
+    }
+    /// What follows for a package from it and what's installed. That's asked for in every frame, and takes far too long for one.
+    fn learn(&mut self) {
+        if self.facts.as_ref().is_none_or(|f| f.kind != Kind::Arch) || self.locals.is_none() { return; }
+        (self.hurdle, self.needs) = (self.trouble(), crate::view::needs(self));
+    }
+    fn trouble(&self) -> Option<Trouble> {
         let f = self.facts.as_ref()?;
         let own = Local { name: f.name.clone(), version: f.version.clone(), conflicts: f.conflicts.clone(), provides: f.provides.clone(), ..Default::default() };
         let hit = pacman::conflicts(&[own], self.locals.as_deref().unwrap_or(&[]));
@@ -213,12 +229,13 @@ impl App {
     fn stop(&self) { if let Some((s, ..)) = &*self.job.lock().unwrap() { s.stop(); } }
 
     pub fn act(&mut self, a: Act, w: &mut Window) {
+        self.turn = true;
         match a {
             Act::Main if !self.ready() => {}
             Act::Main => if let Page::Done { open: Some(p), .. } = &self.page { launch(p); w.close(); } else { self.install(false); },
             Act::Open => if let Some(p) = &self.old { launch(p); w.close(); },
             Act::Leave => if let Page::Work { safe, .. } = &self.page { if *safe { self.stop(); } } else { self.stop(); w.close(); },
-            Act::Again => match &self.page { Page::Offline(_) => self.search(), p => { let left = matches!(p, Page::Left); self.ask_again(); self.locals = Some(pacman::locals()); self.install(left); } },
+            Act::Again => match &self.page { Page::Offline(_) => self.search(), p => { let left = matches!(p, Page::Left); self.ask_again(); self.locals = Some(pacman::locals()); self.learn(); self.install(left); } },
             // Its folder, if nothing opens texts.
             Act::Log => { std::thread::spawn(|| { let l = install::log_file(); if !std::process::Command::new("gio").arg("open").arg(&l).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) && let Some(d) = l.parent() { bowu_core::apps::open(&[d.to_owned()]).ok(); } }); }
             Act::Row(i) => { self.open = if self.open == Some(i) { None } else { Some(i) }; self.scroll = 0.0; }
@@ -244,12 +261,13 @@ impl App {
             _ => {}
         }
     }
-    fn fit(&mut self, w: &mut Window) {
-        // It may grow when there's more to say, but only shrinks when there's no question any more.
+    /// What a press there would do.
+    fn under(&self, x: f32, y: f32) -> Option<Act> { self.tree.as_ref()?.hit(x, y, &|e| e.action.is_some())?.action }
+    fn fit(&mut self, p: &mut Painter, w: &mut Window) {
+        self.measured = crate::view::measure(self, p, self.scale.get());
         let (wide, tall) = crate::view::size(self);
-        let stage = match &self.page { Page::Work { .. } | Page::Done { .. } | Page::Failed(_) | Page::Left => 2, Page::Ask if self.but().is_some() => 1, Page::Bad(_) => 3, _ => 0 };
-        if stage != self.stage { (self.stage, self.tall) = (stage, 0.0); }
-        self.tall = self.tall.max(tall);
+        // The pages take turns in one place, so it never shrinks once somebody has seen it.
+        self.tall = if w.is_early() { tall } else { self.tall.max(tall) };
         w.resize(wide.round() as i32, self.tall.round() as i32);
     }
 
@@ -347,42 +365,86 @@ impl Program for App {
     fn event(&mut self, e: Event, w: &mut Window) {
         match e {
             Event::Wake => while let Ok(m) = self.from.try_recv() { self.take(m, w); },
-            Event::Timer => self.patient = false,
+            Event::Timer => { let t = self.began.elapsed(); if t >= PATIENCE { (self.patient, self.turn) = (false, true); } else if !w.is_early() { w.wake_after(PATIENCE - t); } }
             Event::Close => { self.stop(); w.close(); }
             Event::Key(k) => self.key(k, w),
             Event::Motion(x, y) => {
                 self.mouse = Some((x, y));
-                let hot = self.tree.hit(x, y, &|e| e.action.is_some());
+                let hot = self.tree.as_ref().and_then(|t| t.hit(x, y, &|e| e.action.is_some()));
                 let (key, on) = (hot.map_or(String::new(), |e| e.key.clone()), hot.is_some());
                 w.set_cursor(if on { Cursor::Pointer } else { Cursor::Default });
                 if key == self.hot { return; }
                 self.hot = key;
             }
             Event::Leave => { self.mouse = None; self.hot.clear(); self.down = None; }
-            Event::Down { button: Button::Left, x, y, .. } => { self.down = self.tree.hit(x, y, &|e| e.action.is_some()).and_then(|e| e.action); self.at = None; }
-            Event::Up { button: Button::Left, x, y } => { let up = self.tree.hit(x, y, &|e| e.action.is_some()).and_then(|e| e.action); if let Some(a) = self.down.take() && up == Some(a) { self.act(a, w); } }
+            Event::Down { button: Button::Left, x, y, .. } => { self.down = self.under(x, y); self.at = None; }
+            Event::Up { button: Button::Left, x, y } => if let Some(a) = self.down.take() && self.under(x, y) == Some(a) { self.act(a, w); },
             Event::Scroll { dy, .. } if self.open.is_some() => self.scroll += dy,
             _ => return,
         }
-        self.fit(w);
         w.redraw();
     }
-    fn draw(&mut self, p: &mut Painter, _: &mut Window, size: (f32, f32), k: f32) {
+    fn opens(&mut self, p: &mut Painter, w: &mut Window) -> bool {
+        let (t, unknown) = (self.began.elapsed(), matches!(self.page, Page::Reading));
+        if unknown && t < LATEST { return false; }
+        self.scale.set(w.scale());
+        self.fit(p, w);
+        // Asks for the pictures.
+        crate::view::view(self);
+        let bare = self.came < self.asked.borrow().len() || matches!(self.page, Page::Ask | Page::Done { .. }) && !self.whole && self.face(crate::view::FACE).is_none();
+        if bare && t < ICONS { w.wake_after(ICONS - t); return false; }
+        w.wake_after(PATIENCE.saturating_sub(t));
+        self.spawn(|| { theme::refresh_interface(); Msg::Interface });
+        true
+    }
+    fn draw(&mut self, p: &mut Painter, w: &mut Window, size: (f32, f32), k: f32) {
         self.scale.set(k);
         if self.family != self.theme.font { if !self.family.is_empty() { p.fonts = bowu_ui::font::Fonts::new(&self.theme.font); p.forget(); } self.family = self.theme.font.clone(); }
+        self.fit(p, w);
         let mut t = crate::view::view(self);
         t.layout(p, k, [0.0, 0.0, size.0 / k, size.1 / k]);
         if let Some(e) = t.find(&|e| e.key == "open") { self.scroll = e.scroll.unwrap_or(0.0); }
+        if std::mem::take(&mut self.turn) && self.last.is_none() { self.last = self.tree.take().filter(|o| o.rect == t.rect).map(|o| (o, Instant::now())); }
+        // Its first step comes at once.
+        let part = |since: Instant| (since.elapsed() + Duration::from_millis(16)).as_secs_f32() / FADE.as_secs_f32();
+        self.last.take_if(|l| part(l.1) >= 1.0 || l.0.rect != t.rect);
+        if let Some((o, _)) = &self.last { o.paint(p, k, "", false); }
+        let old = std::mem::take(&mut p.quads);
         t.paint(p, k, &self.hot, self.down.is_some());
-        self.tree = t;
+        if let Some((_, since)) = &self.last {
+            if old == p.quads { self.last = None; } else { p.quads = mix(&old, &p.quads, part(*since).min(1.0)); w.redraw_briefly(); }
+        }
         // Something else may be under the pointer now.
-        if let Some((x, y)) = self.mouse { self.hot = self.tree.hit(x, y, &|e| e.action.is_some()).map_or(String::new(), |e| e.key.clone()); }
+        if let Some((x, y)) = self.mouse { self.hot = t.hit(x, y, &|e| e.action.is_some()).map_or(String::new(), |e| e.key.clone()); }
+        self.tree = Some(t);
     }
+}
+
+/// Between two pages: what only one of them has fades, and what both have stays as it is.
+fn mix(old: &[Quad], new: &[Quad], part: f32) -> Vec<Quad> {
+    let at = |q: &Quad, k: f32| { let mut q = *q; q.color[3] = (f32::from(q.color[3]) * k).round() as u8; q };
+    let (mut out, mut i) = (Vec::with_capacity(old.len() + new.len()), 0);
+    for q in new {
+        let Some(n) = old[i..].iter().position(|o| o == q) else { out.push(at(q, part)); continue };
+        out.extend(old[i..i + n].iter().map(|q| at(q, 1.0 - part)));
+        out.push(*q);
+        i += n + 1;
+    }
+    out.extend(old[i..].iter().map(|q| at(q, 1.0 - part)));
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bowu_ui::paint::Kind;
+    #[test]
+    fn between_two_pages() {
+        let q = |x: f32, a: u8| Quad { rect: [x, 0.0, 9.0, 9.0], clip: [0.0; 4], uv: [0.0; 4], color: [1, 2, 3, a], radius: 0.0, line: 0.0, kind: Kind::Rect, apart: 0 };
+        let (old, new) = ([q(0.0, 255), q(1.0, 200), q(9.0, 255)], [q(0.0, 255), q(2.0, 100), q(9.0, 255), q(3.0, 100)]);
+        assert_eq!(mix(&old, &new, 0.25), [q(0.0, 255), q(2.0, 25), q(1.0, 150), q(9.0, 255), q(3.0, 25)]);
+        assert_eq!(mix(&new, &new, 0.5), new);
+    }
     #[test]
     fn whose_signature() {
         let good = "[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG 498EF247F340C1E0 Fabian Bornschein <fabiscafe@archlinux.org>\n[GNUPG:] VALIDSIG 5E6D 2026\n[GNUPG:] TRUST_FULLY 0 pgp\n";
