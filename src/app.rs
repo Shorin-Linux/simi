@@ -595,8 +595,8 @@ impl Program for App {
         let place = [self.origin[0], self.origin[1], wide, high];
         let strip = |t: &view::El| t.find(&|e| e.key == "strip").is_some();
         self.last.take_if(|l| l.is_over());
-        // A page that has begun to come is let in before the next one takes its place.
-        let held = if self.turn && self.last.as_ref().is_some_and(Turn::has_come) { self.tree.take().filter(|o| o.rect == place) } else { None };
+        // A page that has begun to come is let in before the next one takes its place. In a window of another size nothing comes any more.
+        let held = if self.turn && self.last.as_ref().is_some_and(|l| l.has_come() && l.page.rect == place) { self.tree.take().filter(|o| o.rect == place) } else { None };
         let t = match held {
             Some(mut t) => { if let Some(m) = &self.moving { renew(&mut t, m); } t }
             None => {

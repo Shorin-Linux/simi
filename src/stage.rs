@@ -143,7 +143,9 @@ impl App {
 
     /// The coloured button, if there is one, or what Enter does.
     pub fn stage_main(&self) -> Act {
-        match self.stage.as_ref().map(|s| &s.scene) { Some(Scene::Ask) => Act::Carry, Some(Scene::Here(_)) => Act::Open, Some(Scene::Fuse | Scene::Left | Scene::Quit | Scene::Failed(.., true)) => Act::Again, _ => Act::Leave }
+        match self.stage.as_ref().map(|s| &s.scene) { Some(Scene::Ask) => Act::Carry, Some(Scene::Here(_)) => Act::Open, Some(Scene::Fuse | Scene::Left | Scene::Quit | Scene::Failed(.., true)) => Act::Again,
+            // It's at work, and Enter isn't for stopping that.
+            Some(Scene::Reading | Scene::Getting(..) | Scene::Busy) => Act::Main, _ => Act::Leave }
     }
     pub fn stage_act(&mut self, a: Act, w: &mut Window) {
         let asking = self.asking;
@@ -488,6 +490,12 @@ mod tests {
         assert_eq!(can(&s), [Act::Open, Act::Remove]);
         s.on().job = Some((Arc::default(), std::thread::spawn(|| ()), Instant::now()));
         assert!(can(&s).is_empty() && s.allows(Act::Leave));
+        // Enter doesn't stop what's at work.
+        for (scene, main) in [(Scene::Reading, false), (Scene::Busy, false), (Scene::Getting(None, 0.0, true), false), (Scene::Gone, true)] {
+            s.on().scene = scene;
+            let a = s.stage_main();
+            assert_eq!(s.allows(a), main);
+        }
         // What the program needs is asked for once, however often it's answered.
         s.stage = Some(Stage::new());
         s.on().scene = Scene::Fuse;
