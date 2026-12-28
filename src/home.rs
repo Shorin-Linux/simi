@@ -199,20 +199,35 @@ fn fresh(p: &Path, b: &[u8], passing: bool) -> R<()> {
     Ok(f.sync_all()?)
 }
 fn c(p: &Path) -> R<std::ffi::CString> { std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| No::Write) }
+/// What the file system is taken to be able to do, which only the tests change: 3 is to swap two files, 2 to move one to where nothing is, 1 to have two names for one.
+fn can(n: u8) -> bool {
+    #[cfg(test)]
+    return tests::ABLE.load(Relaxed) >= n;
+    #[cfg(not(test))]
+    { let _ = n; true }
+}
 /// To a place where nothing may be yet.
 fn rename(a: &Path, b: &Path) -> R<()> {
     let (x, y) = (c(a)?, c(b)?);
     // SAFETY: two paths, for as long as the call takes.
-    if unsafe { libc::renameat2(libc::AT_FDCWD, x.as_ptr(), libc::AT_FDCWD, y.as_ptr(), libc::RENAME_NOREPLACE) } == 0 { return Ok(()); }
+    let r = if can(2) { unsafe { libc::renameat2(libc::AT_FDCWD, x.as_ptr(), libc::AT_FDCWD, y.as_ptr(), libc::RENAME_NOREPLACE) } } else { -1 };
+    if r == 0 { return Ok(()); }
     let e = std::io::Error::last_os_error();
     // Not every file system can do that.
-    if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) || b.symlink_metadata().is_ok() { return Err(e.into()); }
+    if can(2) && !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) { return Err(e.into()); }
+    // A second name never takes anybody's place either, and then the first one goes.
+    match if can(1) { fs::hard_link(a, b) } else { Err(std::io::Error::from_raw_os_error(libc::EPERM)) } {
+        Ok(()) => return fs::remove_file(a).map_err(|e| { unname(b, a); e.into() }),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+        Err(_) => {}
+    }
+    // Nor can every one have two names for a file. Then there's a moment in which somebody's could be lost.
+    if b.symlink_metadata().is_ok() { return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into()); }
     Ok(fs::rename(a, b)?)
 }
 /// Each in the other's place, at once. False where the file system can't do that.
 fn swap(a: &Path, b: &Path) -> R<bool> {
-    #[cfg(test)]
-    if tests::SIMPLE.load(Relaxed) { return Ok(false); }
+    if !can(3) { return Ok(false); }
     let (x, y) = (c(a)?, c(b)?);
     // SAFETY: two paths, for as long as the call takes.
     if unsafe { libc::renameat2(libc::AT_FDCWD, x.as_ptr(), libc::AT_FDCWD, y.as_ptr(), libc::RENAME_EXCHANGE) } == 0 { return Ok(true); }
@@ -297,10 +312,9 @@ fn mend(n: Note) -> bool {
 fn sweep() -> bool {
     let (mut new, mut done) = (false, true);
     for n in ids().iter().filter_map(|i| Note::read(i)).filter(|n| n.half) { new = true; done &= mend(n); }
-    // Others use those folders too, so only the very files that were being written, and what was cut off before it could be said which that is: there's nothing in it then.
+    // Others use those folders too, so only the very files that were being written. One that was cut off before it could be said which it is stays, and there's nothing in it.
     if done && let Ok(s) = fs::read_to_string(begun()) {
         for (b, p) in s.lines().filter_map(|l| l.split_once(' ')).map(|(b, p)| (b, Path::new(p))) { if p.is_absolute() && is_named(p, OURS) && p.symlink_metadata().is_ok_and(|m| m.is_file() && born(&m) == b) { fs::remove_file(p).ok(); } }
-        for f in [place(), menus()].into_iter().chain(within(icons()).map(|d| d.join("apps"))).flat_map(within) { if is_named(&f, OURS) && f.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0) { fs::remove_file(f).ok(); } }
         fs::remove_file(begun()).ok();
     }
     for f in within(shelf()).filter(|p| is_named(p, ".") && p.extension().is_some_and(|e| e == "note")) { fs::remove_file(f).ok(); }
@@ -585,7 +599,8 @@ pub mod tests {
     use super::*;
 
     /// Has it be as on exFAT and NTFS, where two files can't change places.
-    pub static SIMPLE: AtomicBool = AtomicBool::new(false);
+    /// See `can`.
+    pub static ABLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
 
     /// Draws one dot, or nothing at all, as slowly as the file says.
     pub fn painter() -> std::process::Command {
@@ -606,6 +621,21 @@ pub mod tests {
         for (n, s, want) in [("Obsidian", "obsidian", "Obsidian"), ("MuseScore 4", "org.musescore.MuseScore", "MuseScore"), ("OBS Studio v30.1", "obs", "OBS-Studio"), ("MuseScore Studio 4.7 Portable", "x", "MuseScore-Studio-Portable"), ("Foo 2.0-beta1", "x", "Foo"), ("Studio 3 T", "x", "Studio-3-T"), ("3.5 Disk", "x", "3.5-Disk"), ("Foo v2", "x", "Foo"), ("../.a/b  c", "x", "a-b-c"), ("微信", "com.tencent.wechat", "wechat"), ("微信", "appimage", "微信"), ("7", "x", "7"), ("C++ IDE", "x", "C++-IDE"), ("...", "x", "x")] { assert_eq!(plain(n, s), want, "{n}"); }
         for (f, n, want) in [("Foo", "Foo", true), ("Foo-2", "Foo", true), ("mine", "Foo", true), ("Foo-2.0", "Foo", false), ("MuseScore-4", "MuseScore", true), ("Foo2", "Foo", false)] { assert_eq!(fits(Path::new(&format!("/x/{f}.AppImage")), n), want, "{f}"); }
     }
+
+    /// However little the file system can do. That a second name isn't given over another file is up to the kernel, at whatever moment that comes.
+    #[test]
+    fn never_over_anothers() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        for able in [3, 2, 1, 0] {
+            fs::write(&a, "ours").unwrap();
+            fs::write(&b, "theirs").unwrap();
+            assert!(!move_as_if(able, &a, &b) && fs::read_to_string(&a).unwrap() == "ours" && fs::read_to_string(&b).unwrap() == "theirs", "{able}");
+            fs::remove_file(&b).unwrap();
+            assert!(move_as_if(able, &a, &b) && !a.exists() && fs::read_to_string(&b).unwrap() == "ours", "{able}");
+        }
+    }
+    fn move_as_if(able: u8, a: &Path, b: &Path) -> bool { ABLE.store(able, Relaxed); let r = rename(a, b).is_ok(); ABLE.store(3, Relaxed); r }
 
     /// The others need folders of their own, and those are the process's.
     #[test]
@@ -651,13 +681,14 @@ pub mod tests {
     fn inside() {
         let Some(home) = std::env::var_os("SIMI_HOME").map(PathBuf::from) else { return };
         assert_eq!(place(), home.join("AppImages"));
-        for simple in [false, true] {
-            SIMPLE.store(simple, Relaxed);
+        for able in [3, 2, 1, 0] {
+            ABLE.store(able, Relaxed);
             one_after_the_other();
             by_hand();
             others_files(&home);
             when_it_fails();
-            in_between();
+            // Where there's nothing better than to look first, it may still go wrong.
+            if able > 0 { in_between(); }
             cut_off();
             cut_off_when_swapped();
             odd_folders(&home);
@@ -871,7 +902,7 @@ pub mod tests {
             assert!(all.iter().filter(|t| *t == "theirs").count() == usize::from(wrote) && !tree(&place()).iter().any(|n| n.starts_with('.')), "{all:?} {:?}", tree(&place()));
             if r.is_err() { assert!(wrote && d.path.exists() && all.contains(&text("1.0", "Foo", "foo")), "{all:?}"); met += 1; if met > 4 { break; } } else { assert!(!wrote && all == [text("2.0", "Foo", "foo")] && trash().len() == 1); }
         }
-        assert_eq!(met > 0, SIMPLE.load(Relaxed));
+        assert_eq!(met > 0, !can(3));
         empty();
     }
 
@@ -940,7 +971,7 @@ pub mod tests {
         let theirs = [menus().join(".simi-b"), icons().join("48x48/apps/.simi-b"), place().join(".simi-b"), place().join(".simi-c")];
         for f in ours.iter().chain(&theirs).chain([&shelf().join(".a.note")]) { put_(f, b"x"); }
         for f in ours.iter().chain([&theirs[3]]) { begin_(f); }
-        // Cut off before it was said which one it is, and one that somebody has put there since.
+        // One that nobody said anything about, and one that somebody has put there since.
         put_(&menus().join(".simi-d"), b"");
         fs::rename(&theirs[3], place().join("kept")).unwrap();
         put_(&theirs[3], b"x");
@@ -952,7 +983,7 @@ pub mod tests {
         assert!(ours.iter().chain(&theirs).all(|f| f.exists()));
         drop(l);
         tidy();
-        assert_eq!((rest(), tree(&place())), (["applications/.simi-b", "icons/hicolor/48x48/apps/.simi-b", "simi/.lock"].map(str::to_owned).to_vec(), [".simi-b", ".simi-c"].map(str::to_owned).to_vec()));
+        assert_eq!((rest(), tree(&place())), (["applications/.simi-b", "applications/.simi-d", "icons/hicolor/48x48/apps/.simi-b", "simi/.lock"].map(str::to_owned).to_vec(), [".simi-b", ".simi-c"].map(str::to_owned).to_vec()));
         // They don't stand in the way either.
         put_(&menus().join(".simi-Foo"), b"x");
         let k = Down::new("1.0").put().unwrap();
@@ -981,7 +1012,7 @@ pub mod tests {
             (Some("1.0"), Some("changed"), None, vec![("Foo", "1.0")], vec![]),
         ] {
             // That only comes of a swap.
-            if SIMPLE.load(Relaxed) && (at, temp) == (Some("2.0"), Some("theirs")) { continue; }
+            if !can(3) && (at, temp) == (Some("2.0"), Some("theirs")) { continue; }
             empty();
             let was = Down::new("1.0").put().unwrap();
             let is = { let mut k = was.clone(); k.version = "2.0".into(); k };

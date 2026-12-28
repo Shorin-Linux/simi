@@ -5,7 +5,7 @@
 use crate::formats::Entry;
 
 /// What packages add to the name of a program.
-const ADDED: [&str; 17] = ["bin", "git", "cn", "zh", "stable", "beta", "nightly", "latest", "official", "desktop", "app", "appimage", "linux", "x86", "amd64", "aarch64", "arm64"];
+const ADDED: [&str; 19] = ["bin", "git", "cn", "zh", "fresh", "still", "stable", "beta", "nightly", "latest", "official", "desktop", "app", "appimage", "linux", "x86", "amd64", "aarch64", "arm64"];
 /// What only helps a program says so with one of these, also within a word.
 const HELPS: [&str; 24] = ["diagnos", "uninstall", "repair", "settings", "preferences", "handler", "helper", "wizard", "updater", "migrat", "crashreport", "bugreport", "feedback", "troubleshoot", "卸载", "诊断", "修复", "设置", "首选项", "向导", "更新", "升级", "反馈", "配置"];
 /// The same, but these are too short for that.
@@ -81,6 +81,11 @@ mod tests {
         let rest: Vec<_> = wps.into_iter().filter(|w| w.0 != "wps-office-prometheus").collect();
         assert_ne!(of(&["wps-office-cn"], &rest), "wps-office-diagnostictool");
         const NO: &str = "NoDisplay=true";
+        let office = [
+            ("libreoffice-base", "LibreOffice Base", "libreoffice --base %U", ""), ("libreoffice-calc", "LibreOffice Calc", "libreoffice --calc %U", ""), ("libreoffice-draw", "LibreOffice Draw", "libreoffice --draw %U", ""), ("libreoffice-impress", "LibreOffice Impress", "libreoffice --impress %U", ""),
+            ("libreoffice-math", "LibreOffice Math", "libreoffice --math %U", "NoDisplay=false"), ("libreoffice-startcenter", "LibreOffice", "libreoffice %U", "NoDisplay=false"), ("libreoffice-writer", "LibreOffice Writer", "libreoffice --writer %U", ""), ("libreoffice-xsltfilter", "LibreOffice XSLT based filters", "libreoffice %U", NO),
+        ];
+        for n in ["libreoffice-fresh", "libreoffice-still", "libreoffice"] { assert_eq!(of(&[n], &office), "libreoffice-startcenter", "{n}"); }
         for (name, v, want) in [
             ("foot", &[("foot-server", "Foot Server", "foot --server", ""), ("foot", "Foot", "foot", ""), ("footclient", "Foot Client", "footclient", "")][..], "foot"),
             ("thunar", &[("thunar-bulk-rename", "Bulk Rename", "thunar --bulk-rename %F", ""), ("thunar-settings", "Thunar Preferences", "thunar-settings", "Categories=XFCE;GTK;Settings;"), ("thunar", "Thunar File Manager", "thunar %U", "")], "thunar"),
