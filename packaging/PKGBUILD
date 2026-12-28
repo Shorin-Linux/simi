@@ -1,0 +1,60 @@
+# Maintainer: shorin
+pkgname=simi
+pkgver=0.1.0.r63.gbbdf402
+pkgrel=1
+pkgdesc='Installs package files with a double click, and finds what fits in place of a deb or rpm'
+arch=('x86_64')
+license=('MIT')
+depends=('glibc' 'libgcc' 'wayland' 'fontconfig' 'freetype2' 'harfbuzz' 'libxkbcommon' 'librsvg' 'cairo' 'gdk-pixbuf2'
+         'glib2' 'hicolor-icon-theme' 'coreutils' 'libarchive' 'pacman' 'polkit' 'curl' 'bubblewrap' 'systemd')
+# The smallest build also needs a nightly Rust with its source: rustup component add rust-src
+makedepends=('cargo' 'git' 'lld')
+# The last commit of the checkout this file is in.
+source=("$pkgname::git+file://$(dirname "$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")")")
+sha256sums=('SKIP')
+options=('!debug')
+
+pkgver() {
+  cd "$pkgname"
+  printf '%s.r%s.g%s' "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$pkgname"
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+  cd "$pkgname"
+  export CARGO_TARGET_DIR=target
+  local target="$CARCH-unknown-linux-gnu" std="$(rustc --print sysroot)/lib/rustlib/src/rust/library/Cargo.lock"
+  export RUSTFLAGS="-Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,-z,relro,-z,now,-z,pack-relative-relocs,--icf=all"
+  if [[ $(rustc --version) == *nightly* && -f $std ]]; then
+    RUSTFLAGS+=" -Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no" CARGO_PROFILE_RELEASE_PANIC=immediate-abort \
+      cargo build -p simi --locked --release --target "$target" -Z panic-immediate-abort -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size
+  else
+    cargo build -p simi --frozen --release --target "$target"
+  fi
+}
+
+check() {
+  cd "$pkgname"
+  export CARGO_TARGET_DIR=target
+  cargo test -p simi --frozen --release
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 "target/$CARCH-unknown-linux-gnu/release/simi" -t "$pkgdir/usr/bin"
+  # The part that runs as root, only ever started by pkexec.
+  install -Dm755 "target/$CARCH-unknown-linux-gnu/release/simi-root" -t "$pkgdir/usr/lib/simi"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/simi"
+  cd crates/simi/data
+  install -Dm644 org.simi.install.policy -t "$pkgdir/usr/share/polkit-1/actions"
+  install -Dm644 simi.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 simi.xml -t "$pkgdir/usr/share/mime/packages"
+  local size
+  for size in 16 24 32 48 64 128 256 512; do
+    install -Dm644 "icons/$size.png" "$pkgdir/usr/share/icons/hicolor/${size}x$size/apps/simi.png"
+  done
+}
