@@ -315,6 +315,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&a.as_ref().unwrap().1).unwrap(), "one\n");
         drop((a, b));
         // Only the last one's is kept.
+        // A program that another test starts has it too for a moment.
+        for _ in 0..100 { if name(&free_log(d.path())) == "install.log" { break; } std::thread::sleep(std::time::Duration::from_millis(20)); }
         assert_eq!(name(&free_log(d.path())), "install.log");
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
     }

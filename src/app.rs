@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -438,7 +439,14 @@ impl Program for App {
         // They may change while it's open.
         let (t, k) = (self.to.clone(), self.waker.clone());
         let tell = move || { t.send(Msg::Interface).ok(); k.wake(); };
-        let on = Watcher::new(move |_| { tell(); if theme::refresh_interface() { tell(); } });
+        // Every program's settings are in there, and asking for ours takes a process.
+        let asks = Arc::new(AtomicBool::new(false));
+        let on = Watcher::new(move |_| {
+            tell();
+            if asks.swap(true, Relaxed) { return; }
+            let (asks, tell) = (asks.clone(), tell.clone());
+            std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(250)); asks.store(false, Relaxed); if theme::refresh_interface() { tell(); } });
+        });
         for d in ["gtk-3.0", "dconf"] { on.add(&bowu_core::config_dir().join(d)); }
         // The other window did that when it had a look at what's installed.
         if self.stage.is_none() { std::thread::spawn(home::tidy); }
