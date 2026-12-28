@@ -14,7 +14,7 @@ pub fn ease([x1, y1, x2, y2]: [f32; 4], t: f32) -> f32 {
 }
 
 /// One pixel wide, from one colour at the top to another.
-pub fn slope(id: u32, a: [u8; 3], b: [u8; 3]) -> Rc<Pixels> {
+pub fn slope(id: u32, a: [u8; 4], b: [u8; 4]) -> Rc<Pixels> {
     const N: u32 = 256;
     let data = (0..N).flat_map(|i| { let v = |c: usize| (f32::from(a[c]) + (f32::from(b[c]) - f32::from(a[c])) * i as f32 / (N - 1) as f32).round() as u8; [v(2), v(1), v(0), 255] }).collect();
     Rc::new(Pixels::apart(id, 1, N, data))

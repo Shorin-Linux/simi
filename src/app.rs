@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use bowu_core::icons::Icons;
 use bowu_core::theme::{self, Theme};
+use bowu_core::watch::Watcher;
 use bowu_ui::keys::Key;
 use bowu_ui::paint::{Apart, Painter, Pixels, Quad};
 use bowu_ui::window::{Button, Cursor, Event, Program, Waker, Window};
@@ -127,7 +128,13 @@ impl App {
             Msg::News(n) => self.news(n),
             // One is only the helper saying it's ready.
             Msg::Picture(g) => if let Some(k) = self.asked.borrow().get(g.id as usize).cloned() { self.came += 1; if g.data.is_empty() { self.bad.insert(k.0.clone()); } self.shown.borrow_mut().insert(k, (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), /* It moves, and changes its size. */ apart: (self.stage.is_some() && !g.mask).then_some(Apart { row: g.w, solid: false }) }))); },
-            Msg::Interface => { let t = theme::load(); if t != self.theme { self.icons = Icons::new(&t.icon_theme); self.theme = t; self.measured = None; self.shown.borrow_mut().clear(); if let Some(s) = &mut self.stage { s.forget(); } } }
+            Msg::Interface => {
+                let t = theme::load();
+                if t == self.theme { return; }
+                if t.icon_theme != self.theme.icon_theme { self.icons = Icons::new(&t.icon_theme); self.shown.borrow_mut().clear(); }
+                (self.theme, self.measured) = (t, None);
+                if let Some(s) = &mut self.stage { s.forget(); }
+            }
         }
         if new { self.learn(); }
         self.at = self.at.filter(|a| crate::view::stops(self).contains(a));
@@ -429,6 +436,11 @@ impl Program for App {
         if bare && t < ICONS { w.wake_after(ICONS - t); return false; }
         w.wake_after(PATIENCE.saturating_sub(t));
         self.spawn(|| { theme::refresh_interface(); Msg::Interface });
+        // They may change while it's open.
+        let (t, k) = (self.to.clone(), self.waker.clone());
+        let tell = move || { t.send(Msg::Interface).ok(); k.wake(); };
+        let on = Watcher::new(move |_| { tell(); if theme::refresh_interface() { tell(); } });
+        for d in ["gtk-3.0", "dconf"] { on.add(&bowu_core::config_dir().join(d)); }
         // The other window did that when it had a look at what's installed.
         if self.stage.is_none() { std::thread::spawn(home::tidy); }
         true
