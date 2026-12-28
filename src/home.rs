@@ -142,7 +142,7 @@ pub fn find(i: &Image, path: &Path) -> Option<Kept> { all().into_iter().find(|k|
 pub fn of(i: &Image, path: &Path) -> Option<Kept> { all().into_iter().find(|k| is_one(path, &k.file(), true) && (k.is_there() || k.is_for(i, path))) }
 
 /// What a program is called when it says so nowhere: its file's name up to the version.
-fn called(path: &Path) -> String {
+pub fn called(path: &Path) -> String {
     let n = path.file_name().unwrap_or_default().to_string_lossy();
     let v: Vec<&str> = image::bare(&n).split(['-', '_', ' ']).take_while(|p| !p.trim_start_matches(['v', 'V']).starts_with(|c: char| c.is_ascii_digit()) && !["linux", "x86", "x64", "amd64", "i386", "aarch64", "arm64"].contains(&p.to_ascii_lowercase().as_str())).filter(|p| !p.is_empty()).collect();
     [&v.join(" "), image::bare(&n), &n].into_iter().map(crate::formats::clean).find(|s| !s.is_empty()).unwrap_or_default()

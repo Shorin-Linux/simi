@@ -164,11 +164,11 @@ fn tell(name: &str, out: &mut Out) -> Result<Option<String>, Broken> {
 /// Finds a program's name and icon in the files it brings. That there are none is no trouble.
 fn face(lib: &Lib, file: &File, (at, end): (u64, u64), name: &str, out: &mut Out) {
     let mut f = Face::new();
-    if let Some(mut a) = Archive::open(lib, file, at, end) { while let Ok(Some((path, size))) = a.next() { if f.look(&path, size, &mut a, name, out).is_err() || f.enough(name) { break; } } }
+    if let Some(mut a) = Archive::open(lib, file, at, end) { while let Ok(Some((path, size))) = a.next() { if f.look(&path, size, &mut a, name, out).is_err() || f.enough() { break; } } }
     f.end(lib, file, (at, end), name, out);
 }
 
-struct Face { lang: String, entries: Vec<(String, Entry)>, icons: Vec<(u32, String, Vec<u8>)>, /** An icon went by before anything asked for it. */ missed: bool, told: String }
+struct Face { lang: String, entries: Vec<(String, Entry)>, /** Which of them is the program itself. */ main: Option<usize>, icons: Vec<(u32, String, Vec<u8>)>, /** An icon went by before anything asked for it. */ missed: bool, told: String }
 /// How well an icon suits, by its path. 128 to 256 is best for what we draw.
 fn suits(path: &str) -> u32 {
     if path.ends_with(".svg") { return 430; }
@@ -178,19 +178,21 @@ fn suits(path: &str) -> u32 {
 fn bare(icon: &str) -> &str { [".png", ".svg"].iter().find_map(|e| icon.strip_suffix(e)).unwrap_or(icon) }
 
 impl Face {
-    fn new() -> Self { Face { lang: formats::lang(), entries: vec![], icons: vec![], missed: false, told: String::new() } }
-    /// The one that starts what the package is named after.
-    fn main(&self, name: &str) -> Option<&Entry> {
-        let near = |s: &str| if s == name { 3 } else if name.starts_with(s) || s.starts_with(name) { 2 } else if s.contains(name.split('-').next().unwrap_or(name)) { 1 } else { 0 };
-        self.entries.iter().rev().max_by_key(|e| near(&e.0)).map(|e| &e.1)
-    }
+    fn new() -> Self { Face { lang: formats::lang(), entries: vec![], main: None, icons: vec![], missed: false, told: String::new() } }
+    fn main(&self) -> Option<&Entry> { self.main.map(|i| &self.entries[i].1) }
     fn icon(&self, of: &Entry) -> Option<&(u32, String, Vec<u8>)> { self.icons.iter().filter(|i| i.1 == bare(&of.icon)).max_by_key(|i| i.0) }
-    fn enough(&self, name: &str) -> bool { self.main(name).is_some_and(|e| self.icon(e).is_some_and(|i| i.0 >= 440)) }
+    fn enough(&self) -> bool { self.main().is_some_and(|e| self.icon(e).is_some_and(|i| i.0 >= 440)) }
     fn look(&mut self, path: &str, size: u64, a: &mut Archive, name: &str, out: &mut Out) -> Result<(), Broken> {
         let file = path.rsplit('/').next().unwrap_or("");
-        if let Some(stem) = file.strip_suffix(".desktop") && path.contains("applications/") && size <= 1 << 16 && self.entries.len() < 32 {
-            if let Some(e) = formats::entry(&String::from_utf8_lossy(&a.read(1 << 16)?), &self.lang).filter(|e| !e.hidden) { self.entries.push((stem.into(), e)); }
-            if let Some(n) = self.main(name).map(|e| e.name.clone()).filter(|n| *n != self.told) { out.put(b'N', n.as_bytes()); self.told = n; }
+        if let Some(stem) = path.split_once("applications/").and_then(|p| p.1.strip_suffix(".desktop")) && size <= 1 << 16 && self.entries.len() < 32 {
+            if let Some(e) = formats::entry(&String::from_utf8_lossy(&a.read(1 << 16)?), &self.lang).filter(|e| !e.hidden) {
+                self.entries.push((stem.into(), e));
+                // They come in any order.
+                self.entries.sort_by(|a, b| a.0.cmp(&b.0));
+                let row = crate::table::find(name);
+                self.main = crate::pick::main(self.entries.iter().map(|e| (e.0.as_str(), &e.1)), &[row.as_ref().map_or("", |r| &r.title), name], |_| 0);
+            }
+            if let Some(n) = self.main().map(|e| e.name.clone()).filter(|n| *n != self.told) { out.put(b'N', n.as_bytes()); self.told = n; }
         } else if (file.ends_with(".png") || file.ends_with(".svg")) && size <= 4 << 20 && !path.contains("/symbolic/") {
             let whole = format!("/{}", bare(path));
             let own = path.contains("icons/") || path.contains("pixmaps/");
@@ -204,9 +206,9 @@ impl Face {
         Ok(())
     }
     fn end(mut self, lib: &Lib, file: &File, (at, end): (u64, u64), name: &str, out: &mut Out) {
-        let Some(e) = self.main(name).cloned() else { return };
+        let Some(e) = self.main().cloned() else { return };
         if self.icon(&e).is_none() && self.missed && let Some(mut a) = Archive::open(lib, file, at, end) {
-            while let Ok(Some((path, size))) = a.next() { if !path.ends_with(".desktop") && self.look(&path, size, &mut a, name, out).is_err() || self.enough(name) { break; } }
+            while let Ok(Some((path, size))) = a.next() { if !path.ends_with(".desktop") && self.look(&path, size, &mut a, name, out).is_err() || self.enough() { break; } }
         }
         if let Some(i) = self.icon(&e) { out.put(b'I', &i.2); }
     }

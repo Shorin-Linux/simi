@@ -121,7 +121,7 @@ impl App {
             Msg::Plan(p) => { if p == Err(Trouble::Broken) { self.page = Page::Bad("安装包已损坏".into()); } self.plan = Some(p); }
             Msg::Sign(s) => { if s == Sign::Wrong { self.page = Page::Bad("安装包与签名不符，可能已损坏".into()); } self.sign = Some(s); }
             Msg::Case(c, a) => {
-                if let Some((p, e)) = c.local.as_ref().and_then(|l| entry(&l.name, &l.version)) { (self.old, self.mark) = (Some(p), Some(e.icon).filter(|i| !i.is_empty())); }
+                if let Some((p, e)) = c.local.as_ref().and_then(|l| entry(&l.name, &l.version, &self.title())) { (self.old, self.mark) = (Some(p), Some(e.icon).filter(|i| !i.is_empty())); }
                 self.case = Some(Arc::new(c));
                 match a { Some(a) => self.found(a), None => self.search() }
             }
@@ -246,7 +246,7 @@ impl App {
     }
     fn ask_again(&mut self) { self.asking = false; self.page = match &self.offer { Some(o) => Page::Match(o.clone()), None => Page::Ask }; }
     fn done(&mut self, name: &str, version: String, bad: bool) {
-        let open = entry(name, &version);
+        let open = entry(name, &version, &self.title());
         if self.called.is_none() { self.called = open.as_ref().map(|e| e.1.name.clone()); }
         // By now the icon theme has it.
         if let Some(i) = open.as_ref().map(|e| e.1.icon.clone()).filter(|i| !i.is_empty()) { self.icons = Icons::new(&self.theme.icon_theme); self.mark = Some(i); }
@@ -334,11 +334,12 @@ impl Drop for App { fn drop(&mut self) { self.stage = None; if let Some(f) = &se
 
 pub fn launch(entry: &std::path::Path) { bowu_core::apps::spawn(std::process::Command::new("gio").arg("launch").arg(entry)).ok(); }
 /// The menu entry of an installed package that's most likely the program itself.
-fn entry(name: &str, version: &str) -> Option<(PathBuf, crate::formats::Entry)> {
+fn entry(name: &str, version: &str, title: &str) -> Option<(PathBuf, crate::formats::Entry)> {
     let lang = crate::formats::lang();
-    let near = |p: &PathBuf| p.file_stem().is_some_and(|s| name.starts_with(&*s.to_string_lossy()));
-    let v: Vec<(PathBuf, crate::formats::Entry)> = pacman::entries(name, version).into_iter().filter_map(|p| { let e = crate::formats::entry(&std::fs::read_to_string(&p).ok()?, &lang).filter(|e| !e.hidden)?; Some((p, e)) }).collect();
-    v.iter().find(|e| near(&e.0)).or(v.first()).cloned()
+    let mut v: Vec<(PathBuf, String, crate::formats::Entry)> = pacman::entries(name, version).into_iter().filter_map(|p| Some((p.clone(), p.to_str()?.split_once("applications/")?.1.strip_suffix(".desktop")?.to_owned(), crate::formats::entry(&std::fs::read_to_string(&p).ok()?, &lang)?))).collect();
+    let i = crate::pick::main(v.iter().map(|e| (e.1.as_str(), &e.2)), &[title, name], |_| 0)?;
+    let (p, _, e) = v.swap_remove(i);
+    Some((p, e))
 }
 
 /// The package's icon in a file, where the helper that draws it can read it.

@@ -20,7 +20,7 @@ fn through(file: &str) -> &'static [&'static str] { if file.contains('=') { &["n
 pub struct Start { pub set: Vec<(String, String)>, pub args: Vec<String> }
 
 /// The words of a line as menus read it. None if a quote isn't closed.
-fn words(s: &str) -> Option<Vec<String>> {
+pub fn words(s: &str) -> Option<Vec<String>> {
     // First what every value may have, then what a command line may.
     let mut plain = String::new();
     let mut c = s.chars();
@@ -40,7 +40,7 @@ fn words(s: &str) -> Option<Vec<String>> {
     if any { out.push(now); }
     Some(out)
 }
-fn is_set(w: &str) -> Option<(&str, &str)> { w.split_once('=').filter(|(k, _)| !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) }
+pub fn is_set(w: &str) -> Option<(&str, &str)> { w.split_once('=').filter(|(k, _)| !k.is_empty() && !k.starts_with(|c: char| c.is_ascii_digit()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) }
 /// `%U` and the like, which only count when they stand alone.
 fn is_field(w: &str) -> bool { w.len() == 2 && w.starts_with('%') && !w.ends_with('%') }
 

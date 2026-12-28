@@ -12,6 +12,7 @@ mod image;
 mod install;
 mod makers;
 mod pacman;
+mod pick;
 mod plain;
 mod read;
 mod squash;

@@ -3,8 +3,9 @@
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::path::Path;
 
-use crate::formats::clean;
+use crate::formats::{self, clean};
 use crate::pictures::Lib;
 use crate::squash::{self, Limit, Squash, Tree};
 use crate::unpack::{Archive, Broken};
@@ -173,9 +174,6 @@ fn icon(t: &mut dyn Tree, name: &str) -> Option<Vec<u8>> {
     (best.0 > 0).then_some(best.1)
 }
 
-/// Small letters and digits only, to see whether two names mean the same.
-fn plain(s: &str) -> String { s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() }
-
 /// The entry of the program itself. Some bring one for every tool.
 fn entry(t: &mut dyn Tree, file: &str) -> Option<(String, String)> {
     let mut v: Vec<(String, String)> = vec![];
@@ -188,22 +186,20 @@ fn entry(t: &mut dyn Tree, file: &str) -> Option<(String, String)> {
         if !v.is_empty() { break; }
     }
     if v.len() < 2 { return v.pop(); }
-    let of = |s: &str, k: &str| s.lines().find_map(|l| l.strip_prefix(k)?.trim_start().strip_prefix('=').map(|v| v.trim().to_owned())).unwrap_or_default();
     let icon = t.link(".DirIcon").map(|l| last(&l).rsplit_once('.').map_or(l.clone(), |l| l.0.to_owned())).unwrap_or_default();
     let start = t.link("AppRun").or_else(|| read(t, "AppRun", 1 << 16).filter(|b| b.starts_with(b"#!")).map(|b| String::from_utf8_lossy(&b).into_owned())).unwrap_or_default();
-    let file = plain(file);
-    let score = |(stem, s): &(String, String)| {
-        let run = of(s, "Exec").split_whitespace().next().map(|r| last(r).trim_matches('"').to_owned()).unwrap_or_default();
-        let own = plain(stem.rsplit('.').next().unwrap_or(stem));
-        let mut n = 0;
-        if !own.is_empty() && file.starts_with(&own) { n += 8; }
-        if !run.is_empty() && start.split(|c: char| !(c.is_alphanumeric() || "-_.".contains(c))).any(|w| w == run) { n += 4; }
-        if !icon.is_empty() && of(s, "Icon") == icon { n += 2; }
-        if of(s, "NoDisplay") == "true" || of(s, "Hidden") == "true" { n -= 1; }
+    let mut all: Vec<(usize, formats::Entry)> = v.iter().enumerate().filter_map(|(i, e)| Some((i, formats::any_entry(&e.1, "")?.0))).collect();
+    // Some only hide what they bring because they put it into the menu themselves.
+    if all.iter().all(|e| e.1.hidden) { for e in &mut all { e.1.hidden = false; } }
+    let more = |i: usize| {
+        let (e, mut n) = (&all[i].1, 0);
+        let run = e.starts().0;
+        if !run.is_empty() && start.split(|c: char| !(c.is_alphanumeric() || "-_.".contains(c))).any(|w| w == run) { n += 50; }
+        if !icon.is_empty() && e.icon == icon { n += 25; }
         n
     };
-    // The first of the best.
-    v.iter().rev().max_by_key(|e| score(e)).cloned()
+    let i = crate::pick::main(all.iter().map(|e| (v[e.0].0.as_str(), &e.1)), &[&crate::home::called(Path::new(file))], more).map_or(0, |i| all[i].0);
+    Some(v.swap_remove(i))
 }
 
 /// A version as people write them, somewhere in a file's name.

@@ -122,23 +122,35 @@ pub fn rpm(f: &File, len: u64) -> Option<(Facts, u64)> {
 
 /// What the menu shows for a program.
 #[derive(Clone, PartialEq, Debug, Default)]
-pub struct Entry { pub name: String, pub icon: String, pub hidden: bool }
-pub fn entry(s: &str, lang: &str) -> Option<Entry> {
+pub struct Entry { pub name: String, pub icon: String, pub hidden: bool, /** In every language, the plain one first. */ pub names: Vec<String>, exec: String, pub terminal: bool, /** Its categories. */ pub kinds: String }
+impl Entry {
+    /// The program that's started, without its folder, and what it's given.
+    pub fn starts(&self) -> (String, Vec<String>) {
+        let w = crate::entry::words(&self.exec).unwrap_or_else(|| self.exec.split_whitespace().map(str::to_owned).collect());
+        let last = |w: &str| w.rsplit('/').next().unwrap_or("").to_owned();
+        let mut w = w.into_iter().skip_while(|w| last(w) == "env" || crate::entry::is_set(w).is_some());
+        (w.next().map_or(String::new(), |r| last(&r)), w.collect())
+    }
+}
+pub fn entry(s: &str, lang: &str) -> Option<Entry> { any_entry(s, lang).filter(|e| e.1).map(|e| e.0) }
+/// Also one that doesn't say it's a program's, and whether it does.
+pub fn any_entry(s: &str, lang: &str) -> Option<(Entry, bool)> {
     let body = s.split_once("[Desktop Entry]")?.1;
     let short = lang.split('_').next().unwrap_or("");
-    let (mut e, mut best, mut app, mut exec) = (Entry::default(), 0, false, false);
+    let (mut e, mut best, mut app) = (Entry::default(), 0, false);
     for l in body.lines().skip(1).take_while(|l| !l.starts_with('[')) {
         let Some((k, v)) = l.split_once('=') else { continue };
         let (k, v) = (k.trim(), v.trim());
         match k {
-            "Type" => app = v == "Application", "Icon" => e.icon = clean(v), "Exec" => exec = true, "NoDisplay" | "Hidden" => e.hidden |= v == "true",
+            "Type" => app = v == "Application", "Icon" => e.icon = clean(v), "Exec" => e.exec = v.into(), "Terminal" => e.terminal = v == "true", "Categories" => e.kinds = v.into(), "NoDisplay" | "Hidden" => e.hidden |= v == "true",
             _ => {
                 let how = if k == "Name" { 1 } else if !lang.is_empty() && k.strip_prefix("Name[").and_then(|k| k.strip_suffix(']')).is_some_and(|k| k == lang) { 3 } else if !short.is_empty() && k == format!("Name[{short}]") { 2 } else { 0 };
+                if k == "Name" { e.names.insert(0, clean(v)); } else if k.starts_with("Name[") && e.names.len() < 300 { e.names.push(clean(v)); }
                 if how > best && !v.is_empty() { (e.name, best) = (clean(v), how); }
             }
         }
     }
-    (app && exec && !e.name.is_empty()).then_some(e)
+    (!e.exec.is_empty() && !e.name.is_empty()).then_some((e, app))
 }
 /// As the user's desktop names its language: zh_CN.
 pub fn lang() -> String {
