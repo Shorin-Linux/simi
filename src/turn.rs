@@ -30,6 +30,14 @@ impl Turn {
 }
 pub fn is_over(t: f32, [_, late, come]: [f32; 3]) -> bool { t >= late + come }
 
+/// The buttons there are, and where.
+pub fn spots(e: &El) -> Vec<(String, [f32; 4])> {
+    fn add(e: &El, v: &mut Vec<(String, [f32; 4])>) { if !e.label.is_empty() { v.push((e.key.clone(), e.rect)); } e.kids.iter().for_each(|k| add(k, v)); }
+    let mut v = vec![];
+    add(e, &mut v);
+    v
+}
+
 /// A button that's held down: what it does, what it's called, and where it was.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Press { pub act: Act, pub key: String, rect: [f32; 4] }

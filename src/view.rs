@@ -305,14 +305,14 @@ pub fn view(s: &App, l: &Look) -> El {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::find::Offer;
     use crate::formats::{Facts, Kind};
     use bowu_core::theme::Theme;
     use std::sync::{Arc, Mutex, mpsc};
 
-    fn app(font: f32) -> App {
+    pub fn app(font: f32) -> App {
         let v = [0.5, 0.5, 0.5, 1.0];
         let theme = Theme { airy: true, chrome: v, view: v, text: v, accent: v, accent_text: v, menu: v, border: v, selected: v, icon_theme: "none".into(), font: "Noto Sans CJK SC".into(), font_size: font };
         let mut s = App::new(theme, crate::drawing("--pictures", |_| {}), bowu_ui::window::Waker::idle(), format!("/x/{}.rpm", "a-very-long-name-".repeat(9)).into(), { let (a, b) = mpsc::channel(); (b, a) }, None, Arc::default(), std::time::Instant::now());
@@ -321,7 +321,7 @@ mod tests {
         s.sign = Some(Sign::By("Somebody With A Very Long Name Indeed, Who Signs Everything There Is".into()));
         s
     }
-    fn pages() -> Vec<(&'static str, Page, Option<usize>)> {
+    pub fn pages() -> Vec<(&'static str, Page, Option<usize>)> {
         let offer = |but: Option<Trouble>, needs: usize| Page::Match(Box::new(Offer { title: Some("很长的名字".repeat(12)), name: "a-very-long-name-".repeat(6), version: "1.2.3-4".into(), from: "archlinuxcn".into(), targets: vec![], plan: crate::pacman::Plan { items: (0..needs).map(|i| crate::check::Item { repo: "extra".into(), name: format!("lib-number-{i}"), version: "1".into() }).collect(), ..Default::default() }, recipes: vec![], row: None, makers: vec![], near: vec![], but, again: false, built: Arc::new(Mutex::new(vec![])) }));
         let work = |doing, safe| Page::Work { doing: Some(doing), part: 0.5, safe };
         vec![

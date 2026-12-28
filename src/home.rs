@@ -216,8 +216,17 @@ fn rename(a: &Path, b: &Path) -> R<()> {
     // Not every file system can do that.
     if can(2) && !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) { return Err(e.into()); }
     // A second name never takes anybody's place either, and then the first one goes.
+    let one = |p: &Path| p.symlink_metadata().ok().map(|m| (m.dev(), m.ino()));
+    let was = one(a);
     match if can(1) { fs::hard_link(a, b) } else { Err(std::io::Error::from_raw_os_error(libc::EPERM)) } {
-        Ok(()) => return fs::remove_file(a).map_err(|e| { unname(b, a); e.into() }),
+        Ok(()) => {
+            #[cfg(test)]
+            tests::meanwhile();
+            if one(b) != was { unname(b, a); return Err(No::Changed); }
+            // Something else has that name by now. It stays, and ours is where it should be.
+            if one(a) != was { return Ok(()); }
+            return fs::remove_file(a).map_err(|e| { unname(b, a); e.into() });
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
         Err(_) => {}
     }
@@ -619,6 +628,9 @@ pub mod tests {
     /// Has it be as on exFAT and NTFS, where two files can't change places.
     /// See `can`.
     pub static ABLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(3);
+    thread_local! { static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) }; }
+    /// What somebody else does between the two steps of a move.
+    pub fn meanwhile() { if let Some(f) = MEANWHILE.take() { f(); } }
 
     /// Draws one dot, or nothing at all, as slowly as the file says.
     pub fn painter() -> std::process::Command {
@@ -666,6 +678,19 @@ pub mod tests {
             assert!(!move_as_if(able, &a, &b) && fs::read_to_string(&a).unwrap() == "ours" && fs::read_to_string(&b).unwrap() == "theirs", "{able}");
             fs::remove_file(&b).unwrap();
             assert!(move_as_if(able, &a, &b) && !a.exists() && fs::read_to_string(&b).unwrap() == "ours", "{able}");
+        }
+        moves_with_others(d.path());
+    }
+    /// Between the second name and the end of the first, somebody else may want one of them.
+    fn moves_with_others(d: &Path) {
+        let (a, b, new) = (d.join("from"), d.join("to"), d.join("new"));
+        for (at, ours_at, fine) in [(&a, &b, true), (&b, &a, false)] {
+            for f in [&a, &b, &new] { fs::remove_file(f).ok(); }
+            fs::write(&a, "ours").unwrap();
+            fs::write(&new, "theirs").unwrap();
+            let (from, to) = (new.clone(), at.clone());
+            MEANWHILE.set(Some(Box::new(move || fs::rename(from, to).unwrap())));
+            assert!(move_as_if(1, &a, &b) == fine && fs::read_to_string(at).unwrap() == "theirs" && fs::read_to_string(ours_at).unwrap() == "ours", "{at:?}");
         }
     }
     fn move_as_if(able: u8, a: &Path, b: &Path) -> bool { ABLE.store(able, Relaxed); let r = rename(a, b).is_ok(); ABLE.store(3, Relaxed); r }

@@ -59,6 +59,8 @@ const REST: f32 = ROUND * 2.0 + 0.5;
 const FLY: f32 = 0.3;
 const BACK: f32 = 0.25;
 const GROW: f32 = 0.2;
+/// What stands for the icon among what can be pressed.
+pub const CARRY: &str = "carry";
 /// How long it may take before the window says that it's still at it.
 const SLOW: f32 = 0.7;
 
@@ -103,8 +105,10 @@ fn now(i: &Image, f: &File, path: &Path) -> Now {
 impl Stage {
     pub fn new() -> Self { Stage { image: Image::default(), name: String::new(), now: Now::Nothing, tool: "", scene: Scene::Reading, aim: Aim::Put, since: None, soft: false, last: Drawn::default(), old: Drawn::default(), grab: None, back: None, drop: None, hot: (false, Instant::now(), 0.0), job: None, part: 0.0, away: false, came: None } }
     pub fn is_reading(&self) -> bool { self.scene == Scene::Reading }
-    /// Another scene is there than in the last frame.
-    pub fn is_turning(&self) -> bool { self.soft && self.since.is_none() }
+    /// The first thing that's asked, right after the file has been read.
+    pub fn is_fresh(&self) -> bool { !self.soft && matches!(self.scene, Scene::Ask | Scene::Here(false)) }
+    /// It's just being installed or removed.
+    pub fn is_busy(&self) -> bool { self.job.is_some() }
     fn go(&mut self, s: Scene) { let new = std::mem::discriminant(&s) != std::mem::discriminant(&self.scene); self.scene = s; if new { self.old = std::mem::take(&mut self.last); (self.since, self.soft, self.grab, self.back, self.drop, self.hot) = (None, true, None, None, None, (false, Instant::now(), 0.0)); } }
     fn heat(&mut self, on: bool) { if self.hot.0 != on { self.hot = (on, Instant::now(), self.warmth()); } }
     /// How long until the window says that it's installing, if it's doing that and doesn't say so yet.
@@ -244,7 +248,8 @@ impl App {
     }
     /// The package that was missing, as the repositories have it.
     pub fn stage_tool(&mut self, a: Answer) {
-        if !self.asking || !matches!(self.on().scene, Scene::Fuse | Scene::Left) { return; }
+        // Asked for twice, it's answered twice.
+        if !self.asking || self.has_job() || !matches!(self.on().scene, Scene::Fuse | Scene::Left) { return; }
         let n = self.on().tool;
         let bad = |s: &mut Self, why: String| { s.asking = false; s.fail(join(n, "安装失败"), why, true); };
         match a {
@@ -420,7 +425,7 @@ impl App {
         if s.job.is_none() && s.came.is_none() { return self.show(Scene::Fuse); }
         if let Some(r) = s.came.take() { self.stage_put(r); }
     }
-    fn stage_tree(&self, l: &Look, k: f32) -> El {
+    pub fn stage_tree(&self, l: &Look, k: f32) -> El {
         let s = self.stage.as_ref().expect("only called with one");
         let p = Pen::new(self, l);
         let v = col().w_full().h_full();
@@ -431,7 +436,8 @@ impl App {
                 let version = match &s.now { Now::Other(o) if !o.is_empty() && !v1.is_empty() && o != v1 => format!("{o} → {v1}"), Now::Other(..) => "替换已安装的版本".into(), _ => v1.clone() };
                 let v = v.child(p.on(col().child(p.big(s.name.clone()).text_center()).child(p.small(version).line(20.0 * k).cut(Cut::Middle).text_center()), 28.0, 202.0, 200.0)).child(p.on(col().child(p.big("应用").text_center()), 272.0, 202.0, 200.0));
                 let v = if self.at == Some(Act::Carry) && s.grab.is_none() && s.drop.is_none() { v.child(p.on(el().h(ICON[3] * k).child(p.focus(24.0, 6.0)), ICON[0], ICON[1], ICON[2])) } else { v };
-                return v.child(p.buttons(self.stage_buttons()));
+                // For the keys, as the icon itself isn't in here.
+                return v.child(el().key(CARRY)).child(p.buttons(self.stage_buttons()));
             }
             Scene::Reading => Plain { face: Face::Large, title: self.file_name.clone(), note: String::new(), file: true },
             Scene::Here(_) => of(Face::Large, join(&s.name, "已安装"), s.image.version.clone()), Scene::Gone => of(Face::Large, join(&s.name, "已卸载"), String::new()),
@@ -464,6 +470,30 @@ mod tests {
     fn which_window() {
         let (elf, zip, none) = (file(b"\x7fELF\x02"), file(b"PK\x03\x04"), file(b""));
         for (n, f, want) in [("a.AppImage", Some(&zip), true), ("a.appimage", None, true), ("a", Some(&elf), true), ("a.deb", Some(&elf), true), ("a.deb", Some(&zip), false), ("a", Some(&none), false), ("a", None, false)] { assert_eq!(is_for(n, f), want, "{n}"); }
+    }
+    #[test]
+    fn nothing_else_while_it_goes() {
+        let mut s = crate::view::tests::app(14.667);
+        s.stage = Some(Stage::new());
+        assert!(!s.on().is_fresh());
+        s.stage_now(Now::Nothing);
+        assert!(s.on().is_fresh());
+        // A second click on 取消 there doesn't close what the first one led back to.
+        s.show(Scene::Fuse);
+        s.go_back();
+        assert!(s.on().scene == Scene::Ask && !s.on().is_fresh());
+        s.on().scene = Scene::Here(false);
+        let all = [Act::Open, Act::Remove, Act::Run, Act::Carry, Act::Again, Act::Main];
+        let can = |s: &App| all.into_iter().filter(|a| s.allows(*a)).collect::<Vec<_>>();
+        assert_eq!(can(&s), [Act::Open, Act::Remove]);
+        s.on().job = Some((Arc::default(), std::thread::spawn(|| ()), Instant::now()));
+        assert!(can(&s).is_empty() && s.allows(Act::Leave));
+        // What the program needs is asked for once, however often it's answered.
+        s.stage = Some(Stage::new());
+        s.on().scene = Scene::Fuse;
+        assert_eq!(can(&s), [Act::Again]);
+        s.asking = true;
+        assert!(can(&s).is_empty() && s.allows(Act::Leave));
     }
     #[test]
     fn the_very_same() {

@@ -26,7 +26,7 @@ use crate::pacman::{self, Local, Plan, Trouble};
 use crate::pictures::{Got, Pictures, Want};
 use crate::read::{self, Said};
 use crate::stage::{self, Now, Stage};
-use crate::turn::{Press, Turn, mix, press};
+use crate::turn::{Press, Turn, mix, press, spots};
 use crate::versions;
 use crate::view::{self, FACE, LARGE};
 
@@ -112,7 +112,7 @@ impl App {
     fn take(&mut self, m: Msg, w: &mut Window) {
         let new = matches!(m, Msg::Locals(_) | Msg::Plan(_) | Msg::Said(Said::Facts(_)));
         // How far something is changes all the time.
-        self.turn |= !matches!((&m, &self.page), (Msg::News(News::Now(d, ..)), Page::Work { doing: Some(o), .. }) if same(d, o));
+        self.turn |= !matches!((&m, &self.page), (Msg::News(News::Now(d, _, s)), Page::Work { doing: Some(o), safe, .. }) if same(d, o) && s == safe);
         match m {
             Msg::Bad(s) if self.stage.is_some() => self.stage_bad(s),
             Msg::Bad(s) => self.page = Page::Bad(s.into()),
@@ -246,6 +246,8 @@ impl App {
     }
     pub fn begin_job(&mut self, job: Job, left: bool, title: String) {
         let (stop, t, w) = (Arc::new(Stop::default()), self.to.clone(), self.waker.clone());
+        // Only ever one.
+        if self.has_job() { return; }
         self.asking = true;
         let h = install::start(job, left, stop.clone(), move |n| { t.send(Msg::News(n)).ok(); w.wake(); });
         *self.job.lock().unwrap() = Some((stop, h, title));
@@ -287,11 +289,13 @@ impl App {
     }
     pub fn stop(&self) { if let Some((s, ..)) = &*self.job.lock().unwrap() { s.stop(); } }
 
+    /// Whether that can be done now. 取消 always can.
+    pub fn allows(&self, a: Act) -> bool { a == Act::Leave || view::stops(self).contains(&a) && !(a == Act::Open && self.stage.as_ref().is_some_and(Stage::is_busy)) }
     pub fn act(&mut self, a: Act, w: &mut Window) {
-        if self.stage.is_some() { return self.stage_act(a, w); }
+        if !self.allows(a) { return; }
         self.turn = true;
+        if self.stage.is_some() { return self.stage_act(a, w); }
         match a {
-            Act::Main if !self.ready() => {}
             Act::Main => if let Page::Done { open: Some(p), .. } = &self.page { launch(p); w.close(); } else { self.install(false); },
             Act::Open => if let Some(p) = &self.old { launch(p); w.close(); },
             Act::Leave => if let Page::Work { safe, .. } = &self.page { if *safe { self.stop(); } } else { self.stop(); w.close(); },
@@ -313,9 +317,8 @@ impl App {
                 self.at = if n == 0 { None } else { Some(stops[match i { None => if back { n - 1 } else { 0 }, Some(i) => (i + if back { n - 1 } else { 1 }) % n }]) };
             }
             Key::Enter | Key::Text(_) if w.is_repeat() => {}
-            Key::Enter if self.stage.is_some() => self.act(self.at.unwrap_or(self.stage_main()), w),
-            Key::Enter => self.act(self.at.unwrap_or(if self.ready() || matches!(self.page, Page::Reading | Page::Search | Page::Ask | Page::Match(_) | Page::Work { .. }) { Act::Main } else if stops.contains(&Act::Again) { Act::Again } else { Act::Leave }), w),
-            Key::Text(t) if t == " " => if let Some(a) = self.at { self.act(a, w); },
+            Key::Enter => if let Some(a) = self.enter() { self.act(a, w); },
+            Key::Text(t) if t == " " => if self.at.is_some() && let Some(a) = self.enter() { self.act(a, w); },
             Key::Escape if w.is_repeat() => {}
             Key::Escape => if let Some(i) = self.open { self.act(Act::Row(i), w); } else { self.act(Act::Leave, w); },
             Key::Up | Key::Down if self.open.is_some() => self.scroll += if k == Key::Down { 40.0 } else { -40.0 },
@@ -324,11 +327,36 @@ impl App {
             _ => {}
         }
     }
+    /// What Enter does: what the keys are on, or else what the page is for. It has to be there to be seen, and as long as pages change on both of them.
+    fn enter(&self) -> Option<Act> {
+        let stops = view::stops(self);
+        let on = self.at.filter(|a| stops.contains(a));
+        let a = on.unwrap_or_else(|| match &self.page {
+            _ if self.stage.is_some() => self.stage_main(),
+            Page::Reading | Page::Search | Page::Ask | Page::Match(_) | Page::Work { .. } => Act::Main,
+            _ if self.ready() => Act::Main,
+            _ if stops.contains(&Act::Again) => Act::Again,
+            _ => Act::Leave,
+        });
+        let seen = |t: &view::El| t.find(&|e| e.action == Some(a) || a == Act::Carry && e.key == stage::CARRY).map(|e| e.key.clone());
+        let now = seen(self.tree.as_ref()?)?;
+        let last = self.last.as_ref().filter(|l| !l.is_over());
+        // It doesn't close a page that nobody has seen.
+        let calm = !self.turn && last.is_none() || on.is_some() || a != Act::Leave;
+        (calm && self.allows(a) && last.is_none_or(|l| seen(&l.page).as_ref() == Some(&now))).then_some(a)
+    }
+    /// What can be pressed may be somewhere else at once, while nobody is that quick.
+    fn keep(&mut self, new: &view::El) {
+        if self.last.as_ref().is_some_and(|l| !l.has_come()) || self.tree.as_ref().is_none_or(|o| spots(o) == spots(new)) { return; }
+        self.last = self.tree.take().map(|page| Turn { page, since: Instant::now(), found: false, hot: String::new() });
+    }
     /// The button that's meant by a press there.
     fn under(&self, x: f32, y: f32) -> Option<Press> { let t = self.tree.as_ref()?; self.last.as_ref().filter(|l| !l.is_over()).map_or_else(|| press(t, x, y), |l| l.press(t, x, y)).filter(|p| self.is_there(p)) }
     /// Whether there's still such a button, wherever it is by now.
     fn is_there(&self, p: &Press) -> bool {
         if let Act::Row(_) = p.act { return view::stops(self).contains(&p.act); }
+        // 取消 while the file was still being read. It closes what comes then, too.
+        if p.act == Act::Leave && self.stage.as_ref().is_some_and(Stage::is_fresh) { return true; }
         if self.stage.is_some() { self.stage_buttons() } else { view::buttons(self) }.iter().any(|b| (b.0, b.2, b.3) == (&p.key, p.act, true))
     }
     fn fit(&mut self, p: &mut Painter, w: &mut Window) {
@@ -474,6 +502,8 @@ pub fn begin(path: &std::path::Path, to: &mpsc::Sender<Msg>, wake: impl Fn() + S
 
 impl Program for App {
     fn event(&mut self, e: Event, w: &mut Window) {
+        // What was pressed twice may still come after the first has closed the window.
+        if w.is_closed() && matches!(e, Event::Key(_) | Event::Down { .. } | Event::Up { .. }) { return; }
         match e {
             Event::Wake => while let Ok(m) = self.from.try_recv() { self.take(m, w); },
             Event::Timer => { let t = self.began.elapsed(); if t >= PATIENCE { self.turn |= std::mem::take(&mut self.patient); } else if !w.is_early() { w.wake_after(PATIENCE - t); } }
@@ -540,16 +570,16 @@ impl Program for App {
         put(p, &self.made(0, 0, |id| (slope(id, l.a, l.b), 0)).0, [0.0, 0.0, size.0, size.1], 1.0);
         if self.stage.is_some() {
             self.last.take_if(|l| l.is_over());
-            let new = self.stage.as_ref().is_some_and(Stage::is_turning);
             let t = self.stage_draw(p, w, &l, k);
-            if new { self.last = self.tree.take().map(|page| Turn { page, since: Instant::now(), found: false, hot: String::new() }); }
+            self.keep(&t);
+            self.turn = false;
             if let Some((x, y)) = self.mouse && !self.stage_is_held() { self.hot = t.hit(x, y, &|e| e.action.is_some()).map_or(String::new(), |e| e.key.clone()); }
             self.tree = Some(t);
             return;
         }
         let place = [self.origin[0], self.origin[1], wide, high];
         let strip = |t: &view::El| t.find(&|e| e.key == "strip").is_some();
-        self.last.take_if(|l| l.is_over() || l.page.rect != place);
+        self.last.take_if(|l| l.is_over());
         // A page that has begun to come is let in before the next one takes its place.
         let held = if self.turn && self.last.as_ref().is_some_and(Turn::has_come) { self.tree.take().filter(|o| o.rect == place) } else { None };
         let t = match held {
@@ -558,12 +588,13 @@ impl Program for App {
                 let mut t = view::view(self, &l);
                 t.layout(p, k, place);
                 if let Some(e) = t.find(&|e| e.key == "open") { self.scroll = e.scroll.unwrap_or(0.0); }
-                if std::mem::take(&mut self.turn) && self.last.is_none() { self.last = self.tree.take().filter(|o| o.rect == t.rect).map(|page| { let found = strip(&page) && !strip(&t); Turn { page, since: Instant::now(), found, hot: self.hot.clone() } }); }
+                if std::mem::take(&mut self.turn) && self.last.is_none() { self.last = self.tree.take().map(|page| { let found = strip(&page) && !strip(&t); Turn { page, since: Instant::now(), found, hot: self.hot.clone() } }); }
                 t
             }
         };
         let ground = std::mem::take(&mut p.quads);
-        if let Some(o) = &mut self.last {
+        // In a window of another size it's gone at once.
+        if let Some(o) = self.last.as_mut().filter(|l| l.page.rect == place) {
             if let Some(m) = &self.moving { renew(&mut o.page, m); }
             // The log doesn't change with the page.
             if let Some(n) = t.find(&|e| e.key == "log") { take_over(&mut o.page, n); }
@@ -571,7 +602,7 @@ impl Program for App {
         }
         let old = std::mem::take(&mut p.quads);
         t.paint(p, k, &self.hot, self.down.is_some());
-        if let Some(l) = &self.last {
+        if let Some(l) = self.last.as_ref().filter(|l| l.page.rect == place) {
             if old == p.quads { self.last = None; } else { p.quads = mix(&old, &p.quads, l.at(), l.pace()); w.redraw_briefly(); }
         }
         p.quads.splice(0..0, ground);
@@ -604,6 +635,84 @@ pub fn put(p: &mut Painter, i: &Rc<Pixels>, rect: [f32; 4], shown: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::tests::{app, pages};
+
+    /// Draws it, as far as what can be pressed goes.
+    fn show(s: &mut App, p: &mut Painter) {
+        let l = look(&s.theme);
+        let mut t = if s.stage.is_some() { s.stage_tree(&l, 1.0) } else { view::view(s, &l) };
+        t.layout(p, 1.0, [0.0, 0.0, view::SIZE.0, view::SIZE.1]);
+        s.last.take_if(|l| l.is_over());
+        s.keep(&t);
+        s.turn = false;
+        s.tree = Some(t);
+    }
+    fn later(s: &mut App) { s.last = None; }
+    fn middle(s: &App, key: &str) -> (f32, f32) { let r = s.tree.as_ref().unwrap().find(&|e| e.key == key).unwrap().rect; (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0) }
+
+    #[test]
+    fn enter_twice() {
+        let (mut s, mut p) = (app(14.667), Painter::new("Noto Sans CJK SC"));
+        // 重试, with the keys on it.
+        (s.page, s.at) = (Page::Failed(Why::NoAgent), Some(Act::Again));
+        show(&mut s, &mut p);
+        assert_eq!(s.enter(), Some(Act::Again));
+        // The password is being asked for. Before that's to be seen, while it comes, and after.
+        s.ask_again();
+        s.asking = true;
+        let none = |s: &App, at: &str| assert!(s.enter().is_none() && !s.allows(Act::Again) && !s.allows(Act::Main) && s.allows(Act::Leave), "{at}");
+        none(&s, "before");
+        show(&mut s, &mut p);
+        none(&s, "meanwhile");
+        later(&mut s);
+        none(&s, "after");
+        // Wherever the keys were, on every page.
+        for asking in [false, true] {
+            for (name, page, open) in pages() {
+                (s.page, s.open, s.asking) = (page, open, asking);
+                later(&mut s);
+                show(&mut s, &mut p);
+                later(&mut s);
+                for at in [None, Some(Act::Main), Some(Act::Again), Some(Act::Open), Some(Act::Log), Some(Act::Leave), Some(Act::Row(1))] {
+                    s.at = at;
+                    let a = s.enter();
+                    assert!(a.is_none_or(|a| view::stops(&s).contains(&a)), "{name}: {at:?} {a:?}");
+                    assert!(!asking || !matches!(s.page, Page::Ask | Page::Match(_)) || !matches!(a, Some(Act::Main | Act::Again)), "{name}: {at:?} {a:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn at_once_but_not_for_a_press() {
+        let (mut s, mut p) = (app(14.667), Painter::new("Noto Sans CJK SC"));
+        s.stage = Some(Stage::new());
+        show(&mut s, &mut p);
+        let at = middle(&s, "取消");
+        let act = |s: &App| s.under(at.0, at.1).map(|p| p.act);
+        assert_eq!(act(&s), Some(Act::Leave));
+        // The file has been read. 直接运行 is where 取消 was, but a press there is still for that one.
+        s.stage_now(Now::Nothing);
+        assert_eq!((act(&s), s.enter()), (Some(Act::Leave), None), "not drawn yet");
+        show(&mut s, &mut p);
+        assert_eq!(middle(&s, "直接运行"), at);
+        for ms in [0, 100, 200] {
+            s.last.as_mut().unwrap().since = Instant::now() - Duration::from_millis(ms);
+            assert_eq!((act(&s), s.enter()), (Some(Act::Leave), None), "{ms}");
+        }
+        s.last.as_mut().unwrap().since -= Duration::from_millis(100);
+        assert_eq!((act(&s), s.enter()), (Some(Act::Run), Some(Act::Carry)));
+        // Nothing changes from one frame to the next.
+        show(&mut s, &mut p);
+        assert!(s.last.is_none());
+        // What went wrong stays for long enough to be seen.
+        s.stage_bad("");
+        s.turn = true;
+        assert_eq!(s.enter(), None);
+        show(&mut s, &mut p);
+        assert_eq!(s.enter(), None);
+        later(&mut s);
+        assert_eq!(s.enter(), Some(Act::Leave));
+    }
     #[test]
     fn whose_signature() {
         let good = "[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG 498EF247F340C1E0 Fabian Bornschein <fabiscafe@archlinux.org>\n[GNUPG:] VALIDSIG 5E6D 2026\n[GNUPG:] TRUST_FULLY 0 pgp\n";
