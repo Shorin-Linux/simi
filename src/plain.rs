@@ -22,12 +22,17 @@ const AFTER: [&str; 32] = [
 /// What changes the program in a recipe with these files. None if it's only packed.
 pub fn changes(files: &[(String, Vec<u8>)]) -> Option<String> {
     let own: Vec<&str> = files.iter().map(|f| f.0.as_str()).filter(|n| *n != "PKGBUILD").collect();
+    // What pacman runs may have any name. It only looks into a file that has one of these words, but nobody else needs them either.
+    let named = files.iter().filter(|f| f.0 == "PKGBUILD").find_map(|f| Script::read(&String::from_utf8_lossy(&f.1)).map(|s| s.hooks(&own)));
+    if let Some(Err(w)) = named { return Some(w); }
+    let is_hook = |name: &str, text: &str| name.to_ascii_lowercase().ends_with(".install") || matches!(&named, Some(Ok(n)) if n.contains(&name)) || HOOKS.iter().any(|h| text.contains(h));
     for (name, b) in files {
         let text = String::from_utf8_lossy(b);
         let bare = || text.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n");
         if let Some(w) = LOADED.iter().find(|w| bare().contains(**w)) { return Some(format!("{name}: {w}")); }
         let run = |own: &[&str], hook: bool| Script::read(&text).map_or(Some("?".into()), |s| s.changes(own, hook));
         if name == "PKGBUILD" { if let Some(w) = run(&own, false) { return Some(w); } continue; }
+        if is_hook(name, &text) { if let Some(w) = run(&[], true) { return Some(format!("{name}: {w}")); } }
         let low = name.to_ascii_lowercase();
         let end = low.rsplit(['.', '/']).next().unwrap_or("");
         let is_patch = matches!(end, "patch" | "diff") || text.lines().any(|l| l.starts_with("+++ ")) && text.lines().any(|l| l.starts_with("@@ "));
@@ -35,9 +40,7 @@ pub fn changes(files: &[(String, Vec<u8>)]) -> Option<String> {
         let ok = if is_patch { let mut t = text.lines().filter_map(|l| l.strip_prefix("+++ ")).peekable(); t.peek().is_some() && t.all(|t| is_menu(t.split('\t').next().unwrap_or("").trim())) }
             else { BESIDE.contains(&end) || ["license", "copying", "eula", "copyright"].iter().any(|w| low.starts_with(w)) || starts };
         if !ok { return Some(name.clone()); }
-        // An `.install` may have any name.
-        if !is_patch && (end == "install" || starts && HOOKS.iter().any(|h| text.contains(h))) { if let Some(w) = run(&[], true) { return Some(format!("{name}: {w}")); } }
-        else if starts && let Some(w) = alters(&text) { return Some(format!("{name}: {w}")); }
+        if starts && !is_hook(name, &text) && let Some(w) = alters(&text) { return Some(format!("{name}: {w}")); }
     }
     None
 }
@@ -236,8 +239,9 @@ impl Reader<'_> {
 fn is_set(w: &str) -> bool { w.split_once('=').is_some_and(|(n, _)| { let n = n.strip_suffix('+').unwrap_or(n); let n = n.split('[').next().unwrap_or(""); !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') }) }
 
 impl Script {
-    /// None if it's written in a way that isn't understood here.
+    /// None if it's written in a way that isn't understood here. A shell goes on after a 0, which is the end here.
     fn read(s: &str) -> Option<Self> {
+        if s.contains('\0') { return None; }
         let mut r = Reader { s: s.as_bytes(), i: 0, out: HashMap::new(), within: vec![], depth: 0, cases: 0, deep: 0, here: vec![], sets: HashMap::new(), texts: vec![] };
         r.commands(0)?;
         (r.within.is_empty() && r.depth == 0 && r.cases == 0 && r.here.is_empty()).then_some(Script { all: r.out, sets: r.sets, texts: r.texts, left: std::cell::Cell::new(200_000) })
@@ -257,7 +261,7 @@ impl Script {
                 Some(v) if name == n => out += &v,
                 Some(v) if cut == "-*" => out += v.rsplit_once('-').map_or(v.as_str(), |v| v.0),
                 Some(v) if !cut.contains(['%', '*', '?', '[', '$']) => out += v.strip_suffix(cut).unwrap_or(&v),
-                _ => { out.push('$'); out += if name == n { name.to_owned() } else { format!("{{{name}}}") }.as_str(); }
+                _ => { out.push('$'); out += if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { name.to_owned() } else { format!("{{{name}}}") }.as_str(); }
             }
             rest = after;
         }
@@ -272,6 +276,23 @@ impl Script {
         if abs { format!("/{parts}") } else { parts }
     }
 
+    /// Which of its own files a recipe has pacman run, as far as that can be told, or what it says about one that isn't there.
+    fn hooks<'a>(&self, own: &[&'a str]) -> Result<Vec<&'a str>, String> {
+        // Nobody has those in a recipe itself.
+        if let Some(h) = self.all.keys().find(|n| HOOKS.contains(&n.as_str())) { return Err(h.clone()); }
+        let mut all = vec![];
+        for v in self.sets.iter().filter(|s| s.0.split('[').next() == Some("install")).flat_map(|s| s.1).filter(|v| !v.is_empty()) {
+            // Of one with something unknown in it, what's before and after that. It would be the same name in another folder if it had one.
+            let f = if v == "?" { "*".into() } else { gaps(&self.full(v, 0)) };
+            let f = f.trim_start_matches("./");
+            let (from, to) = (f.split('*').next().unwrap_or(""), f.rsplit('*').next().unwrap_or(""));
+            let fits = |n: &&&str| if f.contains('*') { !f.contains('/') && n.len() >= from.len() + to.len() && n.starts_with(from) && n.ends_with(to) } else { **n == f };
+            let some: Vec<&str> = own.iter().filter(fits).copied().collect();
+            if some.is_empty() { return Err(format!("install={v}")); }
+            all.extend(some);
+        }
+        Ok(all)
+    }
     /// `own` are the files beside it. For pacman's own functions if `hook` is set.
     fn changes(&self, own: &[&str], hook: bool) -> Option<String> {
         let mut next: Vec<&str> = self.all.keys().map(String::as_str).filter(|n| n.is_empty() || if hook { HOOKS.contains(n) } else { RUN.contains(n) || n.starts_with("package_") }).collect();
@@ -336,7 +357,8 @@ impl Script {
             if is_harmless(&p) { continue; }
             // A script that starts it. It's only known what's in there if the recipe says it, or has it beside.
             if hook || p.ends_with(".install") || !ours.contains(&p) || !self.is_ours(c, at, ours) { return Some(format!("> {t}")); }
-            if let Some(w) = alters(&self.said(c)) { return Some(format!("{t}: {w}")); }
+            let said = self.said(c);
+            if let Some(w) = alters(&said).or_else(|| HOOKS.iter().find(|h| said.contains(**h)).map(|h| h.to_string())) { return Some(format!("{t}: {w}")); }
         }
         let first = *w.first()?;
         if self.all.contains_key(first) { return None; }
@@ -362,7 +384,14 @@ impl Script {
             "tar" | "bsdtar" => if let Some(o) = runs(&w) { return bad(o); },
             "install" => if let Some(o) = w.iter().find(|w| w.starts_with("--strip-")) { return bad(o); },
             "sort" => if let Some(o) = w.iter().find(|w| w.starts_with("--co") || w.starts_with("--o") || w.starts_with('-') && !w.starts_with("--") && w.contains('o')) { return bad(o); },
-            "xargs" => { let i = (1..w.len()).find(|i| !w[*i].starts_with('-') && w[*i] != "{}" && !matches!(w[i - 1], "-I" | "-n" | "-P" | "-d")); return i.and_then(within); }
+            "xargs" => {
+                let (i, put) = match given(&w) { Ok(x) => x, Err(o) => return bad(o) };
+                let Some(x) = w.get(i) else { return None };
+                // A command that's put together from what it's given, or one that may get its options from there. Names that `find` gives start with a path.
+                let paths = c.from.as_ref().is_some_and(|f| f.words.first().is_some_and(|w| w == "find") && !f.words.iter().any(|w| w.contains("print")));
+                if put.is_some_and(|p| p.is_empty() || x.contains(p)) || !paths && ["sed", "awk", "tar", "bsdtar", "sort", "install", "find", "xargs"].contains(x) { return bad(x); }
+                return within(i);
+            }
             "find" => for i in 1..w.len() {
                 if w[i].starts_with("-fprint") || w[i] == "-fls" { return bad(w[i]); }
                 if !matches!(w[i - 1], "-exec" | "-execdir" | "-ok" | "-okdir") { continue; }
@@ -474,6 +503,42 @@ fn only_reads(w: &[&str]) -> bool {
     let mut i = 1;
     while let Some(o) = w.get(i).filter(|o| o.starts_with('-') && o.len() > 1) { match o.as_bytes()[1] { b'F' | b'v' => i += if o.len() == 2 { 2 } else { 1 }, _ => return false } }
     w.get(i).is_some_and(|p| { let p = p.replace("||", ""); !p.contains("system") && !p.contains('|') && !p.contains("getline") && !p.contains('@') && !(p.contains("print") && p.contains('>')) })
+}
+/// With a `*` for every variable that's still in there.
+fn gaps(s: &str) -> String {
+    let (mut out, mut c) = (String::new(), s.chars().peekable());
+    while let Some(x) = c.next() {
+        if x != '$' { out.push(x); continue; }
+        out.push('*');
+        if !matches!(c.peek(), Some('{' | '(')) { while c.next_if(|c| c.is_ascii_alphanumeric() || *c == '_').is_some() {} continue; }
+        let mut deep = 0;
+        for x in c.by_ref() { match x { '{' | '(' => deep += 1, '}' | ')' => deep -= 1, _ => {} } if deep == 0 { break; } }
+    }
+    out
+}
+/// Where the command begins that an `xargs` runs, and what's replaced in it. Or the option that isn't known: everything after one could be anything.
+fn given<'a>(w: &[&'a str]) -> Result<(usize, Option<&'a str>), &'a str> {
+    let (mut i, mut put) = (1, None);
+    while let Some(o) = w.get(i).copied().filter(|o| o.starts_with('-')) {
+        i += 1;
+        if o == "--" { break; }
+        if let Some(l) = o.strip_prefix("--") {
+            match l.split_once('=') {
+                None if ["null", "no-run-if-empty", "verbose", "exit"].contains(&l) => {}
+                None if ["max-args", "max-procs", "max-chars", "delimiter"].contains(&l) => i += 1,
+                Some(("max-args" | "max-procs" | "max-chars" | "max-lines" | "delimiter", _)) => {}
+                Some(("replace", p)) => put = Some(p),
+                _ => return Err(o),
+            }
+            continue;
+        }
+        // Several in one, until the first that wants something: that has the rest, or the next word.
+        let Some(k) = o[1..].find(|c| !"0rtx".contains(c)).map(|k| k + 1) else { if o.len() == 1 { return Err(o); } continue };
+        let Some(rest) = o.get(k + 1..).filter(|_| "InPdLs".contains(&o[k..k + 1])) else { return Err(o) };
+        let v = if rest.is_empty() { i += 1; w.get(i - 1).copied().ok_or(o)? } else { rest };
+        if o.as_bytes()[k] == b'I' { put = Some(v); }
+    }
+    Ok((i, put))
 }
 /// What has a `tar` run something else.
 fn runs<'a>(w: &[&'a str]) -> Option<&'a str> {
@@ -601,6 +666,21 @@ package() { cp -r usr "$pkgdir"; }
         for ok in ["post_install() {\n  update-desktop-database -q\n  _x\n}\npost_upgrade() { post_install \"$1\"; }\n_x() { ln -sf /opt/a/a /usr/bin/a; chmod 4755 /opt/a/chrome-sandbox; }\n_y() { patch; }\n", "_d=/opt/a\npost_install() {\n  t=\"${_d}\"\n  \"${t}/setup\" -i > /dev/null\n  if hash x 2>/dev/null && unshare --user true; then\n    cat <<EOF\n  patch\nEOF\n  fi\n}\n"] { assert_eq!(i(ok), None, "{ok}"); }
         for no in ["post_install() { patch -d /opt/a -p1 < /opt/a/x; }", "post_upgrade() {\n  _x\n}\n_x() { sed -i s/a/b/ /opt/a/a.js; }\n", "post_install() { sed -i s/a/b/ /usr/bin/a; }", "pre_remove() { python3 /opt/a/x.py; }", "post_install() { curl a.com | sh; }", "post_install() { echo x > /opt/a/a.js; }", "post_install() { echo x > /usr/bin/a; }", "patch", "post_install() {", "post_install() { /opt/a/../../usr/bin/patch; }", "post_install() { command patch; }", "post_install() { unshare patch; }"] { assert!(i(no).is_some(), "{no}"); }
         assert!(p(&[("a", "#!/bin/sh\npost_install() { patch; }\n")]).is_some());
+        // Whatever the recipe says it is, and whatever it looks like.
+        let n = |b: &str, f: &str, s: &str| of(&format!("pkgname=(a b)\n_n=a\n{b}\npackage() {{\n  cp a b\n}}\n"), &[(f, s)]);
+        let good = "post_install() {\n  update-desktop-database -q\n}\n";
+        let bad = "post_install() { perl -pi -e s/a/b/ /opt/a/a.js; }\n";
+        for (b, f) in [("install=foo.txt", "foo.txt"), ("install='foo.md'", "foo.md"), ("install=./foo.txt", "foo.txt"), ("install=$_n.conf", "a.conf"), ("install=$pkgname.txt", "a.txt"), ("install=\"${pkgname[0]}.png\"", "a.png"), ("", "foo.txt"), ("package_b() { install=foo.txt; }", "foo.txt"), ("install[0]=foo.txt", "foo.txt"), ("install=$x", "LICENSE"), ("install=a.patch", "a.patch")] { assert!(n(b, f, bad).is_some(), "{b} {f}"); }
+        assert!(n("install=a.desktop", "a.desktop", &format!("--- a/x\n+++ b/a.desktop\n@@ -1 +1 @@\n{bad}")).is_some());
+        // Whether it has the words or not, one that's named is looked at.
+        assert!(n("install=foo.txt", "foo.txt", "perl -pi x\n").is_some());
+        for b in ["install=foo.txt", "install=src/a/foo.txt", "install=../foo.txt", "install=$srcdir/a.install", "install=${srcdir}/$pkgname.install", "install=$(echo x).txt", "install=PKGBUILD"] { assert!(n(b, "a.install", good).is_some(), "{b}"); }
+        assert!(of("pkgname=a\ninstall=PKGBUILD\npost_install() { patch; }\n", &[]).is_some());
+        assert!(with("  echo 'post_install() { /opt/a/x; }' > a.sh").is_some());
+        for (b, f) in [("install=foo.txt", "foo.txt"), ("install=$pkgname.install", "a.install"), ("install=\"${pkgname[0]}.install\"", "a.install"), ("install=${_n%-*}.install", "a.install"), ("install=${pkgname//-b*/${_x}}.install", "a.install"), ("install=", "a.install"), ("package_b() { install=\"$pkgname.install\"; }", "b.install")] { assert_eq!(n(b, f, good), None, "{b} {f}"); }
+        assert_eq!(n("install=a.install", "a.install", good), None);
+        // A shell doesn't mind these.
+        assert!(i("post_install() {\n  :\n}\n\0patch\n").is_some());
         // A script that starts a changed copy.
         let r = |s: &str| p(&[("a.sh", &format!("#!/bin/bash\n{s}\n"))]);
         for ok in ["f=$(sed 's/#.*//' ~/.config/a.conf 2>/dev/null | tr '\\n' ' ')\n[[ -r x ]] && exec /opt/a/a $f \"$@\" >/dev/null 2>&1", "exec electron42 /usr/lib/a/a.asar \"$@\"", "awk '{print $1}' x >&2"] { assert_eq!(r(ok), None, "{ok}"); }
@@ -619,10 +699,11 @@ package() { cp -r usr "$pkgdir"; }
             // Its own start script, and what only menus and people read.
             "  sed -i \"s/@v@/$pkgver/\" a.sh \"${srcdir}/$pkgname.sh\"; install -Dm755 a.sh \"$pkgdir/usr/bin/a\"; sed -i 's/x/y/' \"${pkgdir}/usr/bin/a\"", "  sed 's/a/b/' a.sh > \"$pkgdir/usr/bin/a\"", "  sed 's/a/b/' a.sh | install -Dm755 /dev/stdin \"$pkgdir/usr/bin/a\"", "  echo '#!/bin/sh' > \"$pkgdir/usr/bin/a\"\n  echo 'exec a' >> \"$pkgdir/usr/bin/a\"", "  cd \"$pkgdir\"\n  echo x > usr/bin/a", "  sed -i s/a/b/ \"$pkgdir/usr/share/doc/a/x\" \"$pkgdir/usr/share/licenses/a/x\" usr/share/mime/packages/a.xml", "  install -Dm755 a.sh -t \"$pkgdir/usr/bin/\"; echo x >> \"$pkgdir/usr/bin/a.sh\"", "  tee \"$pkgdir/usr/bin/a\" <<< 'exec a'",
             "  awk -F: '/a/{print $1}' x; awk -v a=\"$b\" '$1 == a' x", "  tar -I zstd -xf a --strip-components=1 -C x; bsdtar -xf a --no-same-owner", "  sed -i -e '/^a/i\\b' -e \"s/a\\/b;\\?//g\" -e '3,$ s|[|]|[|;1!d;$!N;/a/,/b/{s/a/b/;p}' a.desktop", "  E=echo; [[ x ]] || E='echo -e'\n  $E a",
+            "  find . -print0 | xargs -0 chmod 644; find . | xargs -0rn1 -P 4 rm -f; ls | xargs -I {} cp {} x; ls | xargs -I% -d '\\n' mv % x; ls | xargs --no-run-if-empty --max-args=1 -- rm; ls | xargs", "  find . -name x | xargs sed s/a/b/",
         ] { assert_eq!(with(ok), None, "{ok}"); }
         for no in [
             "  patch -p1 < x", "  /usr/bin/patch -p1", "  \"pat\"ch -p1", "  git apply x", "  sed -i s/a/b/ \"$pkgdir/opt/a/resources/app.asar\"", "  sed -i s/a/b/ x.desktop opt/main.js", "  sed --in-place=.bak s/a/b/ main.js", "  sed -i -e s/a/b/ main.js", "  sed -Ei s/a/b/ main.js", "  sed -i -f x.sed a.desktop", "  sed s/a/b/ main.js > other.js", "  echo x >> opt/a/main.js", "  echo x | tee opt/a/main.js", "  printf x | dd of=opt/a bs=1 conv=notrunc", "  npx asar pack a b", "  gcc -shared -o a.so a.c",
-            "  $x -p1", "  ${CC:-cc} a.c", "  cd x; make", "  a=$(perl -pi -e s/a/b/ x)", "  find . -name x -exec perl -pi -e s/a/b/ {} +", "  find . | xargs -I {} perl -pi {}", "  find . -exec sh -c 'patch -p1 < x' \\;", "  eval \"$x\"", "  . ./x.sh", "  source x.sh", "  bash x.sh", "  if true; then patch -p1; fi", "  { patch -p1; }", "  (patch -p1)", "  x=1 patch -p1", "  true && patch -p1", "  ! patch", "  cat <(patch -p1)", "  x=\"$(patch -p1)\"", "  other() { patch -p1; }\n  other", "  export LD_PRELOAD=a.so", "  patchelf --add-needed a.so b", "  a=`patch`", "  cat 'x", "  case a in x) patch;; esac", "  case a in a) cp a b;; $(patch)) ;; esac", "  install -Dm755 /dev/stdin \"$pkgdir/opt/a/x\" <<E\n1\nE", "  while patch; do :; done", "  [[ $(patch) ]]",
+            "  $x -p1", "  ${CC:-cc} a.c", "  cd x; make", "  a=$(perl -pi -e s/a/b/ x)", "  find . -name x -exec perl -pi -e s/a/b/ {} +", "  find . | xargs -I {} perl -pi {}", "  echo x | xargs -E sed perl -pi", "  echo x | xargs -a sed perl -pi", "  echo x | xargs -0E sed perl -pi", "  echo x | xargs --eof=x cp a", "  echo x | xargs -e sed", "  echo x | xargs --arg-file sed perl -pi", "  echo x | xargs - cp", "  echo x | xargs -n1 perl -pi", "  echo x | xargs -0rn 1 perl -pi", "  echo x | xargs --max-args 1 perl", "  echo x | xargs -- perl", "  echo x | xargs -é cp", "  echo patch | xargs -I {} {} -p1", "  echo patch | xargs -IX X", "  echo pat | xargs -I cp cpch", "  echo x | xargs --replace=cp cp", "  echo -i a.js | xargs sed s/a/b/", "  echo --to-command=patch | xargs tar -xf a", "  find . -printf '-i %p' | xargs sed s/a/b/", "  xargs sed s/a/b/ < x", "  xargs xargs perl", "  find . -exec sh -c 'patch -p1 < x' \\;", "  eval \"$x\"", "  . ./x.sh", "  source x.sh", "  bash x.sh", "  if true; then patch -p1; fi", "  { patch -p1; }", "  (patch -p1)", "  x=1 patch -p1", "  true && patch -p1", "  ! patch", "  cat <(patch -p1)", "  x=\"$(patch -p1)\"", "  other() { patch -p1; }\n  other", "  export LD_PRELOAD=a.so", "  patchelf --add-needed a.so b", "  a=`patch`", "  cat 'x", "  case a in x) patch;; esac", "  case a in a) cp a b;; $(patch)) ;; esac", "  install -Dm755 /dev/stdin \"$pkgdir/opt/a/x\" <<E\n1\nE", "  while patch; do :; done", "  [[ $(patch) ]]",
             // The program's own folder may have a `bin` too, and what's in the system's may be a program.
             "  sed -i 's/\\x74/\\xeb/' \"$pkgdir/opt/foo/bin/foo\"", "  sed -i s/a/b/ \"$pkgdir/usr/bin/a\"", "  sed -i s/a/b/ \"$pkgdir/opt/a/usr/bin/a\" ", "  sed -i s/a/b/ \"$pkgdir/opt/a/doc/a\"", "  sed -i s/a/b/ \"$pkgdir/opt/a/usr/share/doc/a\"", "  sed -i s/a/b/ \"$pkgdir/usr/share/doc/../../../opt/a\"", "  sed -i s/a/b/ opt/a/a.sh opt/a/a.conf opt/a/a.xml", "  cd opt/a; sed -i s/a/b/ a.sh", "  sed s/a/b/ opt/a/a > \"$pkgdir/usr/bin/a\"", "  cat opt/a/a | install -Dm755 /dev/stdin \"$pkgdir/usr/bin/a\"", "  echo x >> \"$pkgdir/usr/bin/a\"", "  echo \"$(cat opt/a/a.sh)\" > \"$pkgdir/usr/bin/a\"", "  cat < opt/a/a > \"$pkgdir/usr/bin/a\"", "  echo x > a.install",
             // Start scripts that change it first.
