@@ -33,7 +33,7 @@ pub fn place() -> PathBuf {
 
 /// Why it can't be done.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum No { /** The program is running. */ Running, Space, /** The file isn't what was looked at any more. */ Changed, Stopped, Write, /** There's something else instead of the folder. */ Place, /** Nothing in there can be started. */ Still }
+pub enum No { /** The program is running. */ Running, Space, /** The file isn't what was looked at any more. */ Changed, Stopped, Write, /** There's something else instead of the folder. */ Place, /** Nothing in there can be started. */ Still, /** It can't go to the trash. */ Trash }
 type R<T> = Result<T, No>;
 impl From<std::io::Error> for No { fn from(e: std::io::Error) -> Self { if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) { No::Space } else { No::Write } } }
 
@@ -43,8 +43,8 @@ pub struct Kept {
     /** What its note is called. */ id: String, stem: String, name: String, file: String, /** The file's version and what it was like when it got there. It may have renewed itself since. */ version: String, stamp: String,
     /** File names, and what was in them. */ menu: String, menu_sum: String, icon: String, icon_sum: String,
 }
-/// What's on the disk: one that's there, or about to be. Then it's also said what was there before, and where that one's file is meanwhile.
-struct Note { now: Kept, half: bool, was: Option<Kept>, old: String }
+/// What's on the disk: one that's there, or about to be. Then it's also said what was there before, where that one's file goes meanwhile, and the name the new one comes from.
+struct Note { now: Kept, half: bool, was: Option<Kept>, old: String, temp: String }
 
 fn shelf() -> PathBuf { data_dir().join("simi") }
 fn menus() -> PathBuf { data_dir().join("applications") }
@@ -100,7 +100,7 @@ impl Note {
     fn read(id: &str) -> Option<Self> {
         let s = fs::read_to_string(note(id)).ok()?;
         let of = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(' ')).unwrap_or("").to_owned();
-        Some(Note { now: Kept::of(id, &s, "")?, half: of("half") == "1", was: Kept::of(id, &s, "was-"), old: of("old") })
+        Some(Note { now: Kept::of(id, &s, "")?, half: of("half") == "1", was: Kept::of(id, &s, "was-"), old: of("old"), temp: of("temp") })
     }
 }
 /// A menu entry of ours: gone, as it was written, changed by the user, or somebody else's.
@@ -202,13 +202,37 @@ fn rename(a: &Path, b: &Path) -> R<()> {
     if e.raw_os_error() != Some(libc::EINVAL) || b.symlink_metadata().is_ok() { return Err(e.into()); }
     Ok(fs::rename(a, b)?)
 }
+/// Each in the other's place, at once. False where the file system can't do that.
+fn swap(a: &Path, b: &Path) -> R<bool> {
+    let (x, y) = (c(a)?, c(b)?);
+    // SAFETY: two paths, for as long as the call takes.
+    if unsafe { libc::renameat2(libc::AT_FDCWD, x.as_ptr(), libc::AT_FDCWD, y.as_ptr(), libc::RENAME_EXCHANGE) } == 0 { return Ok(true); }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() { Some(libc::EINVAL | libc::ENOSYS) => Ok(false), Some(libc::ENOENT) => Err(No::Changed), _ => Err(e.into()) }
+}
+/// Puts what was at a place there again, in place of ours, which goes. If there's something else by now, both stay.
+fn back(from: &Path, to: &Path, ours: &str) -> bool {
+    let is_ours = |p: &Path| marked(p).is_some_and(|m| m == ours);
+    if to.symlink_metadata().is_err() { return rename(from, to).is_ok(); }
+    if !is_ours(to) { return false; }
+    match swap(from, to) {
+        Ok(true) if is_ours(from) => { fs::remove_file(from).ok(); true }
+        Ok(true) => { swap(from, to).ok(); false }
+        Ok(false) => fs::rename(from, to).is_ok(),
+        Err(_) => false,
+    }
+}
+/// A name nobody has there yet.
+fn free(d: &Path, n: &str) -> R<PathBuf> { (1..1000).map(|i| d.join(if i == 1 { format!("{n}.AppImage") } else { format!("{n}-{i}.AppImage") })).find(|p| p.symlink_metadata().is_err()).ok_or(No::Write) }
 /// Has a folder's names on the disk.
 fn settle(d: &Path) { File::open(d).and_then(|f| f.sync_all()).ok(); }
 /// A note, all at once.
 fn set(id: &str, b: &[u8]) -> R<()> { let t = shelf().join(format!(".{id}.note")); write(&t, b).and_then(|()| Ok(fs::rename(&t, note(id))?)) }
 fn is_one(a: &Path, b: &Path, follow: bool) -> bool { let of = |p: &Path| if follow { p.metadata() } else { p.symlink_metadata() }.ok().map(|m| (m.dev(), m.ino())); of(a).is_some() && of(a) == of(b) }
-/// Takes one of its names from a file, never its last.
-fn unname(p: &Path, other: &Path) { if p != other && is_one(p, other, false) && p.symlink_metadata().is_ok_and(|m| m.nlink() > 1) { fs::remove_file(p).ok(); } }
+/// Whether both are the very same name. There may be several ways to a folder.
+fn is_name(a: &Path, b: &Path) -> bool { let low = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()); low(a) == low(b) && a.parent().zip(b.parent()).is_some_and(|(a, b)| a == b || is_one(a, b, true)) }
+/// Takes one of its names from a file, never its last, nor the other.
+fn unname(p: &Path, other: &Path) { if !is_name(p, other) && is_one(p, other, false) && p.symlink_metadata().is_ok_and(|m| m.nlink() > 1) { fs::remove_file(p).ok(); } }
 
 /// What's left once a version has taken the place of another: its file goes to the trash, and nothing else of it stays. `old` is where that file is meanwhile, unless it's still where it was.
 fn finish(k: &Kept, was: Option<&Kept>, old: &str) {
@@ -222,30 +246,43 @@ fn finish(k: &Kept, was: Option<&Kept>, old: &str) {
     for d in [k.file().parent(), Some(&menus()), icons().join(&k.icon).parent()].into_iter().flatten() { settle(d); }
     set(&k.id, k.text("").as_bytes()).ok();
 }
-/// Finishes one that was cut off, or takes it back if its file never got to its place.
-fn mend(n: Note) {
-    let k = n.now;
+/// Finishes one that was cut off, or takes it back if its file never got to its place. False if that can't be done now.
+fn mend(n: Note) -> bool {
+    let (k, temp, mut old) = (n.now, Path::new(&n.temp), PathBuf::from(&n.old));
+    if is_named(temp, OURS) && temp.symlink_metadata().is_ok() {
+        // Both were swapped and nothing more: that's the last version, or what somebody had put in its place just then.
+        if let Some(w) = &n.was && !w.is_there() && marked(temp).is_none_or(|m| m != k.stamp) {
+            let is_done = k.is_there() && marked(temp).is_some_and(|m| m == w.stamp);
+            if (is_done || !back(temp, &k.file(), &k.stamp)) && rename(temp, &old).is_err() {
+                let other = old.parent().zip(old.file_name()).and_then(|(d, n)| free(d, &image::bare(&n.to_string_lossy())).ok());
+                let Some(p) = other.filter(|p| rename(temp, p).is_ok()) else { return false };
+                old = p;
+            }
+        } else { fs::remove_file(temp).ok(); }
+    }
+    let old = old.as_path();
     if !k.is_there() {
         if let Some(w) = n.was {
-            let (old, file) = (Path::new(&n.old), w.file());
+            let file = w.file();
             if marked(old).is_some_and(|m| m == w.stamp) { if is_one(old, &file, false) { unname(old, &file); } else { rename(old, &file).ok(); } }
             set(&k.id, w.text("").as_bytes()).ok();
         } else { fs::remove_file(note(&k.id)).ok(); }
-        return;
+        return true;
     }
     // Only what's certainly been prepared for it, and never over something that somebody has written since.
     let go = |from: PathBuf, sum_: &str, to: PathBuf, was: Option<&String>| if fs::read(&from).is_ok_and(|b| sum(&b) == sum_) && fs::read(&to).map_or(to.symlink_metadata().is_err(), |b| was.is_some_and(|w| *w == sum(&b))) { fs::rename(from, to).ok(); };
     let (menu, icon) = (k.menu(), icons().join(&k.icon));
     go(menu.with_file_name(format!("{OURS}{}", k.id)), &k.menu_sum, menu, n.was.as_ref().filter(|w| w.menu == k.menu).map(|w| &w.menu_sum));
     if !k.icon.is_empty() { go(icon.with_file_name(format!("{OURS}{}", k.id)), &k.icon_sum, icon, n.was.as_ref().filter(|w| w.icon == k.icon).map(|w| &w.icon_sum)); }
-    finish(&k, n.was.as_ref(), &n.old);
+    finish(&k, n.was.as_ref(), &old.to_string_lossy());
+    true
 }
 /// Clears up wherever something was cut off. Only for whoever has the lock. True if menus have to know of it.
 fn sweep() -> bool {
-    let mut new = false;
-    for n in ids().iter().filter_map(|i| Note::read(i)).filter(|n| n.half) { new = true; mend(n); }
+    let (mut new, mut done) = (false, true);
+    for n in ids().iter().filter_map(|i| Note::read(i)).filter(|n| n.half) { new = true; done &= mend(n); }
     // In a folder that others use too, only the very file that was being written.
-    if let Ok(s) = fs::read_to_string(begun()) { let p = Path::new(&s); if p.is_absolute() && is_named(p, OURS) { fs::remove_file(p).ok(); } fs::remove_file(begun()).ok(); }
+    if done && let Ok(s) = fs::read_to_string(begun()) { let p = Path::new(&s); if p.is_absolute() && is_named(p, OURS) { fs::remove_file(p).ok(); } fs::remove_file(begun()).ok(); }
     for f in within(menus()).chain(within(icons()).flat_map(|d| within(d.join("apps")))).filter(|p| is_named(p, OURS)) { fs::remove_file(f).ok(); }
     for f in within(shelf()).filter(|p| is_named(p, ".") && p.extension().is_some_and(|e| e == "note")) { fs::remove_file(f).ok(); }
     new
@@ -351,10 +388,9 @@ fn is_taken(name: &str, own: &Path) -> bool {
     data_dirs().into_iter().any(|d| there(d.join("pixmaps")) || fs::read_dir(d.join("icons/hicolor")).into_iter().flatten().flatten().any(|s| there(s.path().join("apps"))))
 }
 
-/// What's left lying about if something goes wrong.
-#[derive(Default)]
-struct Rest(Vec<PathBuf>);
-impl Drop for Rest { fn drop(&mut self) { for f in &self.0 { fs::remove_file(f).ok(); } } }
+/// What's left lying about if something goes wrong. One with a mark only goes as long as that fits.
+struct Rest(Vec<(PathBuf, Option<String>)>);
+impl Drop for Rest { fn drop(&mut self) { for (f, m) in &self.0 { if m.is_none() || marked(f) == *m { fs::remove_file(f).ok(); } } } }
 
 /// Installs it, in place of an older one if there is one.
 pub fn put(n: &New, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<Kept> {
@@ -377,22 +413,24 @@ pub fn put(n: &New, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<Kept> {
     let own = stays.then(|| Some(place.join(n.path.file_name()?.to_str()?))).flatten();
     if let Some(l) = &last && own.as_ref() != Some(l) && is_running(l) { return Err(No::Running); }
     let plain = plain(&name, &stem);
-    let free = |n: &str| (1..1000).map(|i| place.join(if i == 1 { format!("{n}.AppImage") } else { format!("{n}-{i}.AppImage") })).find(|p| p.symlink_metadata().is_err()).ok_or(No::Write);
+    let free = |n: &str| free(&place, n);
     let file = match (&own, &last) { (Some(f), _) => f.clone(), (_, Some(l)) if l.parent() == Some(&place) && fits(l, &plain) => l.clone(), _ => free(&plain)? };
     let id = match &old { Some(o) => o.id.clone(), None => (1..1000).map(|i| if i == 1 { id(&stem).to_owned() } else { format!("{}-{i}", id(&stem)) }).find(|i| note(i).symlink_metadata().is_err()).ok_or(No::Write)? };
     let mut k = Kept { id: id.clone(), stem: stem.clone(), name: name.clone(), file: file.to_str().ok_or(No::Write)?.into(), version: n.image.version.clone(), ..Default::default() };
-    let mut rest = Rest(vec![shelf().join(format!(".{id}.note"))]);
+    let mut rest = Rest(vec![(shelf().join(format!(".{id}.note")), None)]);
     let r = (|| {
         // Beside its place, with a name that nobody else has. Which that is is known before there's anything.
         let new = place.canonicalize()?.join(format!("{OURS}{id}-{:x}", std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos())));
         let linked = if own.is_some() { n.file.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o777 | 0o700))?; false } else {
+            rest.0.extend([(new.clone(), None), (begun(), None)]);
             write(&begun(), new.to_str().ok_or(No::Write)?.as_bytes())?;
             settle(&shelf());
-            rest.0.extend([new.clone(), begun()]);
             bring(n, &new, stop, tell)?
         };
         let now = own.as_ref().unwrap_or(&new);
         k.stamp = marked(now).ok_or(No::Changed)?;
+        // From now on there may be something else by that name.
+        for r in rest.0.iter_mut().filter(|r| r.0 == new) { r.1 = Some(k.stamp.clone()); }
         if !bowu_core::is_executable(now) { return Err(No::Still); }
 
         // The icon keeps its name, so that the user's icon theme can have its own for it.
@@ -427,10 +465,10 @@ pub fn put(n: &New, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<Kept> {
         let edited = state == State::Edited && old.as_ref().is_some_and(|o| o.menu == k.menu && o.file == k.file);
         k.menu_sum = if edited { old.as_ref().map_or(String::new(), |o| o.menu_sum.clone()) } else { sum(text.as_bytes()) };
         let menu = menus().join(format!("{OURS}{id}"));
-        rest.0.push(menu.clone());
+        rest.0.push((menu.clone(), None));
         if !edited { write(&menu, text.as_bytes())?; }
         let mut pic = None;
-        if let Some((d, _, b)) = &picture { let p = icons().join(d).join(format!("apps/{OURS}{id}")); rest.0.push(p.clone()); write(&p, b)?; settle(p.parent().unwrap_or(&p)); pic = Some(p); }
+        if let Some((d, _, b)) = &picture { let p = icons().join(d).join(format!("apps/{OURS}{id}")); rest.0.push((p.clone(), None)); write(&p, b)?; settle(p.parent().unwrap_or(&p)); pic = Some(p); }
         for d in [&place, &menus()] { settle(d); }
         if stop.load(Relaxed) { return Err(No::Stopped); }
 
@@ -444,16 +482,24 @@ pub fn put(n: &New, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<Kept> {
             None => None,
         };
         let aside_text = aside.as_ref().and_then(|a| a.to_str()).unwrap_or_default();
-        let text = format!("{}half 1\n{}old {aside_text}\n", k.text(""), old.as_ref().map_or(String::new(), |o| o.text("was-")));
+        let text = format!("{}half 1\n{}old {aside_text}\ntemp {}\n", k.text(""), old.as_ref().map_or(String::new(), |o| o.text("was-")), new.to_str().filter(|_| aside.is_some()).unwrap_or_default());
         let (mut there, mut placed) = (false, vec![]);
         let done = (|| {
             set(&id, text.as_bytes())?;
             settle(&shelf());
             if let Some(a) = &aside {
-                // Not every file system has two names for one file.
-                if fs::hard_link(&file, a).is_err() { rename(&file, a)?; }
-                if marked(a) != old.as_ref().map(|o| o.stamp.clone()) { return Err(No::Changed); }
-                fs::rename(&new, &file)?;
+                let is_last = |p: &Path| marked(p) == old.as_ref().map(|o| o.stamp.clone());
+                there = swap(&new, &file)?;
+                if there {
+                    // Only now it's certain what was there. Whatever else somebody has put there goes back.
+                    if !is_last(&new) { return Err(No::Changed); }
+                    rename(&new, a)?;
+                } else {
+                    // Not every file system has two names for one file either.
+                    if fs::hard_link(&file, a).is_err() { rename(&file, a)?; }
+                    if !is_last(a) { return Err(No::Changed); }
+                    fs::rename(&new, &file)?;
+                }
             } else if own.is_none() { rename(&new, &file)?; }
             there = own.is_none();
             let mut put = |from: &Path, to: &Path, before: &Option<Vec<u8>>| { if before.is_some() { fs::rename(from, to)?; } else { rename(from, to)?; } placed.push((to.to_owned(), before.clone())); Ok::<_, No>(()) };
@@ -464,7 +510,14 @@ pub fn put(n: &New, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<Kept> {
         if let Err(e) = done {
             // As if nothing had happened.
             for (p, b) in placed { fs::remove_file(&p).ok(); if let Some(b) = b { write(&p, &b).ok(); } }
-            if let Some(a) = &aside && a.symlink_metadata().is_ok() { if is_one(a, &file, false) { unname(a, &file); } else if there { fs::rename(a, &file).ok(); } else { rename(a, &file).ok(); } } else if there { fs::rename(&file, &new).ok(); }
+            let is_ours = |p: &Path| marked(p).is_some_and(|m| m == k.stamp);
+            match &aside {
+                // Whatever came out of there. Never under a name that nobody sees.
+                Some(_) if there && new.symlink_metadata().is_ok() => if !back(&new, &file, &k.stamp) { free(&plain).and_then(|p| rename(&new, &p)).ok(); },
+                Some(a) if there => { back(a, &file, &k.stamp); }
+                Some(a) => if is_one(a, &file, false) { unname(a, &file); } else if a.symlink_metadata().is_ok() { rename(a, &file).ok(); },
+                None => if there && rename(&file, &new).is_ok() && !is_ours(&new) { rename(&new, &file).ok(); },
+            }
             match before { Some(b) => { set(&id, &b).ok(); } None => { fs::remove_file(note(&id)).ok(); } }
             return Err(e);
         }
@@ -488,7 +541,7 @@ pub fn remove(k: &Kept, stop: &AtomicBool) -> R<()> {
     let Some(mut k) = all().into_iter().find(|o| o.id == k.id) else { return Ok(()) };
     let file = k.file();
     // Whatever else is there by now isn't ours. It's the only step that may fail.
-    if k.know() { if is_running(&file) { return Err(No::Running); } bowu_core::trash::delete(&file, &Default::default())?; }
+    if k.know() { if is_running(&file) { return Err(No::Running); } bowu_core::trash::delete(&file, &Default::default()).map_err(|_| No::Trash)?; }
     if matches!(k.menu_state(), State::Own | State::Edited) { fs::remove_file(k.menu()).ok(); }
     if k.has_icon() { fs::remove_file(icons().join(&k.icon)).ok(); }
     fs::remove_file(note(&k.id)).ok();
@@ -575,6 +628,7 @@ pub mod tests {
         others_files(&home);
         when_it_fails();
         cut_off();
+        cut_off_when_swapped();
         odd_folders(&home);
     }
     fn one_after_the_other() {
@@ -763,7 +817,7 @@ pub mod tests {
         fs::write(data_dir().join("Trash"), "").unwrap();
         for v in ["1.0", "2.0", "3.0"] { Down::new(v).put().unwrap(); }
         let k = all().remove(0);
-        assert_eq!((tree(&place()), remove(&k, &NO), k.is_whole(), fs::read_to_string(note("Foo")).unwrap()), (["Foo-1.0.AppImage", "Foo-2.0.AppImage", "Foo.AppImage"].map(str::to_owned).to_vec(), Err(No::Write), true, k.text("")));
+        assert_eq!((tree(&place()), remove(&k, &NO), k.is_whole(), fs::read_to_string(note("Foo")).unwrap()), (["Foo-1.0.AppImage", "Foo-2.0.AppImage", "Foo.AppImage"].map(str::to_owned).to_vec(), Err(No::Trash), true, k.text("")));
         empty();
     }
 
@@ -841,6 +895,68 @@ pub mod tests {
         empty();
     }
 
+    /// Between the swap and what comes after it. The last version may be under a name that nobody sees then, or what somebody has put there at that moment.
+    fn cut_off_when_swapped() {
+        // What's at its place, by the hidden name, and by the one that the last version gets.
+        for (at, temp, aside, want, trashed) in [
+            (Some("2.0"), Some("1.0"), None, vec![("Foo", "2.0")], vec!["1.0"]),
+            (Some("2.0"), Some("1.0"), Some("theirs"), vec![("Foo", "2.0"), ("Foo-1.0", "theirs")], vec!["1.0"]),
+            (Some("2.0"), Some("theirs"), None, vec![("Foo", "theirs")], vec![]),
+            (Some("theirs"), Some("1.0"), None, vec![("Foo", "theirs"), ("Foo-1.0", "1.0")], vec![]),
+            (Some("theirs"), Some("1.0"), Some("other"), vec![("Foo", "theirs"), ("Foo-1.0", "other"), ("Foo-1.0-2", "1.0")], vec![]),
+            (None, Some("1.0"), None, vec![("Foo", "1.0")], vec![]),
+            // Not swapped yet, and somebody has changed the downloaded file, which is the same one.
+            (Some("1.0"), Some("2.0"), None, vec![("Foo", "1.0")], vec![]),
+            (Some("1.0"), Some("changed"), None, vec![("Foo", "1.0")], vec![]),
+        ] {
+            empty();
+            let was = Down::new("1.0").put().unwrap();
+            let is = { let mut k = was.clone(); k.version = "2.0".into(); k };
+            let (hidden, old) = (place().join(".simi-Foo-1f"), place().join("Foo-1.0.AppImage"));
+            let said = |v: &str| if v.starts_with(|c: char| c.is_ascii_digit()) { text(v, "Foo", "foo") } else { v.to_owned() };
+            let one = { let p = bowu_core::home().join("down/2"); fs::write(&p, said("2.0")).unwrap(); p };
+            let first = bowu_core::home().join("down/1");
+            fs::rename(was.file(), &first).unwrap();
+            for (f, v) in [(&was.file(), at), (&hidden, temp), (&old, aside)] { match v { Some("1.0") => fs::rename(&first, f).unwrap(), Some("2.0") => fs::rename(&one, f).unwrap(), Some(v) => fs::write(f, said(v)).unwrap(), None => {} } }
+            let new = Kept { stamp: [&was.file(), &hidden, &one].into_iter().find(|f| fs::read_to_string(f).is_ok_and(|t| t == said("2.0"))).and_then(|f| marked(f)).unwrap(), ..is };
+            fs::write(note("Foo"), format!("{}half 1\n{}old {}\ntemp {}\n", new.text(""), was.text("was-"), old.display(), hidden.display())).unwrap();
+            fs::write(begun(), hidden.to_str().unwrap()).unwrap();
+            for _ in 0..2 { tidy(); }
+            let there = |d: &Path| { let mut v: Vec<(String, String)> = tree(d).into_iter().map(|f| { let t = fs::read_to_string(d.join(&f)).unwrap(); (f.trim_end_matches(".AppImage").to_owned(), t) }).collect(); v.sort(); v };
+            let is_done = at == Some("2.0") && temp == Some("1.0");
+            assert_eq!(there(&place()), want.iter().map(|(n, v)| (n.to_string(), said(v))).collect::<Vec<_>>(), "{at:?} {temp:?} {aside:?}");
+            assert_eq!(there(&data_dir().join("Trash/files")).into_iter().map(|t| t.1).collect::<Vec<_>>(), trashed.iter().map(|v| said(v)).collect::<Vec<_>>(), "{at:?} {temp:?} {aside:?}");
+            let n = Note::read("Foo").unwrap();
+            assert!(!n.half && n.now.version == if is_done { "2.0" } else { "1.0" } && !begun().exists(), "{at:?} {temp:?} {aside:?}");
+        }
+        // Where nothing can be moved it's tried again later, and nothing's deleted.
+        empty();
+        let was = Down::new("1.0").put().unwrap();
+        let hidden = place().join(".simi-Foo-1f");
+        fs::rename(was.file(), &hidden).unwrap();
+        fs::write(was.file(), text("2.0", "Foo", "foo")).unwrap();
+        let new = Kept { stamp: marked(&was.file()).unwrap(), version: "2.0".into(), ..was.clone() };
+        fs::write(note("Foo"), format!("{}half 1\n{}old {}\ntemp {}\n", new.text(""), was.text("was-"), place().join("Foo-1.0.AppImage").display(), hidden.display())).unwrap();
+        fs::write(begun(), hidden.to_str().unwrap()).unwrap();
+        for shut in [true, false] {
+            fs::set_permissions(place(), fs::Permissions::from_mode(if shut { 0o500 } else { 0o755 })).unwrap();
+            tidy();
+            assert_eq!((tree(&place()).len(), trash().len(), Note::read("Foo").unwrap().half), if shut { (2, 0, true) } else { (1, 1, false) });
+        }
+        empty();
+        // The same with what puts things back when something goes wrong.
+        let (a, b) = (place().join("a"), place().join("b"));
+        let put_ = |p: &Path, t: &str| { fs::write(p, t).unwrap(); marked(p).unwrap() };
+        put_(&a, "last");
+        let ours = put_(&b, "ours, which is longer");
+        assert!(back(&a, &b, &ours) && !a.exists() && fs::read(&b).unwrap() == b"last");
+        put_(&a, "last");
+        assert!(!back(&a, &b, &ours) && a.exists() && b.exists());
+        fs::remove_file(&b).unwrap();
+        assert!(back(&a, &b, &ours) && !a.exists() && b.exists());
+        empty();
+    }
+
     /// The folder isn't always a simple one.
     fn odd_folders(home: &Path) {
         fs::remove_dir_all(place()).unwrap();
@@ -875,6 +991,26 @@ pub mod tests {
             fs::remove_file(place()).unwrap();
             fs::remove_dir_all(data_dir()).unwrap();
         }
+        // The same folder by another path. However one gets there, a file never loses its only name in it.
+        for d in ["Two", "../AppImages"] {
+            empty();
+            let k = Down::new("1.0").put().unwrap();
+            fs::hard_link(k.file(), home.join("down/extra")).unwrap();
+            fs::remove_file(k.menu()).unwrap();
+            fs::create_dir_all(bowu_core::config_dir().join("simi")).unwrap();
+            let to = if d == "Two" { std::os::unix::fs::symlink(place(), home.join("Two")).unwrap(); home.join("Two") } else { home.join("down/../AppImages") };
+            fs::write(bowu_core::config_dir().join("simi/config"), format!("appimages={}\n", to.display())).unwrap();
+            let f = place().join("Foo.AppImage");
+            let d = Down { file: File::open(&f).unwrap(), image: look(&f).unwrap(), icon: home.join("icon-1.0.svg"), path: f };
+            let k = d.put().unwrap();
+            assert!(k.is_whole() && tree(&home.join("AppImages")) == ["Foo.AppImage"] && home.join("down/extra").exists() && trash().is_empty());
+            // An extra name in there does go, as nobody but us has made one.
+            fs::hard_link(&d.path, d.path.with_file_name("x.AppImage")).unwrap();
+            unname(&d.path.with_file_name("x.AppImage"), &home.join("AppImages/Foo.AppImage"));
+            assert_eq!(tree(&home.join("AppImages")), ["Foo.AppImage"]);
+            fs::remove_file(bowu_core::config_dir().join("simi/config")).unwrap();
+        }
+        empty();
         // Where its user wants it.
         fs::create_dir_all(bowu_core::config_dir().join("simi")).unwrap();
         for (s, want) in [("appimages=~/Apps\n", home.join("Apps")), ("x=1\nappimages=/opt/a b\n", "/opt/a b".into()), ("appimages=\n", home.join("AppImages")), ("appimages=a/b\n", home.join("AppImages"))] { fs::write(bowu_core::config_dir().join("simi/config"), s).unwrap(); assert_eq!(place(), want); }

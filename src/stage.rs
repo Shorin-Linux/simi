@@ -239,7 +239,7 @@ impl App {
             Err(No::Stopped) => self.show(Scene::Ask),
             Err(n) => {
                 let folder = || home::place().file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let (why, again) = match n { No::Space => (words(&Trouble::Space), true), No::Changed => ("文件已有变化，请重新打开".into(), false), No::Place => (format!("“{}”不是文件夹", folder()), true), No::Still => (format!("“{}”中的文件不能运行", folder()), true), _ => (words(&Trouble::Write), true) };
+                let (why, again) = match n { No::Space => (words(&Trouble::Space), true), No::Changed => ("文件已有变化，请重新打开".into(), false), No::Place => (format!("“{}”不是文件夹", folder()), true), No::Still => (format!("“{}”中的文件不能运行", folder()), true), No::Trash => ("无法移到回收站".into(), true), _ => (words(&Trouble::Write), true) };
                 self.show(Scene::Failed(join(&name, if aim == Aim::Remove { "卸载失败" } else { "安装失败" }), why, again));
             }
         }
