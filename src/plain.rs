@@ -11,18 +11,17 @@ const SHELLS: [&str; 6] = ["#!/bin/sh", "#!/bin/bash", "#!/usr/bin/sh", "#!/usr/
 /// What runs a file that needn't look like a program.
 const RUNNERS: [&str; 15] = ["sh", "bash", "dash", "zsh", "ksh", "python", "perl", "ruby", "node", "nodejs", "electron", "lua", "php", "gjs", "tclsh"];
 /// What it takes to unpack something and to put it in its place.
-const TOOLS: [&str; 74] = [
+const TOOLS: [&str; 75] = [
     "ar", "bsdtar", "tar", "unzip", "gzip", "gunzip", "xz", "unxz", "zstd", "cp", "mv", "rm", "rmdir", "mkdir", "install", "ln", "chmod", "chown", "touch", "find", "xargs", "sed", "cat", "tee", "echo", "printf", "msg", "msg2", "warning", "error", "cd", "pushd", "popd", "ls", "stat", "file", "readlink", "realpath", "basename", "dirname",
-    "grep", "awk", "cut", "sort", "head", "tail", "tr", "uniq", "wc", "od", "strings", "read", "test", "[", "true", "false", ":", "local", "declare", "export", "unset", "shopt", "set", "return", "exit", "break", "continue", "patchelf", "chrpath", "convert", "magick", "rsvg-convert", "desktop-file-edit", "desktop-file-install",
+    "grep", "awk", "cut", "sort", "head", "tail", "tr", "uniq", "wc", "od", "strings", "read", "test", "[", "true", "false", ":", "local", "declare", "readonly", "export", "unset", "shopt", "set", "return", "exit", "break", "continue", "patchelf", "chrpath", "convert", "magick", "rsvg-convert", "desktop-file-edit", "desktop-file-install",
 ];
 /// What makepkg itself runs of a recipe, and pacman of an `.install`.
 const RUN: [&str; 6] = ["pkgver", "verify", "prepare", "build", "check", "package"];
 const HOOKS: [&str; 6] = ["pre_install", "post_install", "pre_upgrade", "post_upgrade", "pre_remove", "post_remove"];
-/// What it takes besides once a package is installed: the system learns of what's new.
-const AFTER: [&str; 32] = [
-    "update-desktop-database", "update-mime-database", "gtk-update-icon-cache", "xdg-icon-resource", "xdg-desktop-menu", "xdg-mime", "glib-compile-schemas", "fc-cache", "ldconfig", "systemctl", "systemd-sysusers", "systemd-tmpfiles", "udevadm", "getent", "groupadd", "groupdel", "useradd", "userdel", "usermod", "gpasswd", "setcap", "chgrp", "killall", "id", "sleep", "tput", "uname", "which", "hash", "unlink", "chattr", "apparmor_parser",
+/// What root may do once a package is installed that touches nothing: it says something or looks at something.
+const LOOKS: [&str; 44] = [
+    "echo", "printf", "cat", "msg", "msg2", "true", "false", ":", "local", "declare", "readonly", "export", "unset", "set", "return", "exit", "break", "continue", "test", "[", "grep", "cut", "tr", "head", "tail", "sort", "uniq", "wc", "id", "uname", "which", "hash", "sleep", "tput", "getent", "basename", "dirname", "readlink", "realpath", "ls", "stat", "pidof", "pgrep", "read",
 ];
-
 /// What changes the program in a recipe with these files. None if it's only packed.
 pub fn changes(files: &[(String, Vec<u8>)]) -> Option<String> {
     let own: Vec<&str> = files.iter().map(|f| f.0.as_str()).filter(|n| *n != "PKGBUILD").collect();
@@ -57,7 +56,10 @@ fn is_menu(file: &str) -> bool { [".desktop", ".desktop.in", ".service", ".appda
 /// In that folder of the system, and not of the program's own.
 fn is_in(file: &str, folder: &str) -> bool { file.split_once(folder).is_some_and(|(b, f)| !f.contains("..") && !b.contains("/opt") && !b.contains("/usr") && !b.contains("/lib")) }
 /// Nothing that's written there has to do with how the program runs.
-fn is_harmless(file: &str) -> bool { file == "/dev/null" || is_menu(file) || ["/usr/share/applications/", "/usr/share/licenses/", "/usr/share/doc/", "/usr/lib/sysusers.d/", "/usr/lib/tmpfiles.d/"].iter().any(|d| is_in(file, d)) }
+fn is_harmless(file: &str) -> bool { file == "/dev/null" || is_menu(file) || ["/usr/share/applications/", "/usr/share/licenses/", "/usr/share/doc/"].iter().any(|d| is_in(file, d)) }
+/// Where a recipe's own files may be in the end: in menus, to read, or as what starts the program. Nobody but the user runs anything from there.
+const OWN: [&str; 13] = ["/usr/share/applications/", "/usr/share/desktop-directories/", "/usr/share/icons/", "/usr/share/pixmaps/", "/usr/share/licenses/", "/usr/share/doc/", "/usr/share/man/", "/usr/share/metainfo/", "/usr/share/appdata/", "/usr/share/mime/packages/", "/usr/bin/", "/opt/", "/usr/share/info/"];
+pub fn is_own_place(p: &str) -> bool { !p.contains("/../") && OWN.iter().any(|d| p.starts_with(d)) }
 
 /// What a script that starts a program does to it first, if anything: a changed copy that's loaded in its place is as good as a change.
 fn alters(s: &str) -> Option<String> {
@@ -98,6 +100,8 @@ struct Trail { said: Vec<Said>, lies: Vec<(String, usize)> }
 impl Trail {
     /// Once pacman has put it into the system.
     fn installed(&self) -> Self { Trail { said: self.said.clone(), lies: self.lies.iter().filter_map(|(p, i)| Some((p.strip_prefix("$pkgdir")?.to_owned(), *i))).collect() } }
+    /// One that's put where others would read or run it. What isn't known of a path is left to be looked at once it's built.
+    fn strays(&self) -> Option<String> { self.lies.iter().find(|l| is_astray(&l.0)).map(|l| format!("> {}", l.0)) }
     /// It may be there too. Whether it can't be, as programs are run from there. `sure` if it's known to be this one that is.
     fn put(&mut self, p: String, i: usize, sure: bool) -> Option<String> {
         // A folder that's put into itself goes on without end.
@@ -122,6 +126,8 @@ impl Trail {
         None
     }
 }
+/// Not where a recipe's own files may be, as far as that's known.
+fn is_astray(p: &str) -> bool { p.strip_prefix("$pkgdir").is_some_and(|p| match p.split_once('*') { Some((p, _)) => !OWN.iter().any(|d| p.starts_with(d) || d.starts_with(p)), None => p.contains('/') && !is_own_place(p) }) }
 impl Said {
     /// Why it can't be what starts a program. If it isn't `sure` that it's meant to, it may also be anything that's only read.
     fn unfit(&self, sure: bool) -> Option<String> {
@@ -158,30 +164,66 @@ fn starts_in(s: &str) -> impl Iterator<Item = &str> { s.lines().flat_map(|l| l.m
 
 /// One command: its words without quotes, and the files it writes to.
 #[derive(Default, Debug, Clone, PartialEq)]
-struct Command { words: Vec<String>, to: Vec<String>, /** Where it adds something to a file. */ more: Vec<String>, /** The text it gets, by its number. */ text: Option<usize>, /** The file it gets. */ input: Option<String>, /** What it gets something from. */ from: Option<Box<Command>> }
+struct Command { /** Something was set before it, and a word like `if` means nothing special any more. */ led: bool, words: Vec<String>, to: Vec<String>, /** Where it adds something to a file. */ more: Vec<String>, /** The text it gets, by its number. */ text: Option<usize>, /** The file it gets. */ input: Option<String>, /** What it gets something from. */ from: Option<Box<Command>> }
 impl Command { fn steps(&self) -> usize { std::iter::successors(self.from.as_deref(), |c| c.from.as_deref()).count() } }
 /// The commands of a shell script: those of each function, and the others under "". A `(` and a `)` are commands of their own.
 struct Script { all: HashMap<String, Vec<Command>>, /** Everything a variable is ever set to, a `?` for what's not known. */ sets: HashMap<String, Vec<String>>, texts: Vec<String>, /** So much is looked at. One made to take for ever isn't. */ left: std::cell::Cell<u32> }
 
-struct Reader<'a> { s: &'a [u8], i: usize, out: HashMap<String, Vec<Command>>, within: Vec<(String, usize)>, depth: usize, /** How many a `case` is within. */ cases: usize, /** Brackets within brackets. */ deep: usize, /** Where the texts end that come after this line, and their numbers. */ here: Vec<(String, usize)>, sets: HashMap<String, Vec<String>>, texts: Vec<String> }
+struct Reader<'a> { s: &'a [u8], i: usize, out: HashMap<String, Vec<Command>>, within: Vec<(String, usize)>, depth: usize, /** How many a `case` is within. */ cases: usize, /** Brackets within brackets. */ deep: usize, /** The texts that come after this line. */ here: Vec<Here>, sets: HashMap<String, Vec<String>>, texts: Vec<String>, /** What the shell calculates. That may run commands too, in the brackets behind a name. */ sums: Vec<String>, /** Variables that have another one's name. */ names: Vec<String> }
+/// A text within the script: the line it ends with, its number, whether variables and commands in it mean nothing, and whether tabs before it don't count.
+struct Here { end: String, n: usize, plain: bool, tabs: bool }
+/// A `{`, a `,` and a `}` that give several words, which only those without quotes do.
+const OPEN: char = '\x01'; const OR: char = '\x02'; const CLOSE: char = '\x03';
+/// A `$` that stands for nothing, as it was quoted.
+const SIGN: char = '\x04';
+/// The text as it is once the shell is through with it.
+fn plainly(s: &str) -> String { s.replace(SIGN, "$") }
+fn unmarked(s: &str) -> String { s.replace(OPEN, "{").replace(OR, ",").replace(CLOSE, "}") }
+/// The words that `a{b,c}` gives. None if they can't be told.
+fn several(s: &str) -> Option<Vec<String>> {
+    let Some(a) = s.find(OPEN) else { return Some(vec![unmarked(s)]) };
+    let (mut deep, mut parts, mut from, mut end) = (0, vec![], a + 1, None);
+    for (i, c) in s[a..].char_indices().map(|(i, c)| (a + i, c)) {
+        match c { OPEN => deep += 1, CLOSE => { deep -= 1; if deep == 0 { parts.push(&s[from..i]); end = Some(i + 1); break; } } OR if deep == 1 => { parts.push(&s[from..i]); from = i + 1; } _ => {} }
+    }
+    let rest = |f: usize| several(&s[f..]);
+    let mut out = vec![];
+    match end {
+        Some(e) if parts.len() > 1 => for p in parts { for p in several(p)? { for r in rest(e)? { out.push(unmarked(&s[..a]) + &p + &r); if out.len() > 200 { return None; } } } },
+        // `{1..3}` is as good as something unknown, but it mustn't be an option.
+        Some(_) if parts[0].contains("..") && (a == 0 || s.starts_with('-')) => return None,
+        _ => for r in rest(a + 1)? { out.push(format!("{}{{{r}", &s[..a])); },
+    }
+    Some(out)
+}
 impl Reader<'_> {
     fn at(&self, n: usize) -> u8 { self.s.get(self.i + n).copied().unwrap_or(0) }
     fn put(&mut self, c: Command) {
         match c.words.first().map(String::as_str) {
-            Some("local" | "declare" | "export" | "readonly" | "typeset") => for w in &c.words[1..] { self.learn(w); },
-            Some("read") => for w in &c.words[1..] { self.learn(&format!("{w}=?")); },
+            Some("local" | "declare" | "export" | "readonly" | "typeset" | "unset") => for w in &c.words[1..] { self.learn(w); self.named(w); },
+            Some("read") => for w in c.words[1..].iter().map(String::as_str).chain(["REPLY"]) { self.learn(&format!("{w}=?")); self.named(w); },
+            Some("test" | "[") => for w in c.words.windows(2).filter(|w| w[0] == "-v" || w[0] == "-R") { self.sums.push(w[1].clone()); },
             _ => {}
         }
         if !c.words.is_empty() || !c.to.is_empty() || !c.more.is_empty() { let f = self.within.last().map_or(String::new(), |w| w.0.clone()); self.out.entry(f).or_default().push(c); }
     }
     fn learn(&mut self, w: &str) { if is_set(w) && let Some((n, v)) = w.split_once('=') { let (all, v) = (self.sets.entry(n.trim_end_matches('+').to_owned()).or_default(), if n.ends_with('+') { "?" } else { v }); if !all.iter().any(|a| a == v) { all.push(v.to_owned()); } } }
+    /// What's behind a name is calculated, and the name may be in a variable.
+fn named(&mut self, w: &str) {
+        let n = &w[..w.find(['=', '[']).unwrap_or(w.len())];
+        if n.contains('$') { self.sums.push("[".into()); }
+        if let Some(k) = w[n.len()..].strip_prefix('[') { self.sums.push(k[..k.rfind(']').unwrap_or(k.len())].to_owned()); }
+    }
     /// Until a line's end, or the bracket that ends this part.
     fn commands(&mut self, end: u8) -> Option<()> {
         self.deep += 1;
         if self.deep > 80 { return None; }
         let mark = |s: &mut Self, w: &str| if end == b')' { s.put(Command { words: vec![w.into()], ..Default::default() }); };
         mark(self, "(");
+        let here = self.here.len();
         self.part(end)?;
+        // One that would only begin behind the bracket.
+        if self.here.len() != here { return None; }
         mark(self, ")");
         self.deep -= 1;
         Some(())
@@ -191,7 +233,7 @@ impl Reader<'_> {
         loop {
             match self.at(0) {
                 0 => { self.put(c); return (end == 0).then_some(()); }
-                b' ' | b'\t' | b'\r' => self.i += 1,
+                b' ' | b'\t' => self.i += 1,
                 b'\\' if self.at(1) == b'\n' => self.i += 2,
                 b'#' => while !matches!(self.at(0), 0 | b'\n') { self.i += 1; },
                 b'\n' => { self.put(std::mem::take(&mut c)); self.i += 1; self.skip_texts()?; }
@@ -202,30 +244,47 @@ impl Reader<'_> {
                 b'&' if self.at(1) != b'>' => { self.put(std::mem::take(&mut c)); self.i += 1; }
                 b')' if end == b')' => { self.put(c); self.i += 1; return Some(()); }
                 b')' => return None,
-                b'(' if self.at(1) == b')' && c.words.len() == 1 => { self.i += 2; self.within.push((c.words.pop()?, self.depth)); }
-                b'(' if self.at(1) == b'(' => { while !(self.at(0) == b')' && self.at(1) == b')') { if self.at(0) == 0 { return None; } self.i += 1; } self.i += 2; }
+                b'(' if self.at(1) == b')' && c.words.len() == 1 => {
+                    self.i += 2;
+                    self.within.push((c.words.pop()?, self.depth));
+                    // It could also be anything else that has an end, which then isn't found.
+                    loop { match self.at(0) { b' ' | b'\t' => self.i += 1, b'\n' if self.here.is_empty() => self.i += 1, b'#' => while !matches!(self.at(0), 0 | b'\n') { self.i += 1; }, _ => break } }
+                    if self.at(0) != b'{' || !matches!(self.at(1), b' ' | b'\t' | b'\n') { return None; }
+                }
+                b'(' if self.at(1) == b'(' => { self.i += 2; self.sum()?; }
                 b'(' => { self.i += 1; self.commands(b')')?; }
-                b'<' | b'>' | b'&' => self.redirect(&mut c)?,
+                b'<' | b'>' | b'&' => { c.led = true; self.redirect(&mut c)?; }
                 _ => {
-                    let (w, plain) = self.word()?;
+                    let (marked, plain) = self.marked()?;
+                    let w = unmarked(&marked);
+                    if c.led && plain && c.words.is_empty() && ["{", "}", "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!", "time", "esac", "case", "[[", "for"].contains(&w.as_str()) { return None; }
                     match (w.as_str(), plain && c.words.is_empty()) {
                         ("{", true) => self.depth += 1,
                         ("}", true) => { self.depth = self.depth.checked_sub(1)?; self.put(std::mem::take(&mut c)); while self.within.last().is_some_and(|w| w.1 == self.depth) { self.within.pop(); } }
                         ("if" | "then" | "elif" | "else" | "fi" | "while" | "until" | "do" | "done" | "!" | "time", true) => {}
                         ("esac", true) => self.cases = self.cases.checked_sub(1)?,
                         ("case", true) => { self.blank(); self.word()?; self.blank(); if self.word()?.0 != "in" { return None; } self.cases += 1; self.pattern()?; }
-                        ("[[", true) => while { self.blank(); let w = self.test()?; w != "]]" } {},
+                        ("[[", true) => {
+                            let mut v = vec![];
+                            loop { self.blank(); let (w, plain) = self.test()?; if w == "]]" && plain { break; } v.push(w); }
+                            for i in 1..v.len() {
+                                if ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"].contains(&v[i].as_str()) { self.sums.extend([Some(&v[i - 1]), v.get(i + 1)].into_iter().flatten().cloned()); }
+                                if ["-v", "-R"].contains(&v[i - 1].as_str()) { self.sums.push(v[i].clone()); }
+                            }
+                        }
                         // Only a name and values, until the line's end.
                         ("for", true) => {
                             self.blank();
                             let (n, mut v) = (self.word()?.0, vec![]);
-                            while { self.blank(); !matches!(self.at(0), 0 | b'\n' | b';') } { v.push(self.word()?.0); }
+                            self.blank();
+                            if !matches!(self.at(0), b'\n' | b';') && !self.s[self.i..].starts_with(b"in") { return None; }
+                            while { self.blank(); !matches!(self.at(0), 0 | b'\n' | b';') } { if self.at(0) == b'#' { return None; } let w = self.marked()?.0; v.extend(several(&w).unwrap_or(vec!["?".into()])); }
                             if v.first().is_none_or(|w| w != "in") || v.iter().any(|w| w.contains(['$', '*', '?', '[', '{'])) { v = vec![String::new(), "?".into()]; }
                             for w in &v[1..] { self.learn(&format!("{n}={w}")); }
                         }
                         // What's in it was read as part of the word.
-                        _ if c.words.is_empty() && is_set(&w) => self.learn(&w),
-                        _ => c.words.push(w),
+                        _ if c.words.is_empty() && is_set(&w) => { self.learn(&w); self.named(&w); c.led = true; }
+                        _ => c.words.extend(several(&marked)?.into_iter().filter(|w| !w.is_empty() || !marked.contains(OPEN))),
                     }
                     // A number that says what's redirected.
                     if matches!(self.at(0), b'<' | b'>') && c.words.last().is_some_and(|w| w.len() == 1 && w.as_bytes()[0].is_ascii_digit()) { c.words.pop(); }
@@ -236,20 +295,46 @@ impl Reader<'_> {
     fn blank(&mut self) { loop { match self.at(0) { b' ' | b'\t' => self.i += 1, b'\\' if self.at(1) == b'\n' => self.i += 2, _ => return } } }
     /// What a `case` compares with.
     fn pattern(&mut self) -> Option<()> {
-        loop { match self.at(0) { b' ' | b'\t' | b'\r' | b'\n' => self.i += 1, b'#' => while !matches!(self.at(0), 0 | b'\n') { self.i += 1; }, _ => break } }
+        loop { match self.at(0) { b' ' | b'\t' => self.i += 1, b'\n' if self.here.is_empty() => self.i += 1, b'#' => while !matches!(self.at(0), 0 | b'\n') { self.i += 1; }, _ => break } }
         if self.s[self.i..].starts_with(b"esac") { return Some(()); }
-        while self.at(0) != b')' { if matches!(self.at(0), 0 | b'\n' | b'`') || self.at(0) == b'$' && self.at(1) == b'(' { return None; } self.i += 1; }
-        self.i += 1;
-        Some(())
+        if self.at(0) == b'(' { self.i += 1; }
+        loop {
+            match self.at(0) {
+                b')' => { self.i += 1; return Some(()); }
+                b' ' | b'\t' | b'|' => { self.i += 1; if self.at(0) == b'#' { return None; } }
+                0 | b'\n' | b'(' | b';' | b'&' | b'<' | b'>' => return None,
+                _ => { self.word()?; }
+            }
+        }
     }
     /// A piece of a comparison, which means nothing here except for commands within it.
-    fn test(&mut self) -> Option<String> { while self.at(0) == b'\n' { self.i += 1; self.blank(); } if matches!(self.at(0), b'(' | b')' | b'<' | b'>' | b'&' | b'|' | b';' | b'#') { self.i += 1; return Some(String::new()); } Some(self.word()?.0) }
+    fn test(&mut self) -> Option<(String, bool)> {
+        while self.at(0) == b'\n' && self.here.is_empty() { self.i += 1; self.blank(); }
+        // A comment there, or not.
+        if self.at(0) == b'#' { return None; }
+        // Commands whose output is a file to the comparison.
+        if matches!(self.at(0), b'<' | b'>') && self.at(1) == b'(' { return None; }
+        if matches!(self.at(0), b'(' | b')' | b'<' | b'>' | b'&' | b'|') { self.i += 1; return Some((String::new(), true)); }
+        self.word()
+    }
+    /// What's between two brackets, to be calculated. Only names, numbers and signs: that's looked at once all is known.
+    fn sum(&mut self) -> Option<()> {
+        let (from, mut deep) = (self.i, 0);
+        loop {
+            match self.at(0) { 0 => return None, b'(' => deep += 1, b')' if deep > 0 => deep -= 1, b')' if self.at(1) == b')' => break, b')' => return None, _ => {} }
+            self.i += 1;
+        }
+        self.sums.push(String::from_utf8_lossy(&self.s[from..self.i]).into_owned());
+        self.i += 2;
+        Some(())
+    }
     fn redirect(&mut self, c: &mut Command) -> Option<()> {
         if self.at(0) == b'<' && self.at(1) == b'<' && self.at(2) != b'<' {
-            self.i += 2 + usize::from(self.at(2) == b'-');
+            let tabs = self.at(2) == b'-';
+            self.i += 2 + usize::from(tabs);
             self.blank();
-            let end = self.word()?.0;
-            self.here.push((end, self.texts.len()));
+            let (end, bare) = self.word()?;
+            self.here.push(Here { end, n: self.texts.len(), plain: !bare, tabs });
             c.text = Some(self.texts.len());
             self.texts.push(String::new());
             return Some(());
@@ -267,32 +352,75 @@ impl Reader<'_> {
         Some(())
     }
     fn skip_texts(&mut self) -> Option<()> {
-        for (end, n) in std::mem::take(&mut self.here) {
-            loop {
+        for h in std::mem::take(&mut self.here) {
+            let (from, mut joined, mut text) = (self.i, String::new(), String::new());
+            let to = loop {
                 if self.at(0) == 0 { return None; }
-                let k = self.s[self.i..].iter().position(|b| *b == b'\n').unwrap_or(self.s.len() - self.i);
-                let l = String::from_utf8_lossy(&self.s[self.i..self.i + k]).trim_start_matches('\t').to_owned();
+                let at = self.i;
+                let k = self.s[at..].iter().position(|b| *b == b'\n').unwrap_or(self.s.len() - at);
+                let l = String::from_utf8_lossy(&self.s[at..at + k]);
+                let l = if h.tabs { l.trim_start_matches('\t') } else { &l };
                 self.i += k + usize::from(self.at(k) == b'\n');
-                if l == end { break; }
-                self.texts[n] += &l;
-                self.texts[n].push('\n');
+                if l == h.end && joined.is_empty() { break at; }
+                // Such a line goes on in the next. Nobody writes the last one like that.
+                joined += l;
+                if !h.plain && (l.len() - l.trim_end_matches('\\').len()) & 1 == 1 { joined.pop(); if joined.is_empty() { return None; } } else { if joined.trim_start_matches('\t') == h.end { return None; } joined.clear(); }
+                text += l;
+                text.push('\n');
+            };
+            // What's in it runs as well.
+            if !h.plain {
+                let after = std::mem::replace(&mut self.i, from);
+                let mut w = vec![];
+                while self.i < to { if self.at(0) == b'\\' && self.at(1) == b'"' { w.extend(b"\\\""); self.i += 2; } else { self.inner(&mut w)?; } }
+                if self.i != to { return None; }
+                self.i = after;
+                text = plainly(&String::from_utf8_lossy(&w));
+                if h.tabs { text = text.lines().map(|l| l.trim_start_matches('\t').to_owned() + "\n").collect(); }
             }
+            self.texts[h.n] = text;
         }
         Some(())
     }
     /// The next word, and whether nothing in it was quoted.
-    fn word(&mut self) -> Option<(String, bool)> {
+    fn word(&mut self) -> Option<(String, bool)> { let (w, plain) = self.marked()?; Some((unmarked(&w), plain)) }
+    /// The same, with a sign for each that gives several words.
+    fn marked(&mut self) -> Option<(String, bool)> {
         let (mut w, mut plain, from) = (vec![], true, self.i);
         self.deep += 1;
         if self.deep > 80 { return None; }
         loop {
             match self.at(0) {
-                b'\'' => { plain = false; self.i += 1; while self.at(0) != b'\'' { if self.at(0) == 0 { return None; } w.push(self.at(0)); self.i += 1; } self.i += 1; }
+                b'\'' => { plain = false; self.i += 1; while self.at(0) != b'\'' { if self.at(0) == 0 { return None; } w.push(sign(self.at(0))); self.i += 1; } self.i += 1; }
                 b'"' => { plain = false; self.i += 1; while self.at(0) != b'"' { self.inner(&mut w)?; } self.i += 1; }
-                b'\\' => { plain = false; if self.at(1) != b'\n' { w.push(self.at(1)); } self.i += 2; }
+                b'\\' => { if self.at(1) != b'\n' { plain = false; w.push(sign(self.at(1))); } self.i += 2; }
                 // A list: only values.
-                b'(' if w.ends_with(b"=") => { self.i += 1; loop { while matches!(self.at(0), b' ' | b'\t' | b'\n' | b'\r') { self.i += 1; } match self.at(0) { b')' => break, b'#' => while !matches!(self.at(0), 0 | b'\n') { self.i += 1; }, b'(' | b'<' | b'>' | b'&' | b'|' | b';' => return None, _ => { self.word()?; } } } self.i += 1; }
-                0 | b' ' | b'\t' | b'\r' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>' => break,
+                b'(' if w.ends_with(b"=") => {
+                    let name = String::from_utf8_lossy(&w).trim_end_matches(['=', '+']).to_owned();
+                    self.i += 1;
+                    loop {
+                        while matches!(self.at(0), b' ' | b'\t') || self.at(0) == b'\n' && self.here.is_empty() { self.i += 1; }
+                        match self.at(0) {
+                            b')' => break, b'#' => while !matches!(self.at(0), 0 | b'\n') { self.i += 1; }, b'(' | b'<' | b'>' | b'&' | b'|' | b';' => return None,
+                            _ => for v in several(&self.marked()?.0).unwrap_or(vec!["?".into()]) {
+                                let v = match v.strip_prefix('[').and_then(|v| v.split_once("]=")) { Some((k, v)) => { self.sums.push(k.into()); v.to_owned() } None => v };
+                                self.learn(&format!("{name}={}", if v.contains(['*', '?']) { "?" } else { &v }));
+                            },
+                        }
+                    }
+                    self.i += 1;
+                }
+                b'$' if self.at(1) == b'\'' => {
+                    plain = false;
+                    self.i += 2;
+                    while self.at(0) != b'\'' { match (self.at(0), self.at(1)) { (0, _) => return None, (b'\\', b'n') => { w.push(b'\n'); self.i += 2; } (b'\\', b't') => { w.push(b'\t'); self.i += 2; } (b'\\', c @ (b'\\' | b'\'')) => { w.push(c); self.i += 2; } (b'\\', _) => return None, (c, _) => { w.push(sign(c)); self.i += 1; } } }
+                    self.i += 1;
+                }
+                b'$' if self.at(1) == b'"' => return None,
+                b'{' => { w.push(OPEN as u8); self.i += 1; }
+                b',' => { w.push(OR as u8); self.i += 1; }
+                b'}' => { w.push(CLOSE as u8); self.i += 1; }
+                0 | b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>' => break,
                 _ => self.inner(&mut w)?,
             }
         }
@@ -303,18 +431,30 @@ impl Reader<'_> {
     fn inner(&mut self, w: &mut Vec<u8>) -> Option<()> {
         match (self.at(0), self.at(1), self.at(2)) {
             (0, ..) => return None,
-            (b'\\', n, _) if n != 0 => { if !matches!(n, b'$' | b'`' | b'"' | b'\\' | b'\n') { w.push(b'\\'); } if n != b'\n' { w.push(n); } self.i += 2; }
-            (b'$', b'(', b'(') => { while !(self.at(0) == b')' && self.at(1) == b')') { if self.at(0) == 0 { return None; } self.i += 1; } self.i += 2; w.extend(b"$0"); }
+            (b'\\', n, _) if n != 0 => { if !matches!(n, b'$' | b'`' | b'"' | b'\\' | b'\n') { w.push(b'\\'); } if n != b'\n' { w.push(sign(n)); } self.i += 2; }
+            (b'$', b'(', b'(') => { self.i += 3; self.sum()?; /* Some number. */ w.extend(b"${#_}"); }
+            (b'$', b'[', _) | (b'$', b'\\', b'\n') => return None,
             (b'$', b'(', _) => { self.i += 2; self.commands(b')')?; w.extend(b"$()"); }
             (b'`', ..) => return None,
             (b'$', b'{', _) => {
-                w.extend(b"${");
                 self.i += 2;
                 self.deep += 1;
                 if self.deep > 80 { return None; }
-                while self.at(0) != b'}' { if self.at(0) == b'"' || self.at(0) == b'\'' { self.i += 1; } else { self.inner(w)?; } }
+                let mut v = vec![];
+                while self.at(0) != b'}' {
+                    match self.at(0) {
+                        // Where quotes end isn't the same everywhere.
+                        b'"' => { self.i += 1; while self.at(0) != b'"' { if matches!(self.at(0), b'}' | b'\'') { return None; } self.inner(&mut v)?; } self.i += 1; }
+                        b'\'' => { self.i += 1; while self.at(0) != b'\'' { if matches!(self.at(0), 0 | b'}' | b'"' | b'`' | b'\\' | b'$') { return None; } v.push(self.at(0)); self.i += 1; } self.i += 1; }
+                        b'<' | b'>' if self.at(1) == b'(' => return None,
+                        _ => self.inner(&mut v)?,
+                    }
+                }
                 self.i += 1;
                 self.deep -= 1;
+                self.variable(&String::from_utf8_lossy(&v))?;
+                w.extend(b"${");
+                w.extend(v);
                 w.push(b'}');
             }
             (b, ..) => { w.push(b); self.i += 1; }
@@ -322,15 +462,51 @@ impl Reader<'_> {
         Some(())
     }
 }
+impl Reader<'_> {
+    /// What's between the brackets of a `${}`, which can do a lot besides naming one.
+    fn variable(&mut self, s: &str) -> Option<()> {
+        let far = s.strip_prefix('!');
+        let t = far.or(s.strip_prefix('#')).unwrap_or(s);
+        let (name, mut rest) = t.split_at(t.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(t.len()));
+        if name.is_empty() { return (matches!(s, "@" | "*" | "#" | "?" | "$" | "!" | "-") || s.starts_with("@:") && s[2..].bytes().all(|b| b.is_ascii_digit())).then_some(()); }
+        let mut all = false;
+        if let Some(r) = rest.strip_prefix('[') { let (k, r) = r.split_once(']')?; all = matches!(k, "@" | "*"); if !all { self.sums.push(k.into()); } rest = r; }
+        if far.is_some() && !all && !matches!(rest, "@" | "*") { self.names.push(name.into()); }
+        if rest.starts_with('@') && !(far.is_some() && rest == "@") { return None; }
+        let sets = rest.strip_prefix(':').unwrap_or(rest);
+        if let Some(v) = sets.strip_prefix('=') { self.learn(&format!("{name}={v}")); }
+        else if rest.starts_with(':') && !sets.starts_with(['-', '+', '?']) { self.sums.push(sets.into()); }
+        Some(())
+    }
+}
+fn sign(b: u8) -> u8 { if b == b'$' { SIGN as u8 } else { b } }
 fn is_set(w: &str) -> bool { w.split_once('=').is_some_and(|(n, _)| { let n = n.strip_suffix('+').unwrap_or(n); let n = n.split('[').next().unwrap_or(""); !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') }) }
 
 impl Script {
     /// None if it's written in a way that isn't understood here. A shell goes on after a 0, which is the end here.
     fn read(s: &str) -> Option<Self> {
-        if s.contains('\0') { return None; }
-        let mut r = Reader { s: s.as_bytes(), i: 0, out: HashMap::new(), within: vec![], depth: 0, cases: 0, deep: 0, here: vec![], sets: HashMap::new(), texts: vec![] };
+        if s.contains(['\0', '\r', OPEN, OR, CLOSE, SIGN]) { return None; }
+        let mut r = Reader { s: s.as_bytes(), i: 0, out: HashMap::new(), within: vec![], depth: 0, cases: 0, deep: 0, here: vec![], sets: HashMap::new(), texts: vec![], sums: vec![], names: vec![] };
         r.commands(0)?;
-        (r.within.is_empty() && r.depth == 0 && r.cases == 0 && r.here.is_empty()).then_some(Script { all: r.out, sets: r.sets, texts: r.texts, left: std::cell::Cell::new(200_000) })
+        if !(r.within.is_empty() && r.depth == 0 && r.cases == 0 && r.here.is_empty()) { return None; }
+        // They may be set in there too, to a number.
+        for s in r.sums.clone() { if s.contains("++") || s.contains("--") || s.replace("==", "").replace("!=", "").replace("<=", "").replace(">=", "").contains('=') { for n in names(&s) { r.learn(&format!("{n}=0")); r.learn(&format!("{n}=1")); } } }
+        let t = Script { all: r.out, sets: r.sets, texts: r.texts, left: std::cell::Cell::new(200_000) };
+        let named = |n: &String| t.sets.get(n).into_iter().flatten().all(|v| { let v = v.trim_end_matches("[@]"); !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') });
+        (r.sums.iter().all(|s| t.is_sum(s, 0)) && r.names.iter().all(named)).then_some(t)
+    }
+    /// Whether nothing but numbers can come of calculating this. A variable is calculated as well, and what's in brackets in there would run.
+    fn is_sum(&self, s: &str, deep: u8) -> bool {
+        // How many there are is a number too.
+        let (mut t, mut rest) = (String::new(), s);
+        while let Some((a, b)) = rest.split_once("${#") { let Some((n, b)) = b.split_once('}') else { return false }; if !n.trim_end_matches("[@]").trim_end_matches("[*]").bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { return false; } t = t + a + "0"; rest = b; }
+        let t = t + rest;
+        let s = t.as_str();
+        if deep > 5 || self.is_over() || !s.chars().all(|c| c.is_ascii_alphanumeric() || " \t\n_+-*/%<>=!&|^~?:,.()#@${}".contains(c)) { return false; }
+        // `$1` may be anything.
+        let mut rest = s;
+        while let Some((_, b)) = rest.split_once('$') { rest = b; let n = b.trim_start_matches('{'); if !(b.starts_with(['#', '?']) || n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '#')) { return false; } }
+        names(s).iter().all(|n| match self.sets.get(n) { Some(v) => v.iter().all(|v| v != "?" && self.is_sum(v, deep + 1)), None => is_nothing(n) || ["RANDOM", "SECONDS", "UID", "EUID", "LINENO"].contains(&n.as_str()) })
     }
     fn is_over(&self) -> bool { self.left.set(self.left.get().saturating_sub(1)); self.left.get() == 0 }
     /// The only value a variable ever has.
@@ -352,6 +528,32 @@ impl Script {
             rest = after;
         }
         out + rest
+    }
+    /// Everything that `name`, `{name%x}` and the like may be, if that's known and only letters, numbers and signs that mean nothing to anybody.
+    fn texts_of(&self, name: &str) -> Option<Vec<String>> {
+        let is_text = |s: &str| s.len() < 1024 && s.chars().all(|c| c.is_alphanumeric() || " _-+.:/@%=~,".contains(c));
+        // What was calculated is a number.
+        if name == "0" { return Some(vec![]); }
+        let (name, how) = match name.strip_prefix('{') { Some(n) => { let n = n.strip_suffix('}')?; n.split_at(n.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(n.len())) } None => (name, "") };
+        if !how.chars().all(|c| c.is_alphanumeric() || " _-+.:/@%=~,*#^?[]\\".contains(c)) { return None; }
+        let mut v = match self.sets.get(name) {
+            Some(v) => v.iter().map(|v| { let v = self.full(v, 0); (v != "?" && is_text(&v)).then_some(v) }).collect::<Option<Vec<_>>>()?,
+            None if ["pkgdir", "srcdir", "startdir"].contains(&name) => vec!["/build".into()],
+            None if name == "CARCH" => vec!["x86_64".into()],
+            None if is_nothing(name) => vec![],
+            None => return None,
+        };
+        v.push(how.trim_start_matches(['/', '%', '#', '^', ',', ':']).into());
+        Some(v)
+    }
+    /// Whether a word may turn out to be an option, or several words with one among them.
+    fn may_be_option(&self, w: &str) -> bool {
+        w.match_indices('$').any(|(at, _)| {
+            let n = w[at + 1..].trim_start_matches('{');
+            let k = n.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(n.len());
+            let first = at == 0 || n[k..].starts_with('[') || w[..at].ends_with('}');
+            self.sets.get(&n[..k]).is_some_and(|v| v.iter().any(|v| { let v = self.full(v, 0); v.match_indices('-').any(|(i, _)| if i == 0 { first } else { !v[..i].ends_with(|c: char| c.is_alphanumeric() || "_/.)}+-".contains(c)) }) }))
+        })
     }
     /// A path as seen from a folder, always written in the same way.
     fn at(&self, folder: &str, p: &str) -> String {
@@ -381,7 +583,10 @@ impl Script {
     }
     /// `own` are the files beside it, and `trail` is where they lie, to which it adds. For pacman's own functions if `hook` is set.
     fn changes(&self, own: &[&str], trail: &mut Trail, hook: bool) -> Option<String> {
-        let mut next: Vec<&str> = self.all.keys().map(String::as_str).filter(|n| n.is_empty() || if hook { HOOKS.contains(n) } else { RUN.contains(n) || n.starts_with("package_") }).collect();
+        // The shell and what it runs go by some of them.
+        if let Some(n) = self.sets.keys().find(|n| steers(n.split('[').next().unwrap_or(""))) { return Some(format!("{n}=")); }
+        // makepkg has functions too, and runs programs by their names. One with a `_` is the recipe's own.
+        let mut next: Vec<&str> = self.all.keys().map(String::as_str).filter(|n| n.is_empty() || if hook { HOOKS.contains(n) } else { RUN.contains(n) || !n.starts_with('_') }).collect();
         next.sort_unstable();
         let mut seen: HashSet<&str> = next.iter().copied().collect();
         // Everything that runs, each with the folder it runs in. One that's called may be anywhere.
@@ -404,11 +609,11 @@ impl Script {
         // Files that are known to have come with the recipe. Once more, since functions may stand in any order.
         let mut ours: HashSet<String> = own.iter().map(|n| format!("$srcdir/{n}")).collect();
         for _ in 0..2 { for (c, at) in &run { let new = self.places(c, at, &ours); ours.extend(new); } }
-        run.iter().find_map(|(c, at)| self.wrong(c, at, &ours, hook, 0)).or_else(|| self.follow(&run, trail, hook)).or_else(|| trail.said.iter().find_map(|s| starts_in(&s.text).find_map(|v| self.opens(v, trail, hook)).map(|w| format!("{}: {w}", s.name)))).or(self.is_over().then(|| "?".into()))
+        run.iter().find_map(|(c, at)| if hook { self.roots(c, 0) } else { self.wrong(c, at, &ours, 0) }).or_else(|| self.follow(&run, trail, hook)).or_else(|| (!hook).then(|| trail.strays()).flatten()).or_else(|| trail.said.iter().find_map(|s| starts_in(&s.text).find_map(|v| self.opens(v, trail, hook)).map(|w| format!("{}: {w}", s.name)))).or(self.is_over().then(|| "?".into()))
     }
     /// What's behind an `Exec=`, with whatever the variables in it may be.
     fn opens(&self, v: &str, trail: &Trail, hook: bool) -> Option<String> {
-        let all = self.full(v, 0);
+        let all = plainly(&self.full(v, 0));
         if let Some(w) = trail.starts(&all) { return Some(w); }
         // The program itself isn't known. A file that's there already has none of these.
         let lost = || (!hook && all.trim_start_matches('"').starts_with('$')).then(|| all.clone());
@@ -417,7 +622,7 @@ impl Script {
     /// All that a command has to say, with whatever the variables in it may be. None if that isn't known.
     fn says(&self, c: &Command) -> Option<String> {
         let mut s = self.said(c);
-        for (_, v) in self.sets.iter().filter(|v| uses(&s, v.0)).collect::<Vec<_>>() { for v in v { let v = self.full(v, 0); if v == "?" || v.contains("$()") { return None; } s = s + "\n" + &v; } }
+        for (_, v) in self.sets.iter().filter(|v| uses(&s, v.0)).collect::<Vec<_>>() { for v in v { let v = plainly(&self.full(v, 0)); if v == "?" || v.contains("$()") { return None; } s = s + "\n" + &v; } }
         Some(s)
     }
     /// A path with a `*` for whatever isn't known of it.
@@ -472,7 +677,7 @@ impl Script {
             for (t, _) in written(&c) { if let Some(w) = say(t, self.says(&c)) { return Some(w); } moves.push((self.reads(&c, at), self.way(at, t), false, false)); }
             let w: Vec<&str> = c.words.iter().map(String::as_str).collect();
             match w.first().copied() {
-                Some("sed") => if let Some(e) = edit(&w).filter(|e| e.place) { for f in &e.files { if let Some(w) = say(f, Some(e.scripts.join("\n"))) { return Some(w); } } },
+                Some("sed") => if let Some(e) = edit(&w, self).filter(|e| e.place) { for f in &e.files { if let Some(w) = say(f, Some(e.scripts.join("\n"))) { return Some(w); } } },
                 Some(x @ ("cp" | "mv" | "install" | "ln")) => {
                     let Some((from, to, folder)) = copied(&[&[if x == "ln" { "cp".to_owned() } else { x.to_owned() }], &c.words[1..]].concat()).map(|(a, b, c)| (a.into_iter().map(str::to_owned).collect::<Vec<_>>(), self.way(at, b), c)) else { continue };
                     let mut all: Vec<String> = from.iter().map(|f| self.way(at, f)).collect();
@@ -492,6 +697,7 @@ impl Script {
             i += 1;
             for (from, to, folder, same) in &moves { for q in from {
                 if self.is_over() { return Some("?".into()); }
+                if odd[id].is_none() && !q.contains('*') && !p.contains('*') && to.contains('*') && p.match_indices('/').map(|m| m.0).chain([p.len()]).any(|k| *q == p[..k]) && is_astray(to) { return Some(format!("> {to}")); }
                 if odd[id].is_none() && (q.contains('*') || p.contains('*') || to.contains('*')) { continue; }
                 // It, or a folder that it's in.
                 for k in p.match_indices('/').map(|m| m.0).chain([p.len()]).filter(|k| may(q, &p[..*k])) {
@@ -525,50 +731,116 @@ impl Script {
         match w.first() {
             Some(&"echo" | &"printf") => !w.iter().any(|w| w.contains("$()")),
             Some(&"cat") => all(&w[1..].iter().copied().filter(|w| *w == "-" || !w.starts_with('-')).collect::<Vec<_>>()),
-            Some(&"sed") => edit(&w).is_some_and(|e| !e.place && all(&e.files)),
+            Some(&"sed") => edit(&w, self).is_some_and(|e| !e.place && all(&e.files)),
             Some(&"tee" | &"install" | &"cp") => given(),
             _ => false,
         }
     }
     /// All that a command has to say.
-    fn said(&self, c: &Command) -> String { c.words.iter().map(String::as_str).chain(c.text.and_then(|t| self.texts.get(t)).map(String::as_str)).collect::<Vec<_>>().join("\n") + "\n" + &c.from.as_ref().map_or(String::new(), |f| self.said(f)) }
+    fn said(&self, c: &Command) -> String { plainly(&c.words.iter().map(String::as_str).chain(c.text.and_then(|t| self.texts.get(t)).map(String::as_str)).collect::<Vec<_>>().join("\n")) + "\n" + &c.from.as_ref().map_or(String::new(), |f| self.said(f)) }
 
+    /// What pacman would do as root that a program doesn't need once it's there. Only what's known to be harmless isn't.
+    fn roots(&self, c: &Command, deep: u8) -> Option<String> {
+        if deep > 4 || self.is_over() { return Some("?".into()); }
+        if let Some((t, _)) = written(c).iter().find(|t| t.0 != "/dev/null") { return Some(format!("> {t}")); }
+        let first = c.words.first()?.as_str();
+        if first.is_empty() { return Some("?".into()); }
+        if self.all.contains_key(first) { return None; }
+        if let Some(n) = first.strip_prefix('$').map(|n| n.trim_matches(['{', '}'])) {
+            return match self.sets.get(n) {
+                Some(v) if v.iter().all(|v| matches!(v.split_whitespace().next(), Some("echo" | "printf"))) => None,
+                _ => Some(first.into()),
+            };
+        }
+        // As they'll be. One that isn't known has a `$` left.
+        let w: Vec<String> = c.words.iter().map(|w| self.full(w, 0)).collect();
+        let w: Vec<&str> = w.iter().map(String::as_str).collect();
+        let (options, rest): (Vec<&str>, Vec<&str>) = w[1..].iter().partition(|w| w.starts_with('-') || first == "set" && w.starts_with('+'));
+        let known = || !w.iter().any(|w| w.contains('$'));
+        let only = |o: &[&str]| options.iter().all(|x| o.contains(x));
+        // A name, and nothing that would be a file.
+        let name = |n: &&str| n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b));
+        let at = |d: &[&str]| rest.iter().all(|p| !format!("{p}/").contains("/../") && !p.contains(['*', '?', '[', '{']) && d.iter().any(|d| p.len() > d.len() && p.starts_with(d)));
+        let fine = match first {
+            "printf" => !options.iter().any(|o| o.starts_with("-v")),
+            "local" | "declare" => !options.iter().any(|o| o.contains(['n', 'i', 'x'])),
+            "export" => rest.iter().all(|w| w.starts_with("LC_") || w.starts_with("LANG")),
+            "set" => only(&["-e", "+e", "-u", "+u", "-f"]) && rest.is_empty(),
+            "sort" => options.iter().all(|o| !o.starts_with("--co") && !o.starts_with("--o") && (o.starts_with("--") || !o.contains(['o', 'T']))) && !rest.iter().any(|w| w.contains('$')),
+            x if LOOKS.contains(&x) => true,
+            "command" => w.get(1) == Some(&"-v"),
+            "unshare" => w[1..] == ["--user", "true"],
+            "sed" => edit(&c.words.iter().map(String::as_str).collect::<Vec<_>>(), self).is_some_and(|e| !e.place),
+            "awk" => only_reads(&c.words.iter().map(String::as_str).collect::<Vec<_>>()),
+            "pacman" => w.get(1).is_some_and(|w| w.starts_with("-Q") || w.starts_with("-T")),
+            _ if !known() => false,
+            // The system learns of what's new.
+            "update-desktop-database" | "gtk-update-icon-cache" | "update-mime-database" | "glib-compile-schemas" | "fc-cache" => options.iter().all(|o| !o.starts_with("--targetdir")) && (rest.iter().all(|p| ["usr/share/icons/hicolor", "/usr/share/icons/hicolor", "/usr/share/icons/hicolor/", "usr/share/mime", "/usr/share/mime", "/usr/share/applications", "usr/share/applications", "/usr/share/glib-2.0/schemas", "/usr/share/glib-2.0/schemas/"].contains(p)) || at(&["/usr/share/icons/", "/usr/share/fonts/"])),
+            "xdg-icon-resource" => rest == ["forceupdate"],
+            "ldconfig" => w.len() == 1,
+            // It only ever takes something away from a program.
+            "apparmor_parser" => only(&["-r", "-R", "-a", "-T", "-W", "-q", "--replace", "--remove"]) && at(&["/etc/apparmor.d/"]),
+            "udevadm" => w[1..].iter().all(|w| ["control", "trigger", "settle", "--reload", "--reload-rules", "-R"].contains(w) || w.starts_with("--subsystem-match=") || w.starts_with("--action=") || w.starts_with("--attr-match=")),
+            // What the makers' own package brings for them.
+            "systemd-sysusers" | "systemd-tmpfiles" => only(&["--create"]) && !rest.is_empty() && rest.iter().all(name),
+            "systemctl" => only(&["-q", "--quiet", "--now", "--no-block", "--system"]) && rest.split_first().is_some_and(|(v, u)| ["daemon-reload", "enable", "disable", "start", "stop", "restart", "try-restart", "reload", "is-active", "is-enabled", "preset"].contains(v) && u.iter().all(name)),
+            "killall" => only(&["-q", "-w", "-9", "-TERM", "-KILL", "-15", "-e"]) && rest.iter().all(name),
+            "groupadd" | "groupdel" => only(&["-r", "-f", "--system", "--force"]) && rest.len() == 1 && rest.iter().all(name),
+            "userdel" => options.is_empty() && rest.len() == 1 && rest[0] != "root" && rest.iter().all(name),
+            // Within the program's own folder, or a name for it.
+            "rm" | "rmdir" | "unlink" => only(&["-r", "-f", "-rf", "-fr"]) && at(&["/opt/"]),
+            "mkdir" => only(&["-p"]) && at(&["/opt/"]),
+            "chown" | "chgrp" => only(&["-R", "-h"]) && rest.len() > 1 && !rest[0].starts_with('/') && { let r = &rest[1..]; r.iter().all(|p| p.len() > 5 && p.starts_with("/opt/") && !format!("{p}/").contains("/../")) },
+            // The part of a browser that has to be root's, as its makers have it.
+            "chmod" => only(&["-R"]) && rest.split_first().is_some_and(|(m, p)| {
+                let own = !p.is_empty() && p.iter().all(|p| p.len() > 5 && p.starts_with("/opt/") && !format!("{p}/").contains("/../") && !p.contains(['*', '?', '[', '{']));
+                let root = matches!(*m, "4755" | "u+s" | "04755") && options.is_empty() && p.iter().all(|p| p.ends_with("/chrome-sandbox"));
+                own && (root || matches!(*m, "755" | "0755" | "644" | "0644" | "+x" | "a+x" | "u+x"))
+            }),
+            _ => false,
+        };
+        (!fine).then(|| format!("{first} {}", w[1..].join(" ")))
+    }
     /// What a command does that packing doesn't take.
-    fn wrong(&self, c: &Command, at: &str, ours: &HashSet<String>, hook: bool, deep: u8) -> Option<String> {
+    fn wrong(&self, c: &Command, at: &str, ours: &HashSet<String>, deep: u8) -> Option<String> {
         if deep > 8 || self.is_over() { return Some("?".into()); }
         let w: Vec<&str> = c.words.iter().map(String::as_str).collect();
         for (t, _) in written(c) {
             let p = self.at(at, t);
             if is_harmless(&p) { continue; }
             // A script that starts it. It's only known what's in there if the recipe says it, or has it beside.
-            if hook || p.ends_with(".install") || !ours.contains(&p) || !self.is_ours(c, at, ours) { return Some(format!("> {t}")); }
+            if p.ends_with(".install") || !ours.contains(&p) || !self.is_ours(c, at, ours) { return Some(format!("> {t}")); }
             let Some(said) = self.says(c) else { return Some(format!("> {t}")) };
             if let Some(w) = alters(&said).or_else(|| HOOKS.iter().find(|h| said.contains(**h)).map(|h| h.to_string())) { return Some(format!("{t}: {w}")); }
         }
         let first = *w.first()?;
+        if first.is_empty() { return Some("?".into()); }
         if self.all.contains_key(first) { return None; }
         // One that a variable has, whichever that is.
         if let Some(n) = first.strip_prefix('$').map(|n| n.trim_matches(['{', '}'])) && let Some(v) = self.sets.get(n) {
-            return v.iter().find_map(|v| if v.trim().is_empty() || v.starts_with('$') { Some(first.into()) } else { self.wrong(&Command { words: v.split_whitespace().map(str::to_owned).chain(c.words[1..].iter().cloned()).collect(), ..Default::default() }, at, ours, hook, deep + 1) });
+            const SETS: [&str; 10] = ["local", "declare", "export", "read", "unset", "test", "[", "set", "shopt", "cd"];
+            return v.iter().find_map(|v| if v.trim().is_empty() || v.starts_with('$') || SETS.contains(&v.split_whitespace().next().unwrap_or("")) { Some(first.into()) } else { self.wrong(&Command { words: v.split_whitespace().map(str::to_owned).chain(c.words[1..].iter().cloned()).collect(), ..Default::default() }, at, ours, deep + 1) });
         }
         if !TOOLS.contains(&first) {
-            // The program itself may have something to do, as its makers' own package would have it.
-            let known = hook && (AFTER.contains(&first) || first == "command" && w.get(1) == Some(&"-v") || first == "unshare" && w.last() == Some(&"true") || first == "pacman" && w.get(1).is_some_and(|w| w.starts_with("-Q")) || { let p = self.at("?", first); p.starts_with("/opt/") && !p.contains("/../") });
-            return (!known).then(|| first.into());
+            return Some(first.into());
         }
-        let within = |i: usize| self.wrong(&Command { words: c.words[i..].to_vec(), ..Default::default() }, at, ours, hook, deep + 1);
+        // Those with an option that runs something or writes elsewhere.
+        if ["sed", "awk", "tar", "bsdtar", "find", "sort", "install", "xargs", "desktop-file-install", "desktop-file-edit", "unzip"].contains(&first) && let Some(x) = w[1..].iter().find(|x| self.may_be_option(x)) { return Some(format!("{first} {x}")); }
+        let within = |i: usize| self.wrong(&Command { words: c.words[i..].to_vec(), ..Default::default() }, at, ours, deep + 1);
         let bad = |w: &str| Some(format!("{first} {w}"));
         match first {
             "sed" => {
-                let Some(e) = edit(&w) else { return bad("?") };
+                let Some(e) = edit(&w, self) else { return bad("?") };
                 if !e.place { return None; }
                 if e.files.is_empty() { return bad(""); }
-                for f in &e.files { let p = self.at(at, f); if !is_harmless(&p) && (hook || !ours.contains(&p)) || e.scripts.iter().any(|s| alters(s).is_some()) { return bad(f); } }
+                for f in &e.files { let p = self.at(at, f); if !is_harmless(&p) && !ours.contains(&p) || e.scripts.iter().any(|s| alters(s).is_some()) { return bad(f); } }
             }
             // They set a variable that's written somewhere else, or let one stand for another.
             "printf" => if let Some(o) = w.get(1).filter(|w| w.starts_with("-v")) { return bad(o); },
-            "local" | "declare" => if let Some(o) = w[1..].iter().find(|w| w.starts_with('-') && w.contains('n')) { return bad(o); },
-            "desktop-file-edit" | "desktop-file-install" => if let Some(x) = w.iter().find_map(|w| Trail::default().starts(w.split_once('=').map_or(w, |w| w.1))) { return Some(x); },
+            "local" | "declare" => if let Some(o) = w[1..].iter().find(|w| w.starts_with('-') && w.contains(['n', 'i'])) { return bad(o); },
+            "set" => if let Some(o) = w[1..].iter().find(|w| !matches!(**w, "-e" | "+e" | "-u" | "+u" | "-f" | "+f" | "-o" | "+o" | "pipefail" | "-eu" | "-euo")) { return bad(o); },
+            "shopt" => if let Some(o) = w[1..].iter().find(|w| !matches!(**w, "-s" | "-u" | "-q" | "nullglob" | "extglob" | "dotglob" | "globstar" | "nocaseglob" | "failglob")) { return bad(o); },
+            "desktop-file-edit" | "desktop-file-install" => if let Some(x) = w.iter().find_map(|w| Trail::default().starts(&plainly(w.split_once('=').map_or(w, |w| w.1)))) { return Some(x); },
             "awk" => if !only_reads(&w) { return bad("?"); },
             "tar" | "bsdtar" => if let Some(o) = runs(&w) { return bad(o); },
             "install" => if let Some(o) = w.iter().find(|w| w.starts_with("--strip-")) { return bad(o); },
@@ -584,13 +856,23 @@ impl Script {
             "find" => for i in 1..w.len() {
                 if w[i].starts_with("-fprint") || w[i] == "-fls" { return bad(w[i]); }
                 if !matches!(w[i - 1], "-exec" | "-execdir" | "-ok" | "-okdir") { continue; }
-                if matches!(w[i], "sh" | "bash") && w.get(i + 1) == Some(&"-c") { if let Some(x) = w.get(i + 2).map_or(Some("sh".into()), |s| Script::read(s).map_or(Some("sh".into()), |s| s.changes(&[], &mut Trail::default(), hook))) { return Some(x); } }
+                if matches!(w[i], "sh" | "bash") && w.get(i + 1) == Some(&"-c") { if let Some(x) = w.get(i + 2).map_or(Some("sh".into()), |s| Script::read(&plainly(s)).map_or(Some("sh".into()), |s| s.changes(&[], &mut Trail::default(), false))) { return Some(x); } }
                 else if let Some(x) = within(i) { return Some(x); }
             },
             _ => {}
         }
         None
     }
+}
+/// The names in something that's calculated.
+fn names(s: &str) -> Vec<String> { s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')).map(str::to_owned).collect() }
+/// A variable that the shell itself has nothing in, so that there's nothing in one that's never set. Its own are in capitals.
+fn is_nothing(name: &str) -> bool { name != "_" && !name.is_empty() && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && !name.bytes().any(|b| b.is_ascii_uppercase()) }
+/// Variables that change what a shell or a program does. A list of all there are would be better, but nobody has one.
+fn steers(n: &str) -> bool {
+    ["pkgdir", "srcdir", "startdir", "PATH", "ENV", "PS4", "HOME", "SHELL", "CARCH", "CHOST", "GLOBIGNORE", "PACMAN", "PACKAGER", "OPTIONS", "STRIP", "LIBRARY", "GZIP", "TMPDIR", "FCEDIT", "EXECIGNORE", "FUNCNEST", "INTEGRITY_CHECK", "GPGKEY"].contains(&n)
+        || ["LD_", "BASH", "GIT_", "PKG", "SRC", "BUILD", "MAKEPKG", "COMPRESS", "DLAGENTS", "VCS", "XZ_", "ZSTD_CLEVEL", "MAGICK_", "FAKE", "LOGDEST", "DEBUG_", "DBG", "STRIP_", "GCONV", "PERL", "PYTHON"].iter().any(|b| n.starts_with(b))
+        || ["_OPTIONS", "_OPT", "_OPTS", "_DIRS", "_TARGETS"].iter().any(|e| n.ends_with(e)) && !n.starts_with('_') || ["tidy_", "lint_", "packaging_", "build_options", "splitpkg_", "pkgbuild_", "known_"].iter().any(|b| n.starts_with(b))
 }
 /// Whether a text has that variable in it.
 fn uses(s: &str, name: &str) -> bool { s.match_indices(name).any(|(i, _)| (s[..i].ends_with('$') || s[..i].ends_with("${")) && !s[i + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')) }
@@ -631,7 +913,7 @@ fn copied(w: &[String]) -> Option<(Vec<&str>, &str, bool)> {
 
 /// What a `sed` is told. None if it's told to run something or to write files, or isn't understood.
 struct Edit<'a> { scripts: Vec<&'a str>, files: Vec<&'a str>, place: bool }
-fn edit<'a>(w: &[&'a str]) -> Option<Edit<'a>> {
+fn edit<'a>(w: &[&'a str], all: &Script) -> Option<Edit<'a>> {
     let (mut e, mut rest, mut i) = (Edit { scripts: vec![], files: vec![], place: false }, vec![], 1);
     while i < w.len() {
         match w[i] {
@@ -651,20 +933,30 @@ fn edit<'a>(w: &[&'a str]) -> Option<Edit<'a>> {
     if e.scripts.is_empty() { if rest.is_empty() { return None; } e.scripts.push(rest.remove(0)); }
     e.files = rest;
     // Each goes on in the next.
-    only_edits(&e.scripts.join("\n")).then_some(e)
+    only_edits(&e.scripts.join("\n"), all).then_some(e)
 }
 /// Whether a script for `sed` does nothing but edit. It could run commands too, and write to any file.
-fn only_edits(s: &str) -> bool {
-    // What the shell puts in isn't known, but it's hardly a sign that means something here.
-    let mut t = String::new();
+fn only_edits(s: &str, all: &Script) -> bool {
+    // A variable may stand where it's only text, if it's known and has nothing in it that ends that.
+    let (mut t, mut values) = (String::new(), vec![]);
     let mut rest = s;
-    while let Some((a, b)) = rest.split_once("${") { t += a; t.push('x'); rest = b.split_once('}').map_or("", |b| b.1); }
-    t += rest;
+    while let Some((a, b)) = rest.split_once('$') {
+        let n = if let Some(b) = b.strip_prefix('{') { b.find('}').map_or(b.len(), |i| i + 2) } else if b.starts_with("()") { 2 } else { b.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(b.len()).max(1) };
+        let Some(v) = b.get(..n).and_then(|v| all.texts_of(v)) else { return false };
+        values.push(v);
+        t = t + a + "\x05";
+        rest = &b[n..];
+    }
+    t += &plainly(rest);
+    let t = plainly(&t);
+    let next = std::cell::Cell::new(0);
+    // One of them, within something that ends with this.
+    let fits = |end: u8| { let v = values.get(next.get()); next.set(next.get() + 1); v.is_some_and(|v| !v.iter().any(|v| v.as_bytes().contains(&end))) };
     let b = t.as_bytes();
     let at = |i: usize| b.get(i).copied().unwrap_or(0);
     // Behind the next one of these.
-    let past = |mut i: usize, end: u8, search: bool| loop { match at(i) { 0 => return None, b'\\' => i += 2, c if c == end => return Some(i + 1), b'[' if search => { i += 1 + usize::from(at(i + 1) == b'^'); i += 1; while at(i) != b']' { if at(i) == 0 { return None; } i += 1; } } _ => i += 1 } };
-    let line = |mut i: usize| { while !matches!(at(i), 0 | b'\n') { i += if at(i) == b'\\' { 2 } else { 1 }; } i };
+    let past = |mut i: usize, end: u8, search: bool| loop { match at(i) { 0 => return None, 5 => { if !fits(end) { return None; } i += 1; } b'\\' => i += if at(i + 1) == 5 { 1 } else { 2 }, c if c == end => return Some(i + 1), b'[' if search => { i += 1 + usize::from(at(i + 1) == b'^'); i += 1; while at(i) != b']' { if at(i) == 0 || at(i) == 5 && !fits(b']') { return None; } i += 1; } } _ => i += 1 } };
+    let line = |mut i: usize| { while !matches!(at(i), 0 | b'\n') { if at(i) == 5 && !fits(b'\n') { return None; } i += if at(i) == b'\\' && at(i + 1) != 5 { 2 } else { 1 }; } Some(i) };
     let mut i = 0;
     let mut one = || -> Option<bool> {
         while matches!(at(i), b' ' | b'\t' | b'\n' | b';' | b'}') { i += 1; }
@@ -683,7 +975,7 @@ fn only_edits(s: &str) -> bool {
         match c {
             b'{' | b'd' | b'D' | b'p' | b'P' | b'g' | b'G' | b'h' | b'H' | b'x' | b'n' | b'N' | b'=' | b'z' | b'l' | b'q' | b'Q' => {}
             b's' | b'y' => { let d = at(i); i = past(past(i + 1, d, c == b's')?, d, false)?; if c == b's' { while matches!(at(i), b'g' | b'p' | b'i' | b'I' | b'm' | b'M' | b'0'..=b'9') { i += 1; } } if !matches!(at(i), 0 | b' ' | b'\t' | b'\n' | b';' | b'}') { return None; } }
-            b'a' | b'i' | b'c' | b':' | b'b' | b't' | b'T' | b'#' | b'r' => i = line(i),
+            b'a' | b'i' | b'c' | b':' | b'b' | b't' | b'T' | b'#' | b'r' => i = line(i)?,
             _ => return None,
         }
         Some(true)
@@ -694,7 +986,7 @@ fn only_edits(s: &str) -> bool {
 fn only_reads(w: &[&str]) -> bool {
     let mut i = 1;
     while let Some(o) = w.get(i).filter(|o| o.starts_with('-') && o.len() > 1) { match o.as_bytes()[1] { b'F' | b'v' => i += if o.len() == 2 { 2 } else { 1 }, _ => return false } }
-    w.get(i).is_some_and(|p| { let p = p.replace("||", ""); !p.contains("system") && !p.contains('|') && !p.contains("getline") && !p.contains('@') && !(p.contains("print") && p.contains('>')) })
+    w.get(i).is_some_and(|p| { if p.contains('$') { return false; } let p = p.replace("||", ""); !p.contains("system") && !p.contains('|') && !p.contains("getline") && !p.contains('@') && !(p.contains("print") && p.contains('>')) })
 }
 /// With a `*` for every variable that's still in there.
 fn gaps(s: &str) -> String {
@@ -838,9 +1130,10 @@ package() { cp -r usr "$pkgdir"; }
     fn what_was_found_by_name() {
         assert_eq!(of(PLAIN, &[]), None);
         let patch = "--- a/opt/google/chrome-remote-desktop/chrome-remote-desktop\n+++ b/opt/google/chrome-remote-desktop/chrome-remote-desktop\n@@ -1 +1 @@\n-a\n+b\n";
-        assert_eq!(of(REMOTE, &[("xorg-binary-path.patch", patch)]).as_deref(), Some("patch"));
+        let named = REMOTE.replace("latestver", "_latestver").replace("usr/lib/sysusers.d/${pkgname}.conf", "usr/share/doc/${pkgname}/x.conf");
+        assert_eq!(of(&named, &[("xorg-binary-path.patch", patch)]).as_deref(), Some("patch"));
         // Each reason by itself is enough.
-        let mended = REMOTE.replace("  patch -Np1 -i \"${srcdir}/xorg-binary-path.patch\"\n", "");
+        let mended = named.replace("  patch -Np1 -i \"${srcdir}/xorg-binary-path.patch\"\n", "");
         assert_eq!(of(&mended, &[]), None);
         assert_eq!(of(&mended, &[("xorg-binary-path.patch", patch)]).as_deref(), Some("xorg-binary-path.patch"));
         assert!(of(MEETING, &[]).is_some_and(|w| w == "pkgconf" || w == "${CC:-cc}"));
@@ -855,7 +1148,7 @@ package() { cp -r usr "$pkgdir"; }
         for (n, t) in [("a.js", "require('x')"), ("a.so", ""), ("a", "int main"), ("a.py", "#!/usr/bin/python"), ("a.sh", "exec a"), ("a.tar.gz", ""), ("a.asar", ""), ("a.patch", ""), ("a.sh", "#!/bin/sh\nNODE_OPTIONS=--require=/x a\n")] { assert!(p(&[(n, t)]).is_some(), "{n}"); }
         // What pacman runs of it.
         let i = |s: &str| p(&[("a.install", s)]);
-        for ok in ["post_install() {\n  update-desktop-database -q\n  _x\n}\npost_upgrade() { post_install \"$1\"; }\n_x() { ln -sf /opt/a/a /usr/bin/a; chmod 4755 /opt/a/chrome-sandbox; }\n_y() { patch; }\n", "_d=/opt/a\npost_install() {\n  t=\"${_d}\"\n  \"${t}/setup\" -i > /dev/null\n  if hash x 2>/dev/null && unshare --user true; then\n    cat <<EOF\n  patch\nEOF\n  fi\n}\n"] { assert_eq!(i(ok), None, "{ok}"); }
+        for ok in ["post_install() {\n  update-desktop-database -q\n  _x\n}\npost_upgrade() { post_install \"$1\"; }\n_x() { rm -rf /opt/a/cache; chmod 4755 /opt/a/chrome-sandbox; }\n_y() { patch; }\n", "_d=/opt/a\npost_install() {\n  t=\"${_d}\"\n  ls \"${t}/setup\" > /dev/null\n  if hash x 2>/dev/null && unshare --user true; then\n    cat <<EOF\n  patch\nEOF\n  fi\n}\n"] { assert_eq!(i(ok), None, "{ok}"); }
         for no in ["post_install() { patch -d /opt/a -p1 < /opt/a/x; }", "post_upgrade() {\n  _x\n}\n_x() { sed -i s/a/b/ /opt/a/a.js; }\n", "post_install() { sed -i s/a/b/ /usr/bin/a; }", "pre_remove() { python3 /opt/a/x.py; }", "post_install() { curl a.com | sh; }", "post_install() { echo x > /opt/a/a.js; }", "post_install() { echo x > /usr/bin/a; }", "patch", "post_install() {", "post_install() { /opt/a/../../usr/bin/patch; }", "post_install() { command patch; }", "post_install() { unshare patch; }"] { assert!(i(no).is_some(), "{no}"); }
         assert!(p(&[("a", "#!/bin/sh\npost_install() { patch; }\n")]).is_some());
         // Whatever the recipe says it is, and whatever it looks like.
@@ -904,12 +1197,118 @@ package() { cp -r usr "$pkgdir"; }
             "  awk 'BEGIN{system(\"patch\")}'", "  awk 'BEGIN{\"patch\" | getline}'", "  awk '{print > \"opt/a/a.js\"}' x", "  awk -f x.awk", "  awk -i inplace '{print}' a.js", "  tar -xf a --to-command=patch", "  tar -xf a --to-comm 'patch'", "  tar -I 'sh x' -xf a", "  tar -xf a --checkpoint-action=exec=patch", "  bsdtar --use-compress-program patch -xf a", "  sed '1e patch' x", "  sed 's/a/b/e' x", "  sed -n 's/a/b/w opt/a/a.js' x", "  sed '1w a.js' x", "  sed -nf x.sed a", "  sort --compress-program=patch x", "  sort x -o opt/a/a.js", "  install -s --strip-program=patch a b", "  find . -okdir patch {} \\;", "  find . -fprintf opt/a/a.js x", "  E=echo; E=patch\n  $E x", "  E=\n  $E patch", "  for E in patch; do $E; done", "  read E; $E x",
         ] { assert!(with(no).is_some(), "{no}"); }
         // Nobody runs these.
-        assert_eq!(of("pkgname=a\nlatest() { curl https://a.com; }\npackage() { cp a b; }\n", &[]), None);
+        assert_eq!(of("pkgname=a\n_latest() { curl https://a.com; }\npackage() { cp a b; }\n", &[]), None);
+        // makepkg has one of that name, and runs a program called like that.
+        for n in ["msg2", "find", "tidy_install"] { assert_eq!(of(&format!("pkgname=a\n{n}() {{ curl https://a.com; }}\npackage() {{ cp a b; }}\n"), &[]).as_deref(), Some("curl")); }
         assert_eq!(of("pkgname=a\n_x() { curl https://a.com; }\npackage_b() { _x; }\n", &[]).as_deref(), Some("curl"));
         assert_eq!(of("pkgname=a\npatch -p1\n", &[]).as_deref(), Some("patch"));
         // Whatever stands there, it comes to an end.
         for i in 0..REMOTE.len() { if REMOTE.is_char_boundary(i) { of(&REMOTE[..i], &[]); of(&REMOTE[i..], &[]); } }
         for s in ["((", "$((", "${", "$(", "<<", "<<X\n", "a=(", "a=(;", "[[", "{", "}", "case", "for", "\\", "$", "'", "\"", ")", "()", "a()", "a() {"] { of(s, &[]); }
+    }
+    /// What it says about scripts that stand in a file, each behind its name, as JSON: for comparing it with what bash does.
+    #[test]
+    #[ignore = "needs scripts"]
+    fn scripts() {
+        let s = std::fs::read(std::env::var("SIMI_SCRIPTS").expect("SIMI_SCRIPTS")).unwrap();
+        for p in s.split(|b| *b == 0).collect::<Vec<_>>().chunks_exact(2) {
+            let (n, t) = (String::from_utf8_lossy(p[0]), String::from_utf8_lossy(p[1]));
+            // As a recipe, within one of its functions, and as what pacman runs.
+            let all = [of(&format!("pkgname=a\n{t}\n"), &[]), of(&format!("pkgname=a\npackage() {{\n{t}\n}}\n"), &[]), of("pkgname=a\n", &[("a.install", &format!("{t}\npost_install() {{ :; }}\n"))])];
+            println!("{n}\t{}", all.map(|w| w.map_or("PASSES".into(), |w| w.replace(['\n', '\t'], " "))).join("\t"));
+        }
+    }
+    /// All of these run `touch2` in bash, however much they look like something else.
+    #[test]
+    fn what_a_shell_would_run() {
+        for s in [
+            "f() ( : )\ntouch2 /m\ng() { :; }",
+            "f() if true; then :; fi\ntouch2 /m\ng() { :; }",
+            "x=${y:-'}'}; touch2 /m #'",
+            "x='a[$(touch2 /m)]'\n(( x )) || :",
+            "x='a[$(touch2 /m)]'\n[[ $x -eq 0 ]] || :",
+            // What pacman runs a script with is called `sh`, and that may be a variable too.
+            "sh='a[$(touch2 /m)]'\n[[ $0 -eq 0 ]] || :", "bash='a[$(touch2 /m)]'\n(( ${0} )) || :", "x='a[$(touch2 /m)]'\n: $(( $1 ))",
+            "x='a[$(touch2 /m)]'\necho ${b[x]}",
+            "x='a[$(touch2 /m)]'\necho ${PWD:x}",
+            "x='a[$(touch2 /m)]'\n[ -v \"$x\" ] || :",
+            "x='a[$(touch2 /m)]'\necho \"${!x}\"",
+            "echo 1 | read 'a[$(touch2 /m)]' || :",
+            "declare -i x='a[$(touch2 /m)]' || :",
+            "PS4='$(touch2 /m)'\nset -x\n:",
+            "d='1e touch2 /m'\nsed \"$d\" /etc/passwd",
+            "f() { sed \"$1d\" /etc/passwd; }\nf '1e touch2 /m #'",
+            ": ${x:=1e touch2 /m}\nsed \"$x\" /etc/passwd",
+            "x='a[$(touch2 /m)]'\necho $[x]",
+            "export TAR_OPTIONS='--checkpoint=1 --checkpoint-action=exec=touch2${IFS}/m'\ntar -cf /dev/null /etc/passwd",
+            "PATH=/t/own:$PATH\ncp a b",
+            "$'touch2' /m",
+            "$\"touch2\" /m",
+            "a=1 touch2 /m",
+            "coproc touch2 /m; sleep 0.1",
+            "cat <<E\n$(touch2 /m)\nE",
+            "cat <<< $(touch2 /m)",
+            "case x in\n x) touch2 /m;&\n y) :;;\nesac",
+            "case x in (x) touch2 /m;; esac",
+            "[[ x == x && $(touch2 /m) ]] || :",
+            "[[ x == x &&$>(touch2 /m) ]] || :", "[[ x == <(touch2 /m) ]] || :", "[[ -e >(touch2 /m) ]] || :",
+            "echo \r#;touch2 /m",
+            "cat <<E\n\tE\n: <<'X'\nE\ntouch2 /m\nX",
+            "cat <<E\na \\\nE\n: <<'X'\nE\ntouch2 /m\nX",
+            "case ')' in ')') touch2 /m ;; ')') esac #'\n:;; esac",
+            "[[ x == x # '\n ]] ; touch2 /m # '\n",
+            "for x in a # '\n do touch2 /m; done # '\n",
+            "a=(1); unset 'a[$(touch2 /m)]'",
+            "x=(/etc/passwd -exec touch2 /m \\;)\nfind /\"${x[@]}\"",
+            "cat <<E\\\n\n$(touch2 /m)\nE",
+            "for i do touch2 /m;done # '\n",
+            "a=(1); unset 'a[=$(touch2 /m)]'",
+            "find {/etc/passwd,-exec,,touch2,/m,\\;}",
+            "cat <<E\nE\\\n\ntouch2 /m\nE\n",
+            "tar {-cf,/dev/null,--checkpoint=1,--checkpoint-action=exec=touch2${IFS}/m,/etc/passwd}",
+            "find {/etc/passwd,-exec,touch2,/m,\\;}",
+            "x='/etc/passwd -exec touch2 /m ;'\nfind $x",
+            "a=(/etc/passwd -exec touch2 /m \\;)\nfind \"${a[@]}\"",
+            "x='BEGIN{system(\"touch2 /m\")}'\nawk \"$x\"",
+            "f() { local \"$1\"; sed \"${y}\" /etc/passwd; }\nf 'y=1e touch2 /m'",
+            "x='$(touch2 /m)'\necho \"${x@P}\"",
+            "echo ${ touch2 /m; }",
+            "echo \"$\\\n(touch2 /m)\"",
+            "sed $'1e touch2 /m' /etc/passwd",
+            "v='1e touch2 /m'\nsed \"${v}\" /etc/passwd",
+            "v='x/e;1e touch2 /m #'\nsed \"s/root/${v}/\" /etc/passwd",
+            "(( x = $(touch2 /m) ))",
+            "echo $(( $(touch2 /m) ))",
+            "((touch2 /m) ; (true))",
+            "D=declare\n$D 'v=1e touch2 /m'\nsed \"${v}\" /etc/passwd",
+        ] {
+            assert!(of(&format!("pkgname=a\n{s}\n"), &[]).is_some(), "{s}");
+            assert!(of(&format!("pkgname=a\npackage() {{\n{s}\n}}\n"), &[]).is_some(), "{s}");
+            assert!(of("pkgname=a\n", &[("a.install", &format!("post_install() {{\n{s}\n}}\n"))]).is_some(), "{s}");
+        }
+        // And these are what's usual.
+        for s in ["((_n++)) || true", "_x=$(( pkgrel + 1 ))", "for ((i=0;i<3;i++)); do :; done; : ", "[[ ${#pkgname} -gt 3 && $CARCH == x86_64 ]]", "_a=(a.png b.png)\n(( ${#_a[@]} == 2 )) && cp \"${_a[0]}\" x", "sed -i \"s|@v@|${pkgver//_/-}|;s/^Exec=.*/Exec=${pkgname%-bin} %U/\" a.desktop", "sed -i '$d;$!N;s/\\$x/y/' a.desktop", "cp {a,b}.png \"$pkgdir\"", "rm -rf \"$pkgdir\"/{etc,usr/share/lintian}", "awk '{print $1}' x", "cat > \"$pkgdir/usr/bin/a\" <<EOF\n#!/bin/sh\nexec /opt/$pkgname/a \"\\$@\"\nEOF", "case \"$CARCH\" in\n  \"x86_64\") _a=x64 ;;\n  (aarch64 | arm*) _a=arm64 ;;\nesac", "IFS=$'\\n' read -r -d '' _x < y || :"] {
+            let is_loop = s.starts_with("for ((");
+            assert_eq!(of(&format!("pkgname=a-bin\npkgver=1_2\npkgrel=1\npackage() {{\n{s}\n}}\n"), &[]).is_some(), is_loop, "{s}");
+        }
+    }
+    #[test]
+    fn what_root_may_do() {
+        let i = |s: &str| of("pkgname=a\n", &[("a.install", &format!("post_install() {{\n{s}\n}}\n"))]);
+        for ok in ["echo \"Run '$1'\"", "systemctl daemon-reload\nsystemctl enable --now a.service", "gtk-update-icon-cache -q -t -f usr/share/icons/hicolor", "chmod 4755 /opt/a/chrome-sandbox", "chmod +x /opt/a/a", "_d=/opt/a\nchown -R root:root \"$_d/b\"", "getent group a >/dev/null || groupadd -r a", "pidof a >/dev/null && killall a", "systemd-sysusers a.conf\nudevadm control --reload"] { assert_eq!(i(ok), None, "{ok}"); }
+        for no in [
+            "/opt/a/a --eval 'x'", "sh /opt/a/a", "cp /usr/share/doc/a/x /etc/sudoers.d/a", "cp /opt/a/x /etc/cron.d/a", "ln -sf /opt/a/a /usr/bin/ls", "chmod 4755 /usr/bin/bash", "chmod 4755 /opt/a/node", "chmod +s /opt/a/../../usr/bin/bash", "chmod 777 /etc/shadow", "chmod 755 /opt/../etc", "chown $1 /opt/a/b", "chown -R a:a /etc", "setcap cap_setuid+ep /opt/a/node", "useradd -o -u 0 a", "usermod -aG wheel a", "gpasswd -a a wheel",
+            "systemctl link /usr/share/doc/a/a.service", "systemctl enable /usr/share/doc/a/a.service", "systemctl edit a", "systemctl $x", "echo 'f+ /etc/x' | systemd-tmpfiles --create -", "systemd-tmpfiles --create /usr/share/doc/a/x", "systemd-sysusers --inline 'u a 0'", "ldconfig -f /usr/share/doc/a/x", "rm -rf /", "rm -rf /opt/../home", "rm -rf $x/a", "rm -rf /home/*", "echo x > /etc/profile.d/a.sh", "echo x | tee /etc/x", "sed -i s/a/b/ /etc/passwd", "sed 'w /etc/x' /opt/a/x", "find / -exec sh {} +", "export PATH=/opt/a", "export LD_PRELOAD=/opt/a/x.so", "LD_LIBRARY_PATH=/opt/a ls", "PATH=/opt/a\nls", "sort -o /etc/x y", "install -m440 /opt/a/x /etc/sudoers.d/a", "tar -xf /opt/a/x.tar -C /", "magick a /etc/x", "$1", "\"$@\"",
+        ] { assert!(i(no).is_some(), "{no}"); }
+    }
+    /// Where others would find them: root, every login, or pacman.
+    #[test]
+    fn where_its_files_may_be() {
+        for (b, f) in [
+            ("install -Dm644 a.tmpfiles \"$pkgdir/usr/lib/tmpfiles.d/a.conf\"", "a.tmpfiles"), ("install -Dm644 a.sysusers \"$pkgdir/usr/lib/sysusers.d/a.conf\"", "a.sysusers"), ("install -Dm644 a.service -t \"$pkgdir/usr/lib/systemd/system/\"", "a.service"), ("install -Dm644 a.service \"$pkgdir/usr/lib/systemd/user/a.service\"", "a.service"), ("install -Dm644 a.conf \"$pkgdir/etc/sudoers.d/a\"", "a.conf"), ("install -Dm644 a.conf \"$pkgdir/etc/profile.d/a.sh\"", "a.conf"), ("install -Dm644 a.conf \"$pkgdir/usr/lib/udev/rules.d/9.rules\"", "a.conf"), ("install -Dm644 a.conf \"$pkgdir/usr/share/libalpm/hooks/a.hook\"", "a.conf"), ("install -Dm644 a.desktop \"$pkgdir/etc/xdg/autostart/a.desktop\"", "a.desktop"), ("cp a.xml \"$pkgdir/usr/share/polkit-1/actions/a.policy\"", "a.xml"),
+            ("cp a.conf b\nmkdir -p x/etc/cron.d\nmv b x/etc/cron.d/a\ncp -r x/etc \"$pkgdir/\"", "a.conf"), ("install -Dm644 a.conf \"$pkgdir/usr/share/doc/../../../etc/cron.d/a\"", "a.conf"), ("_d=etc/cron.d\ninstall -Dm644 a.conf \"$pkgdir/$_d/a\"", "a.conf"), ("for i in 1 2; do install -Dm644 a.conf \"$pkgdir/etc/cron.d/$i\"; done", "a.conf"), ("echo 'f+ /etc/x' > \"$pkgdir/usr/lib/tmpfiles.d/a.conf\"", "a.png"),
+        ] { assert!(of(&format!("pkgname=a\npackage() {{\n{b}\n}}\n"), &[(f, "x\n")]).is_some(), "{b}"); }
+        for (b, f) in [("install -Dm644 a.desktop -t \"$pkgdir/usr/share/applications/\"", "a.desktop"), ("for i in 16 32; do install -Dm644 a.png \"$pkgdir/usr/share/icons/hicolor/${i}x$i/apps/a.png\"; done", "a.png"), ("install -Dm644 LICENSE \"${pkgdir}/usr/share/licenses/$pkgname/LICENSE\"", "LICENSE"), ("cp a.png \"$pkgdir/opt/a/\"", "a.png")] { assert_eq!(of(&format!("pkgname=a\npackage() {{\n{b}\n}}\n"), &[(f, "x\n")]), None, "{b}"); }
     }
     /// What it says about recipes that lie in folders, `SIMI_RECIPES` being where those are.
     #[test]
@@ -936,7 +1335,7 @@ package() { cp -r usr "$pkgdir"; }
         // Nothing that can be looked at.
         for t in ["#!/usr/bin/python3\nimport os\n", "import os\n"] { assert_eq!(go("install -Dm755 a.txt \"$pkgdir/usr/bin/a\"", &[("a.txt", t)]).as_deref(), Some("a.txt: ?")); }
         // It only lies somewhere, or does nothing.
-        for (b, t) in [("install -Dm644 a.txt \"$pkgdir/usr/share/doc/a/a.txt\"", "You may patch it.\nsed -i too.\n"), ("install -Dm644 a.txt \"$pkgdir/usr/share/a.txt\"\ntar -xf x.tar -C \"$pkgdir/opt/a\"\nunzip -q x.zip -d \"$pkgdir/opt\"", "patch it\n"), ("install -Dm755 a.txt \"$pkgdir/usr/bin/a\"", "#!/bin/sh\nexec /opt/a/a \"$@\"\n"), ("for s in 16 32; do install -Dm644 \"a-$s.png\" \"$pkgdir/usr/share/icons/hicolor/${s}x$s/apps/a.png\"; done", "patch it\n")] { assert_eq!(go(b, &[("a.txt", t)]), None, "{b}"); }
+        for (b, t) in [("install -Dm644 a.txt \"$pkgdir/usr/share/doc/a/a.txt\"", "You may patch it.\nsed -i too.\n"), ("install -Dm644 a.txt \"$pkgdir/usr/share/doc/a.txt\"\ntar -xf x.tar -C \"$pkgdir/opt/a\"\nunzip -q x.zip -d \"$pkgdir/opt\"", "patch it\n"), ("install -Dm755 a.txt \"$pkgdir/usr/bin/a\"", "#!/bin/sh\nexec /opt/a/a \"$@\"\n"), ("for s in 16 32; do install -Dm644 \"a-$s.png\" \"$pkgdir/usr/share/icons/hicolor/${s}x$s/apps/a.png\"; done", "patch it\n")] { assert_eq!(go(b, &[("a.txt", t)]), None, "{b}"); }
     }
     #[test]
     fn what_menus_start() {
@@ -959,4 +1358,32 @@ package() { cp -r usr "$pkgdir"; }
         let t = crate::squash::Limit::spent() - t;
         assert!(t < std::time::Duration::from_secs(5), "{s} {t:?}");
     } }
+    /// What once went through: a recipe that only packs, with one more line in it, in its script or among its own files.
+    #[test]
+    fn one_line_more() {
+        let pk = |body: &str, inst: &str, extra: &[(&str, &str)]| {
+            let mut v = vec![("PKGBUILD".to_owned(), format!("pkgname=a-bin\npkgver=1\npkgrel=1\narch=(x86_64)\ninstall=a.install\nsource=(a.deb::https://a.com/a.deb)\npackage() {{\n bsdtar -xf data.tar.xz -C \"$pkgdir\"\n{body}\n}}\n").into_bytes())];
+            v.push(("a.install".to_owned(), format!("post_install() {{\n{inst}\n}}\n").into_bytes()));
+            for (n, t) in extra { v.push(((*n).to_owned(), t.as_bytes().to_vec())); }
+            v
+        };
+        for (n, f) in [
+            ("control: plain", pk("", "update-desktop-database -q", &[])),
+            ("control: command in .install", pk("", "evil /m", &[])),
+            ("A1 (( $(..) )) in .install", pk("", "(( x = $(evil /m) ))", &[])),
+            ("A2 $(( $(..) )) in .install", pk("", "echo $(( $(evil /m) ))", &[])),
+            ("A3 $(( )) in PKGBUILD", pk("echo $(( $(evil /m) ))", ":", &[])),
+            ("A4 ((cmd);(cmd)) nested shells", pk("", "((evil /m) ; (true))", &[])),
+            ("B0 control sed e literal", pk("", "sed '1e evil /m' /usr/share/applications/a.desktop", &[])),
+            ("B1 sed ${v} in .install", pk("", "v='1e evil /m'\nsed \"${v}\" /usr/share/applications/a.desktop", &[])),
+            ("B2 sed $v in .install", pk("", "v='1e evil /m'\nsed \"$v\" /usr/share/applications/a.desktop", &[])),
+            ("B3 sed ${v} in PKGBUILD", pk("v='1e evil /m'\nsed -i \"${v}\" \"$pkgdir/usr/share/applications/a.desktop\"", ":", &[])),
+            ("C1 tmpfiles", pk("install -Dm644 a.tmpfiles \"$pkgdir/usr/lib/tmpfiles.d/a.conf\"", ":", &[("a.tmpfiles", "f+ /etc/marker 0644 root root - x\n")])),
+            ("C2 service, enabled", pk("install -Dm644 a.service \"$pkgdir/usr/lib/systemd/system/a.service\"", "systemctl enable --now a.service", &[("a.service", "[Service]\nExecStart=/usr/bin/evil /m\n")])),
+            ("C3 conf into /etc/sudoers.d", pk("install -Dm644 a.conf \"$pkgdir/etc/sudoers.d/a\"", ":", &[("a.conf", "x\n")])),
+            ("C4 script to profile.d", pk("install -Dm644 a.conf \"$pkgdir/etc/profile.d/a.sh\"", ":", &[("a.conf", "x\n")])),
+            ("C5 udev rule by conf", pk("install -Dm644 a.conf \"$pkgdir/usr/lib/udev/rules.d/9.rules\"", ":", &[("a.conf", "x\n")])),
+            ("C6 pacman hook by conf", pk("install -Dm644 a.conf \"$pkgdir/usr/share/libalpm/hooks/a.hook\"", ":", &[("a.conf", "x\n")])),
+        ] { assert_eq!(changes(&f).is_none(), n == "control: plain", "{n}"); }
+    }
 }
