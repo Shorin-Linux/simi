@@ -200,11 +200,11 @@ impl App {
     }
     fn run(&mut self, file: &Path, w: &mut Window) {
         let s = self.on();
-        let c = entry::start(&entry::get(&s.image.entry, "Exec").unwrap_or_default()).command(file, &s.name);
+        let start = entry::start(&entry::get(&s.image.entry, "Exec").unwrap_or_default());
         let (name, terminal) = (s.name.clone(), entry::get(&s.image.entry, "Terminal").as_deref() == Some("true"));
         let r = if !bowu_core::is_executable(file) { Err(if file.exists() { "此位置的文件不能运行" } else { "文件不存在" }.to_owned()) } else {
-            let mut p = if terminal { bowu_core::actions::in_terminal(&c) } else { let mut p = std::process::Command::new(&c[0]); p.args(&c[1..]); Some(p) };
-            p.as_mut().map_or(Err("没有找到终端程序".into()), |p| bowu_core::apps::spawn(p.current_dir(bowu_core::home())))
+            let mut p = if terminal { bowu_core::actions::in_terminal(&start.words(file, &name)) } else { Some(start.command(file, &name)) };
+            p.as_mut().map_or(Err("没有找到终端程序".into()), |p| bowu_core::apps::spawn(p.current_dir(bowu_core::home())).map_err(|_| "系统无法启动此文件".into()))
         };
         match r { Ok(()) => w.close(), Err(e) => self.show(Scene::Failed(join("无法运行", &name), e, true)) }
     }

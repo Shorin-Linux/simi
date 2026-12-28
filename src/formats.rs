@@ -21,10 +21,11 @@ const LINE: usize = 512;
 const LINES: usize = 2000;
 pub const SMALL: usize = 1 << 20;
 
+/// Signs that turn a text around, or that nobody sees.
+pub fn is_unseen(c: char) -> bool { c.is_control() || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}') }
 /// Text to show: on one line, not endless, and without signs that turn the text around or hide some of it.
 pub fn clean(s: &str) -> String {
-    let odd = |c: char| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}');
-    let s: String = s.chars().map(|c| if c == '\t' { ' ' } else { c }).filter(|c| !odd(*c)).take(LINE).collect();
+    let s: String = s.chars().map(|c| if c == '\t' { ' ' } else { c }).filter(|c| !is_unseen(*c)).take(LINE).collect();
     s.trim().to_owned()
 }
 /// The same for more than one line.

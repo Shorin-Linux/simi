@@ -113,7 +113,7 @@ impl App {
                 // One that only its icon can't be read from is still good enough to search for.
                 if self.facts.as_ref().is_none_or(|f| f.kind == Kind::Arch) { self.stop(); self.page = Page::Bad("安装包已损坏".into()); }
             }
-            Msg::Said(Said::Other) if [".deb", ".rpm"].iter().any(|e| self.file_name.to_ascii_lowercase().ends_with(e)) => self.page = Page::Bad("安装包已损坏".into()),
+            Msg::Said(Said::Other) if [".deb", ".rpm"].iter().any(|e| self.file_name.to_ascii_lowercase().ends_with(e)) => { self.stage = None; self.page = Page::Bad("安装包已损坏".into()); }
             Msg::Said(Said::Other) => { self.stage = None; if pass_on(&self.path) { w.close(); } else { self.page = Page::Bad("不是安装包".into()); } }
             Msg::Sum(s) => { if s.is_none() { self.page = Page::Bad("无法读取文件".into()); } self.sum = Some(s); }
             Msg::Plan(p) => { if p == Err(Trouble::Broken) { self.page = Page::Bad("安装包已损坏".into()); } self.plan = Some(p); }

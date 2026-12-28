@@ -3,13 +3,17 @@
 //! Only keys that are known to be of use are taken over, each once. Theirs says how to start the program inside of a package
 //! that isn't installed, so what starts it is always our file, with the settings and arguments its maker wanted.
 
+use std::ffi::OsString;
 use std::path::Path;
+use std::process::Command;
 
-use crate::formats::clean;
+use crate::formats::{clean, is_unseen};
 
 /// Has it stay out of the menu, where some put another entry for themselves.
 const QUIET: (&str, &str) = ("DESKTOPINTEGRATION", "1");
 const LONG: usize = 1 << 14;
+/// What stands between `env` and a file with a `=` in its path, which `env` would take for one more setting. It changes nothing.
+fn through(file: &str) -> &'static [&'static str] { if file.contains('=') { &["nice", "-n", "0"] } else { &[] } }
 
 /// How a program is started: what's set for it, and its arguments as they're written. `%U` and the like stand for the files, and `%%` for one `%`.
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -66,18 +70,33 @@ fn word(w: &str) -> String {
 }
 /// The same for a path, where a sign means nothing else.
 fn place(p: &str) -> String { word(&p.replace('%', "%%")) }
+/// Text of theirs as it can be copied, without signs nobody sees. None if there's nothing in it, or a `\` that means nothing: some menus leave out the whole entry then.
+fn tidy(v: &str, list: bool) -> Option<String> {
+    let mut c = v.chars();
+    while let Some(x) = c.next() { if x == '\\' && !c.next().is_some_and(|x| "sntr\\".contains(x) || list && x == ';') { return None; } }
+    // These two belong to how some languages are written.
+    let s: String = v.chars().map(|c| if c == '\t' { ' ' } else { c }).filter(|c| !is_unseen(*c) || matches!(c, '\u{200c}' | '\u{200d}')).collect();
+    Some(s.trim().to_owned()).filter(|s| !s.is_empty())
+}
 /// Text as it's written in an entry.
 fn value(s: &str) -> String { s.replace('\\', "\\\\") }
 impl Start {
     /// Its line for that file.
     fn line(&self, file: &str) -> String {
         let set = |(k, v): (&str, &str)| word(&format!("{k}={v}"));
-        std::iter::once("env".to_owned()).chain([set(QUIET)]).chain(self.set.iter().map(|(k, v)| set((k, v)))).chain([place(file)]).chain(self.args.iter().map(|a| word(a))).collect::<Vec<_>>().join(" ")
+        std::iter::once("env".to_owned()).chain([set(QUIET)]).chain(self.set.iter().map(|(k, v)| set((k, v)))).chain(through(file).iter().map(|w| (*w).to_owned())).chain([place(file)]).chain(self.args.iter().map(|a| word(a))).collect::<Vec<_>>().join(" ")
     }
-    /// The same to start it at once, without any files.
-    pub fn command(&self, file: &Path, name: &str) -> Vec<std::ffi::OsString> {
-        std::iter::once("env".into()).chain([format!("{}={}", QUIET.0, QUIET.1).into()]).chain(self.set.iter().map(|(k, v)| format!("{k}={}", v.replace("%%", "%")).into())).chain([file.into()])
-            .chain(self.args.iter().filter(|a| *a == "%c" || !["%f", "%F", "%u", "%U", "%i", "%k"].iter().any(|f| a.replace("%%", "").contains(f))).map(|a| if a == "%c" { name.into() } else { a.replace("%%", "%").into() })).collect()
+    /// The same to start it at once, without any files: what's set, and its arguments.
+    fn now(&self, name: &str) -> (Vec<(String, String)>, Vec<String>) {
+        let one = |s: &str| s.replace("%%", "%");
+        (std::iter::once((QUIET.0.to_owned(), QUIET.1.to_owned())).chain(self.set.iter().map(|(k, v)| (k.clone(), one(v)))).collect(),
+            self.args.iter().filter(|a| *a == "%c" || !["%f", "%F", "%u", "%U", "%i", "%k"].iter().any(|f| a.replace("%%", "").contains(f))).map(|a| if a == "%c" { name.to_owned() } else { one(a) }).collect())
+    }
+    pub fn command(&self, file: &Path, name: &str) -> Command { let (set, args) = self.now(name); let mut c = Command::new(file); c.envs(set).args(args); c }
+    /// For a terminal. That may be running already, with settings of its own, so all of it is in the command.
+    pub fn words(&self, file: &Path, name: &str) -> Vec<OsString> {
+        let (set, args) = self.now(name);
+        std::iter::once("env".into()).chain(set.iter().map(|(k, v)| format!("{k}={v}").into())).chain(through(&file.to_string_lossy()).iter().map(|w| w.into())).chain([file.into()]).chain(args.into_iter().map(Into::into)).collect()
     }
 }
 
@@ -92,7 +111,7 @@ fn parts(s: &str) -> Vec<Part> {
         let (k, x) = (k.trim(), x.trim());
         let (name, lang) = k.split_once('[').map_or((k, None), |(n, l)| (n, Some(l)));
         let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && lang.is_none_or(|l| l.strip_suffix(']').is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-@.".contains(&b))));
-        if !ok || x.len() > LONG || x.contains(|c: char| c.is_control() || c == '\u{fffd}') || p.1.iter().any(|o| o.0 == k) { continue; }
+        if !ok || x.len() > LONG || x.contains(|c: char| c.is_control() && c != '\t' || c == '\u{fffd}') || p.1.iter().any(|o| o.0 == k) { continue; }
         p.1.push((k.to_owned(), x.to_owned()));
     }
     v
@@ -109,22 +128,24 @@ pub fn make(own: &str, w: &Wanted) -> String {
     let none = vec![];
     let main = all.iter().find(|p| p.0 == "Desktop Entry").map_or(&none, |p| &p.1);
     let get = |p: &[(String, String)], k: &str| p.iter().find(|l| l.0 == k).map(|l| l.1.clone());
+    let text = |p: &[(String, String)], k: &str| tidy(&get(p, k)?, ["Keywords", "Categories", "MimeType"].contains(&k.split('[').next().unwrap_or(k)));
     let base = |k: &str| k.split('[').next().unwrap_or(k).to_owned();
     let mut out = String::from("[Desktop Entry]\nType=Application\n");
     let mut add = |k: &str, v: &str| { out += k; out.push('='); out += v; out.push('\n'); };
-    if get(main, "Name").is_none_or(|n| n.is_empty()) { add("Name", &format!("{}{}", value(&clean(w.name)), w.more)); }
-    for (k, v) in main.iter().filter(|l| TEXTS.contains(&base(&l.0).as_str()) && !l.1.is_empty()) { if base(k) == "Name" { add(k, &format!("{v}{}", w.more)); } else { add(k, v); } }
+    if text(main, "Name").is_none() { add("Name", &format!("{}{}", value(&clean(w.name)), w.more)); }
+    for k in main.iter().map(|l| &l.0).filter(|k| TEXTS.contains(&base(k).as_str())) { if let Some(v) = text(main, k) { if base(k) == "Name" { add(k, &format!("{v}{}", w.more)); } else { add(k, &v); } } }
     if !w.icon.is_empty() { add("Icon", w.icon); }
     add("TryExec", &value(w.file));
     add("Exec", &start(&get(main, "Exec").unwrap_or_default()).line(w.file));
-    for k in REST { if let Some(v) = get(main, k).filter(|v| !v.is_empty()) { add(k, &v); } }
-    if get(main, "StartupWMClass").is_none_or(|v| v.is_empty()) && !w.class.is_empty() { add("StartupWMClass", w.class); }
+    for k in REST { if let Some(v) = text(main, k) { add(k, &v); } }
+    if text(main, "StartupWMClass").is_none() && !w.class.is_empty() { add("StartupWMClass", w.class); }
     // What it offers on a right click, and with it how to get rid of it.
-    let acts: Vec<(String, &Part)> = get(main, "Actions").unwrap_or_default().split(';').filter(|a| !a.is_empty() && *a != REMOVE && a.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))).take(16).filter_map(|a| Some((a.to_owned(), all.iter().find(|p| p.0 == format!("Desktop Action {a}")).filter(|p| get(&p.1, "Name").is_some() && get(&p.1, "Exec").is_some())?))).collect();
+    let mut had = std::collections::HashSet::from(["", REMOVE]);
+    let acts: Vec<(String, &Part)> = get(main, "Actions").unwrap_or_default().split(';').filter(|a| had.insert(a) && a.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))).take(16).filter_map(|a| Some((a.to_owned(), all.iter().find(|p| p.0 == format!("Desktop Action {a}")).filter(|p| text(&p.1, "Name").is_some() && get(&p.1, "Exec").is_some())?))).collect();
     add("Actions", &acts.iter().map(|a| a.0.as_str()).chain([REMOVE]).map(|a| format!("{a};")).collect::<String>());
     for (a, p) in &acts {
         out += &format!("\n[Desktop Action {a}]\n");
-        for (k, v) in p.1.iter().filter(|l| base(&l.0) == "Name") { out += &format!("{k}={v}\n"); }
+        for k in p.1.iter().map(|l| &l.0).filter(|k| base(k) == "Name") { if let Some(v) = text(&p.1, k) { out += &format!("{k}={v}\n"); } }
         out += &format!("Exec={}\n", start(&get(&p.1, "Exec").unwrap_or_default()).line(w.file));
     }
     out + &format!("\n[Desktop Action {REMOVE}]\nName=Uninstall\nName[zh_CN]=卸载\nName[zh_TW]=解除安裝\nExec=simi {}\n", place(w.file))
@@ -171,9 +192,39 @@ mod tests {
         let e = make(own, &Wanted { more: " (AppImage)", ..w("/x/F.AppImage") });
         assert_eq!(e, "[Desktop Entry]\nType=Application\nName=Foo (AppImage)\nName[zh_CN]=富 (AppImage)\nKeywords[de]=x;\nIcon=i\nTryExec=/x/F.AppImage\nExec=env DESKTOPINTEGRATION=1 /x/F.AppImage %U\nCategories=Game;\nMimeType=a/b;\nStartupWMClass=c\nActions=new;simi-uninstall;\n\n[Desktop Action new]\nName=New\nExec=env DESKTOPINTEGRATION=1 /x/F.AppImage --new\n\n[Desktop Action simi-uninstall]\nName=Uninstall\nName[zh_CN]=卸载\nName[zh_TW]=解除安裝\nExec=simi /x/F.AppImage\n");
     }
+    /// What a menu would leave out the whole entry for, or show as something else.
+    #[test]
+    fn values_that_are_wrong() {
+        let own = "[Desktop Entry]\nName=C:\\foo\\\nName[de]=F\u{202e}oo\u{200b}\tB\nName[fa]=می\u{200c}خواهم\nName[fr]=a\\qb\nName[it]=\u{2066}\nComment=a\\sb\\\\\nGenericName=b\\;c\nKeywords=a\\;b;c;\nExec=foo\t--x\t\"a\tb\" %U\nStartupWMClass=x\\\nMimeType=a/b;\\x;\nCategories=Game;\nActions=new;new;bad;new;\n[Desktop Action new]\nName=N\u{202e}ew\nName[de]=\\\nExec=foo --new\n[Desktop Action bad]\nName=a\\\nExec=foo\n";
+        let e = make(own, &Wanted { name: "C:\\foo\\", more: " (AppImage)", ..w("/x/F.AppImage") });
+        assert_eq!(e.split("\n[Desktop Action simi").next().unwrap(), "[Desktop Entry]\nType=Application\nName=C:\\\\foo\\\\ (AppImage)\nName[de]=Foo B (AppImage)\nName[fa]=می\u{200c}خواهم (AppImage)\nComment=a\\sb\\\\\nKeywords=a\\;b;c;\nIcon=i\nTryExec=/x/F.AppImage\nExec=env DESKTOPINTEGRATION=1 /x/F.AppImage --x \"a\tb\" %U\nCategories=Game;\nStartupWMClass=c\nActions=new;simi-uninstall;\n\n[Desktop Action new]\nName=New\nExec=env DESKTOPINTEGRATION=1 /x/F.AppImage --new\n");
+        assert_eq!(e.matches("[Desktop Action new]").count(), 1);
+    }
     #[test]
     fn started_at_once() {
-        let c = start("env A=1 foo --no-sandbox -t %c --url=%u --x=50%% %U").command(Path::new("/x y"), "Foo");
-        assert_eq!(c, ["env", "DESKTOPINTEGRATION=1", "A=1", "/x y", "--no-sandbox", "-t", "Foo", "--x=50%"]);
+        let s = start("env A=1 B=c=d%% foo --no-sandbox -t %c --url=%u --x=50%% %U");
+        assert_eq!(s.words(Path::new("/x y"), "Foo"), ["env", "DESKTOPINTEGRATION=1", "A=1", "B=c=d%", "/x y", "--no-sandbox", "-t", "Foo", "--x=50%"]);
+        let c = s.command(Path::new("/x=y"), "Foo");
+        assert_eq!((c.get_program(), c.get_args().collect::<Vec<_>>(), c.get_envs().filter_map(|e| Some((e.0.to_str()?, e.1?.to_str()?))).collect::<Vec<_>>()), ("/x=y".as_ref(), ["--no-sandbox", "-t", "Foo", "--x=50%"].map(AsRef::as_ref).to_vec(), vec![("A", "1"), ("B", "c=d%"), ("DESKTOPINTEGRATION", "1")]));
+    }
+    /// Really started, by all three.
+    #[test]
+    fn a_path_with_a_sign_in_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        for n in ["a=b", "A=b c", "plain"] {
+            let f = d.path().join(n).join("X.AppImage");
+            std::fs::create_dir(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, "#!/bin/sh\necho \"$0|$A|$DESKTOPINTEGRATION|$*\"\n").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let s = start("env A=1=2 foo --x=y");
+            let e = make("[Desktop Entry]\nName=a\nExec=env A=1=2 foo --x=y %U\n", &w(f.to_str().unwrap()));
+            assert!(is_for(&e, f.to_str().unwrap()), "{e}");
+            let line: Vec<String> = words(&get(&e, "Exec").unwrap()).unwrap().into_iter().filter(|w| w != "%U").collect();
+            let of = |w: &[OsString]| { let mut c = Command::new(&w[0]); c.args(&w[1..]); c };
+            for mut c in [s.command(&f, "a"), of(&s.words(&f, "a")), of(&line.into_iter().map(Into::into).collect::<Vec<_>>())] {
+                assert_eq!(String::from_utf8_lossy(&c.output().unwrap().stdout), format!("{}|1=2|1|--x=y\n", f.display()), "{c:?}");
+            }
+        }
     }
 }
