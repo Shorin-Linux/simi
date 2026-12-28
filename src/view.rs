@@ -24,10 +24,11 @@ const UNDER: f32 = 96.0;
 const END: f32 = 270.0;
 const LINE: f32 = 21.0;
 const BUTTON: f32 = 36.0;
-/// The icon in the head, in the ring, and alone.
+/// The icon in the head, in the ring, alone, and on the card of what was found.
 pub const FACE: f32 = 60.0;
 pub const SMALL: f32 = 62.0;
 pub const LARGE: f32 = 128.0;
+const CARD: f32 = 40.0;
 pub const RING: f32 = 104.0;
 
 /// How much larger all of it is with the user's font.
@@ -264,7 +265,7 @@ pub fn view(s: &App, l: &Look) -> El {
     let (p, k) = (Pen::new(s, l), grown(s));
     let mut v = col().w_full().h_full();
     // They're at hand once they're needed.
-    match &s.page { Page::Ask | Page::Match(_) => { s.face(SMALL * k); } Page::Work { .. } => { s.face(LARGE * k); } _ => {} }
+    match &s.page { Page::Ask | Page::Match(_) => { s.face(SMALL * k); } Page::Work { .. } => { s.face(LARGE * k); } Page::Search if s.moving.is_some() => { s.face(CARD * k); } _ => {} }
     if let Some(m) = plain(s) { return p.middle(v, m).child(p.buttons(buttons(s))); }
     let facts = facts(s);
     v = match (&s.page, &s.facts) {
@@ -293,7 +294,7 @@ pub fn view(s: &App, l: &Look) -> El {
             Page::Match(o) => {
                 let (v, y) = p.note(v, UNDER + 4.0);
                 let t = col().grow(1.0).child(p.plain(s.title()).bold().w_full().cut(Cut::End)).child(p.small(format!("{} {} • {}", o.name, o.version, o.from)));
-                let mut c = p.card(y).child(row().w_full().h(66.0 * k).px(14.0 * k).gap(14.0 * k).center_y().child(picture(s.face(40.0 * k), 40.0 * k, l.ink)).child(t)).pb(if facts.is_empty() { 0.0 } else { 5.0 * k });
+                let mut c = p.card(y).child(row().w_full().h(66.0 * k).px(14.0 * k).gap(14.0 * k).center_y().child(picture(s.face(CARD * k), CARD * k, l.ink)).child(t)).pb(if facts.is_empty() { 0.0 } else { 5.0 * k });
                 for (i, f) in facts.iter().enumerate() { c = c.child(p.rule()).child(p.fact(i, f, false, 29.0)); }
                 v.child(c)
             }
