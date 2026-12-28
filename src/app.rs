@@ -63,7 +63,7 @@ pub struct App {
     pub locals: Option<Vec<Local>>, sum: Option<Option<String>>, pub plan: Option<Result<Plan, Trouble>>, pub sign: Option<Sign>,
     case: Option<Arc<Case>>, /** What was offered, for trying again. */ offer: Option<Box<Offer>>, /** The menu entry of what's installed, but not whole. It may be so on purpose. */ pub old: Option<PathBuf>, /** Why the package itself can't be installed. */ hurdle: Option<Trouble>, /** What comes with it. */ pub needs: Vec<String>, /** The password is being asked for. */ pub asking: bool, job: Running,
     /** When it began with what it does. */ pub since: Instant, made: Made, motion: Option<Motion>, /** The picture of that, for this frame. */ pub moving: Option<Rc<Pixels>>, /** What pacman or makepkg said last. */ pub lines: Vec<String>, /** How many there were by then. */ heard: u64, /** When the last ones came, and whether the newest is still on its way up. */ came_up: (Instant, bool),
-    /** The text under the head, and how many lines it takes. */ pub measured: Option<(String, f32)>, /** Something else is there than before. */ turn: bool, /** The page before, while it's giving way. */ last: Option<Turn>, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, pub down: Option<Press>, tree: Option<view::El>, mouse: Option<(f32, f32)>, family: String,
+    /** The text under the head, and how many lines it takes. */ pub measured: Option<(String, f32)>, /** Something else is there than before. */ turn: bool, /** The page before, while it's giving way. */ last: Option<Turn>, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, pub down: Option<Press>, /** When that was. */ pressed: Instant, /** The press that has just started something, and when. */ first: Option<(Press, Instant)>, tree: Option<view::El>, mouse: Option<(f32, f32)>, family: String,
 }
 
 /// What's being installed, and what people call it. It goes on when the window doesn't.
@@ -73,6 +73,8 @@ pub type Running = Arc<Mutex<Option<(Arc<Stop>, std::thread::JoinHandle<News>, S
 const PATIENCE: Duration = Duration::from_millis(600);
 /// So long after the start the window opens, whatever is still missing. For icons alone it doesn't wait as long.
 pub const LATEST: Duration = Duration::from_millis(400);
+/// The second press of a double click comes within that.
+const TWICE: Duration = Duration::from_millis(500);
 const ICONS: Duration = Duration::from_millis(200);
 /// A line's way up into its place.
 const RISE: Duration = Duration::from_millis(250);
@@ -103,7 +105,7 @@ impl App {
         let stage = stage::is_for(&file_name, file.as_ref().map(|f| &f.0)).then(Stage::new);
         App {
             stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, bad: HashSet::new(), began, waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
-            locals: None, sum: None, plan: None, sign: None, case: None, offer: None, old: None, hurdle: None, needs: vec![], asking: false, job, since: began, made: Made::default(), motion: None, moving: None, lines: vec![], heard: 0, came_up: (began, false), measured: None, turn: false, last: None, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, tree: None, mouse: None, family: String::new(),
+            locals: None, sum: None, plan: None, sign: None, case: None, offer: None, old: None, hurdle: None, needs: vec![], asking: false, job, since: began, made: Made::default(), motion: None, moving: None, lines: vec![], heard: 0, came_up: (began, false), measured: None, turn: false, last: None, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, pressed: began, first: None, tree: None, mouse: None, family: String::new(),
         }
     }
     /// Does something on another thread, and has what comes of it sent here.
@@ -352,6 +354,19 @@ impl App {
     }
     /// The button that's meant by a press there.
     fn under(&self, x: f32, y: f32) -> Option<Press> { let t = self.tree.as_ref()?; self.last.as_ref().filter(|l| !l.is_over()).map_or_else(|| press(t, x, y), |l| l.press(t, x, y)).filter(|p| self.is_there(p)) }
+    fn press(&mut self, x: f32, y: f32) {
+        // Clicked twice, what has just been started isn't cancelled by it. That's only for the very next press.
+        let again = self.first.take().is_some_and(|(p, at)| at.elapsed() < TWICE && p.is_on(x, y));
+        self.down = self.under(x, y).filter(|_| !again);
+        (self.pressed, self.at) = (Instant::now(), None);
+    }
+    /// What's to be done once the button is let go there.
+    fn release(&mut self, x: f32, y: f32) -> Option<Act> {
+        let p = self.down.take().filter(|p| p.is_on(x, y) && self.is_there(p))?;
+        let a = p.act;
+        if matches!(a, Act::Main | Act::Again) { self.first = Some((p, self.pressed)); }
+        Some(a)
+    }
     /// Whether there's still such a button, wherever it is by now.
     fn is_there(&self, p: &Press) -> bool {
         if let Act::Row(_) = p.act { return view::stops(self).contains(&p.act); }
@@ -522,8 +537,8 @@ impl Program for App {
             Event::Leave => { if self.stage_is_held() { self.stage_up(w, false); } self.mouse = None; self.hot.clear(); self.down = None; }
             Event::Down { button: Button::Left, x, y, .. } if self.stage.is_some() && self.stage_down((x, y)) => { self.at = None; w.set_cursor(Cursor::Grabbing); }
             Event::Up { button: Button::Left, .. } if self.stage_is_held() => { self.stage_up(w, true); w.set_cursor(Cursor::Default); }
-            Event::Down { button: Button::Left, x, y, .. } => { self.down = self.under(x, y); self.at = None; }
-            Event::Up { button: Button::Left, x, y } => if let Some(p) = self.down.take() && p.is_on(x, y) && self.is_there(&p) { self.act(p.act, w); },
+            Event::Down { button: Button::Left, x, y, .. } => self.press(x, y),
+            Event::Up { button: Button::Left, x, y } => if let Some(a) = self.release(x, y) { self.act(a, w); },
             Event::Scroll { dy, .. } if self.open.is_some() => self.scroll += dy,
             _ => return,
         }
@@ -680,6 +695,40 @@ mod tests {
                     assert!(!asking || !matches!(s.page, Page::Ask | Page::Match(_)) || !matches!(a, Some(Act::Main | Act::Again)), "{name}: {at:?} {a:?}");
                 }
             }
+        }
+    }
+    #[test]
+    fn a_double_click_only_starts_it() {
+        let mut p = Painter::new("Noto Sans CJK SC");
+        let page = |name: &str| pages().into_iter().find(|p| p.0 == name).unwrap().1;
+        // It has been started without asking for a password, and the pages have changed.
+        let started = |p: &mut Painter, from: &str, button: &str, to: &str| {
+            let mut s = app(14.667);
+            s.page = page(from);
+            show(&mut s, p);
+            let r = s.tree.as_ref().unwrap().find(&|e| e.key == button).unwrap().rect;
+            let at = (r[0] + 5.0, r[1] + r[3] / 2.0);
+            s.press(at.0, at.1);
+            assert!(matches!(s.release(at.0, at.1), Some(Act::Main | Act::Again)), "{from}");
+            s.page = page(to);
+            show(&mut s, p);
+            later(&mut s);
+            (s, at)
+        };
+        let click = |s: &mut App, (x, y): (f32, f32)| { s.press(x, y); s.release(x, y) };
+        for (from, button, to) in [("match", "安装", "load"), ("left", "继续", "build"), ("no agent", "重试", "load"), ("offline", "重试", "search")] {
+            // 取消 is there now. The second press isn't for it, but the next one is.
+            let (mut s, at) = started(&mut p, from, button, to);
+            assert_eq!(press(s.tree.as_ref().unwrap(), at.0, at.1).map(|p| p.act), Some(Act::Leave), "{from}");
+            assert_eq!((click(&mut s, at), click(&mut s, at)), (None, Some(Act::Leave)), "{from}");
+            // Too late for a double click.
+            let (mut s, at) = started(&mut p, from, button, to);
+            s.first.as_mut().unwrap().1 -= TWICE;
+            assert_eq!(click(&mut s, at), Some(Act::Leave), "{from}");
+            // Somewhere else on it, and by Escape, at once.
+            let (mut s, at) = started(&mut p, from, button, to);
+            assert!(s.allows(Act::Leave));
+            assert_eq!(click(&mut s, (at.0 - 15.0, at.1)), Some(Act::Leave), "{from}");
         }
     }
     #[test]
