@@ -38,13 +38,19 @@ impl Look {
 /// A row of the card.
 struct Fact { label: &'static str, value: String, warn: bool, /** All of it, if it doesn't fit. */ more: Option<String> }
 fn facts(s: &App) -> Vec<Fact> {
-    let (Page::Ask, Some(f)) = (&s.page, &s.facts) else { return vec![] };
     let mut v = vec![];
     let mut add = |label, value: String, warn, more| v.push(Fact { label, value, warn, more });
+    let list = |v: &[String]| if v.len() <= 3 { (v.join("、"), None) } else { (format!("{} 等 {} 个", v[..2].join("、"), v.len()), Some(v.join("\n"))) };
+    // Also what's only needed for building it.
+    if let Page::Match(o) = &s.page && o.but.is_none() {
+        let needs = o.brings();
+        if !needs.is_empty() { let (t, all) = list(&needs); add("依赖", t, false, all); }
+    }
+    let (Page::Ask, Some(f)) = (&s.page, &s.facts) else { return v };
     if f.size > 0 { add("占用空间", human_size(f.size), false, None); }
     // Not what's said above the card already.
-    let needs = if let Some(Trouble::Needs(_) | Trouble::Old) = s.but() { vec![] } else { needs(s) };
-    match &needs[..] { [] => {} v if v.len() <= 3 => add("依赖", v.join("、"), false, None), v => add("依赖", format!("{} 等 {} 个", v[..2].join("、"), v.len()), false, Some(v.join("\n"))) }
+    let needs = if let Some(Trouble::Needs(_) | Trouble::Old | Trouble::Aged) = s.but() { vec![] } else { needs(s) };
+    if !needs.is_empty() { let (t, all) = list(&needs); add("依赖", t, false, all); }
     if !f.script.is_empty() { add("安装脚本", "以管理员身份运行".into(), false, Some(f.script.clone())); }
     let (value, warn) = match &s.sign { None => (String::new(), false), Some(Sign::Repo(r)) => (r.clone(), false), Some(Sign::By(n)) => (n.clone(), false), Some(Sign::Strange) => ("未知签名".into(), true), Some(Sign::Wrong | Sign::None) => ("没有签名".into(), true) };
     add("来源", value, warn, None);
@@ -65,10 +71,18 @@ fn needs(s: &App) -> Vec<String> {
 
 pub fn words(t: &Trouble) -> String {
     match t {
-        Trouble::Old => "请先更新系统".into(), Trouble::Needs(n) => format!("缺少依赖 {n}"), Trouble::Conflict(v) if v.is_empty() => "与已安装的软件冲突".into(), Trouble::Conflict(v) => format!("与已安装的 {} 冲突", v.join("、")),
-        Trouble::Offline => "网络连接失败".into(), Trouble::Locked => "正在进行另一项安装，请稍后再试".into(), Trouble::Space => "磁盘空间不足".into(), Trouble::Files => "与其他软件的文件冲突".into(), Trouble::Write => "写入文件失败".into(), Trouble::Other(s) => format!("pacman：{s}"),
+        Trouble::Old => "请先更新系统".into(), Trouble::Aged => "此软件包版本过旧".into(), Trouble::Breaks(v) => format!("安装后 {} 将无法使用", v.join("、")), Trouble::Broken => "安装包已损坏".into(), Trouble::Needs(n) => format!("缺少依赖 {}", crate::versions::wish(n).0), Trouble::Conflict(v) if v.is_empty() => "与已安装的软件冲突".into(), Trouble::Conflict(v) => format!("与已安装的 {} 冲突", v.join("、")),
+        Trouble::Offline => "网络连接失败".into(), Trouble::Server => "无法连接软件包服务器".into(), Trouble::Gone => "下载失败，软件包可能已过期".into(), Trouble::Locked => "正在进行另一项安装，请稍后再试".into(), Trouble::Left => "上次安装意外中断".into(), Trouble::Space => "磁盘空间不足".into(), Trouble::Files(None) => "与其他软件的文件冲突".into(), Trouble::Files(Some(p)) => format!("文件已存在：{p}"), Trouble::Write => "写入文件失败".into(), Trouble::Other(s) => format!("pacman：{s}"),
     }
 }
+pub fn why(w: &Why) -> String {
+    match w {
+        Why::Late => "下载失败，请先更新系统".into(), Why::NoAgent => "无法显示密码窗口".into(), Why::Changed => "软件包已有变化，请重新打开".into(), Why::Build => "构建失败".into(),
+        // The log says it all.
+        Why::Pacman(Trouble::Other(_)) => "pacman 出错".into(), Why::Pacman(t) => words(t),
+    }
+}
+pub fn failed(title: &str) -> String { join(title, "安装失败") }
 /// A Latin name keeps a little distance.
 fn join(a: &str, b: &str) -> String { let latin = |c: Option<char>| c.is_some_and(|c| c.is_ascii_graphic()); format!("{a}{}{b}", if latin(a.chars().last()) || latin(b.chars().next()) && !a.is_empty() { " " } else { "" }) }
 
@@ -77,9 +91,9 @@ fn note(s: &App) -> Option<String> {
     Some(match &s.page {
         Page::Ask => match (s.but(), &s.facts) { (Some(t), _) => format!("{}。", words(&t)), (None, Some(f)) if !f.about.is_empty() => f.about.clone(), _ => return None },
         Page::Search => "正在查找适配的软件包…".into(),
-        Page::Match(o) => match &o.but { Some(t) => format!("{}。", words(t)), None => "已自动为您找到适配的软件包，是否安装？".into() },
+        Page::Match(o) => match &o.but { Some(t) => format!("{}。", words(t)), None if o.again => join(&s.title(), "安装不完整，是否重新安装？"), None => "已自动为您找到适配的软件包，是否安装？".into() },
         Page::Nothing => "没有找到适配的软件包。".into(),
-        Page::Offline => "网络连接失败，无法查找适配的软件包。".into(),
+        Page::Offline(Trouble::Offline) => "网络连接失败，无法查找适配的软件包。".into(), Page::Offline(t) => format!("{}。", words(t)),
         _ => return None,
     })
 }
@@ -99,13 +113,14 @@ fn buttons(s: &App) -> Vec<(&'static str, bool, Act, bool)> {
         Page::Ask | Page::Match(_) => if s.but().is_some() { vec![leave("关闭")] } else { vec![leave("取消"), (s.verb(), true, Act::Main, s.ready())] },
         Page::Reading | Page::Search => vec![leave("取消")],
         Page::Nothing | Page::Bad(_) => vec![leave("关闭")],
-        Page::Offline => vec![leave("关闭"), ("重试", true, Act::Again, true)],
+        Page::Offline(_) => vec![leave("关闭"), ("重试", true, Act::Again, true)],
+        Page::Left => vec![leave("取消"), ("继续", true, Act::Again, true)],
         Page::Work { safe, .. } => if *safe { vec![leave("取消")] } else { vec![] },
-        Page::Done { open, .. } => if open.is_some() { vec![leave("关闭"), ("打开", true, Act::Main, true)] } else { vec![leave("关闭")] },
-        Page::Failed(Why::NoAgent | Why::Pacman(Trouble::Locked), _) => vec![leave("关闭"), ("重试", true, Act::Again, true)],
-        Page::Failed(Why::Changed, _) => vec![leave("关闭")],
-        Page::Failed(Why::Pacman(Trouble::Offline), _) => vec![("查看日志", false, Act::Log, true), leave("关闭"), ("重试", true, Act::Again, true)],
-        Page::Failed(..) => vec![("查看日志", false, Act::Log, true), leave("关闭")],
+        Page::Done { open, bad, .. } => bad.then_some(("查看日志", false, Act::Log, true)).into_iter().chain([leave("关闭")]).chain(open.is_some().then_some(("打开", true, Act::Main, true))).collect(),
+        Page::Failed(Why::NoAgent | Why::Pacman(Trouble::Locked)) => vec![leave("关闭"), ("重试", true, Act::Again, true)],
+        Page::Failed(Why::Changed) => vec![leave("关闭")],
+        Page::Failed(Why::Pacman(Trouble::Offline | Trouble::Server)) => vec![("查看日志", false, Act::Log, true), leave("关闭"), ("重试", true, Act::Again, true)],
+        Page::Failed(_) => vec![("查看日志", false, Act::Log, true), leave("关闭")],
     }
 }
 
@@ -116,21 +131,21 @@ pub fn size(s: &App) -> (f32, f32) {
     if let Some(t) = note(s) { h += GAP + lines(&l, &t) * l.line(); }
     match &s.page {
         Page::Ask => { let n = facts(s).len() as f32; h += GAP + n * l.row() + 8.0 + (n - 1.0).max(0.0); }
-        Page::Match(_) => h += GAP + l.line() * 2.0 + 28.0,
+        Page::Match(_) => h += GAP + l.line() * 2.0 + 28.0 + facts(s).len() as f32 * (l.row() + 1.0),
         // The bar, which leaves its place behind.
-        Page::Work { .. } | Page::Done { .. } | Page::Failed(..) => h += GAP + 6.0,
+        Page::Work { .. } | Page::Done { .. } | Page::Failed(_) | Page::Left => h += GAP + 6.0,
         _ => {}
     }
     (l.wide(), h)
 }
 
 fn head(s: &App, l: &Look) -> El {
-    let sign = match &s.page { Page::Search | Page::Match(_) | Page::Nothing | Page::Offline | Page::Bad(_) => true, _ => false };
+    let sign = match &s.page { Page::Search | Page::Match(_) | Page::Nothing | Page::Offline(_) | Page::Bad(_) | Page::Left => true, _ => false };
     let title = s.title();
     let (big, small, cut) = match &s.page {
         Page::Reading => (s.file_name.clone(), String::new(), Cut::Middle),
         Page::Bad(why) => (why.clone(), s.file_name.clone(), Cut::Middle),
-        Page::Search | Page::Match(_) | Page::Nothing | Page::Offline => ("不支持此安装包".into(), s.file_name.clone(), Cut::Middle),
+        Page::Search | Page::Match(_) | Page::Nothing | Page::Offline(_) => ("不支持此安装包".into(), s.file_name.clone(), Cut::Middle),
         Page::Ask => {
             let f = s.facts.as_ref();
             let (name, new) = f.map_or(("", ""), |f| (&f.name, &f.version));
@@ -138,13 +153,9 @@ fn head(s: &App, l: &Look) -> El {
             (title.clone(), if name == title { v } else { format!("{name} {v}") }, Cut::End)
         }
         Page::Work { doing, .. } => (join("正在安装", &title), at_work(doing.as_ref()), Cut::End),
-        Page::Done { version, .. } => (join(&title, "已安装"), version.clone(), Cut::End),
-        Page::Failed(why, load) => (join(&title, "安装失败"), match why {
-            Why::NoAgent => "没有运行认证代理，无法输入密码".into(), Why::Changed => "软件包已有变化，请重新打开".into(), Why::Build => "构建失败".into(),
-            // The log says it all.
-            Why::Pacman(Trouble::Other(_)) => "pacman 出错".into(),
-            Why::Pacman(Trouble::Old) if *load => "下载失败，请先更新系统".into(), Why::Pacman(t) => words(t),
-        }, Cut::Wrap(2)),
+        Page::Done { version, bad, .. } => (join(&title, "已安装"), if *bad { "安装脚本运行失败".into() } else { version.clone() }, Cut::End),
+        Page::Left => (words(&Trouble::Left), format!("{}？", join("是否继续安装", &title)), Cut::End),
+        Page::Failed(w) => (failed(&title), why(w), Cut::Wrap(2)),
     };
     let icon = if sign { warn::sign(s.scale.get(), 52.0 * l.k()) } else { s.face(FACE) };
     let icon = if sign { row().size(FACE, FACE).center().child(picture(icon, 52.0, l.text)) } else { picture(icon, FACE, l.text) };
@@ -154,7 +165,9 @@ fn head(s: &App, l: &Look) -> El {
 }
 fn at_work(d: Option<&Doing>) -> String {
     match d {
-        None => "准备中".into(),
+        None | Some(Doing::Prepare) => "准备中".into(),
+        Some(Doing::Wait) => "等待其他安装完成".into(),
+        Some(Doing::Clean) => "正在清理".into(),
         Some(Doing::Build) => "正在构建".into(),
         Some(Doing::Install) => "正在写入".into(),
         Some(Doing::Load(have, all, speed)) => {
@@ -192,7 +205,9 @@ pub fn view(s: &App) -> El {
                 // It's larger on the next page, and shouldn't be missing there at first.
                 s.face(FACE);
                 let t = col().grow(1.0).child(l.t(s.title()).bold().w_full().cut(Cut::End)).child(l.s(format!("{} {} · {}", o.name, o.version, o.from)).w_full().cut(Cut::End));
-                v = v.child(card(&l).child(row().w_full().px(15.0).py(14.0).gap(13.0).center_y().child(picture(s.face(40.0), 40.0, l.text)).child(t)));
+                let mut c = card(&l).child(row().w_full().px(15.0).py(14.0).gap(13.0).center_y().child(picture(s.face(40.0), 40.0, l.text)).child(t));
+                for (i, f) in facts.iter().enumerate() { c = c.child(row().w_full().px(15.0).child(el().w_full().h(1.0).fill(l.rule))).child(ring(fact(&l, i, f, false), Act::Row(i), 7.0)); }
+                v = v.child(c);
             }
             Page::Work { part, .. } => {
                 let w = l.wide() - PAD * 2.0;

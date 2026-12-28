@@ -38,11 +38,11 @@ pub enum Msg {
 
 /// What's in the window.
 pub enum Page {
-    Reading, /** An Arch package. */ Ask, Search, Match(Box<Offer>), Nothing, Offline,
+    Reading, /** An Arch package. */ Ask, Search, Match(Box<Offer>), Nothing, /** Nobody could be asked: why. */ Offline(Trouble),
     /** Can't be used: why. */ Bad(String),
     Work { doing: Option<Doing>, part: f32, safe: bool },
-    Done { version: String, open: Option<PathBuf> },
-    Failed(Why, /** While downloading. */ bool),
+    Done { version: String, open: Option<PathBuf>, /** A script failed. */ bad: bool },
+    Failed(Why), /** The last time was cut off. Whether to go on. */ Left,
 }
 
 pub struct App {
@@ -55,8 +55,8 @@ pub struct App {
     tall: f32, /** What that height is for. */ stage: u8, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, down: Option<Act>, tree: crate::view::El, mouse: Option<(f32, f32)>, family: String,
 }
 
-/// What's being installed. It goes on when the window doesn't.
-pub type Running = Arc<Mutex<Option<(Arc<Stop>, std::thread::JoinHandle<()>)>>>;
+/// What's being installed, and what people call it. It goes on when the window doesn't.
+pub type Running = Arc<Mutex<Option<(Arc<Stop>, std::thread::JoinHandle<News>, String)>>>;
 
 /// So long an icon may take before another one stands in for it.
 const PATIENCE: Duration = Duration::from_millis(600);
@@ -104,13 +104,14 @@ impl App {
             Msg::Said(Said::Other) if [".deb", ".rpm"].iter().any(|e| self.file_name.to_ascii_lowercase().ends_with(e)) => self.page = Page::Bad("安装包已损坏".into()),
             Msg::Said(Said::Other) => if pass_on(&self.path) { w.close(); } else { self.page = Page::Bad("不是安装包".into()); },
             Msg::Sum(s) => { if s.is_none() { self.page = Page::Bad("无法读取文件".into()); } self.sum = Some(s); }
-            Msg::Plan(p) => self.plan = Some(p),
+            Msg::Plan(p) => { if p == Err(Trouble::Broken) { self.page = Page::Bad("安装包已损坏".into()); } self.plan = Some(p); }
             Msg::Sign(s) => { if s == Sign::Wrong { self.page = Page::Bad("安装包与签名不符，可能已损坏".into()); } self.sign = Some(s); }
             Msg::Found(a) => match a {
                 Answer::Offer(o) => self.page = Page::Match(o),
-                Answer::Have { title, name, version } => { if title.is_some() { self.called = title; } self.done(&name, version); }
+                Answer::Have { title, name, version } => { if title.is_some() { self.called = title; } self.done(&name, version, false); }
                 Answer::None => self.page = Page::Nothing,
-                Answer::Offline => self.page = Page::Offline,
+                Answer::Offline => self.page = Page::Offline(Trouble::Offline),
+                Answer::Server => self.page = Page::Offline(Trouble::Server),
             },
             Msg::News(n) => self.news(n),
             Msg::Picture(g) => { if let Some(k) = self.asked.borrow().get(g.id as usize).cloned() { self.shown.borrow_mut().insert(k, (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), apart: None }))); } }
@@ -124,7 +125,7 @@ impl App {
         let (Some(f), Some(l)) = (&self.facts, &self.locals) else { return };
         if !matches!(self.page, Page::Reading) { return; }
         if f.kind != Kind::Arch { return self.search(); }
-        if f.arch != "any" && f.arch != pacman::machine() { self.page = Page::Bad("不适用于这台电脑".into()); return; }
+        if !pacman::runs_here(&f.arch) { self.page = Page::Bad("不适用于这台电脑".into()); return; }
         self.page = Page::Ask;
         let Some((file, _)) = &self.file else { return };
         let (Ok(a), Ok(b), Ok(c)) = (file.try_clone(), file.try_clone(), file.try_clone()) else { return };
@@ -146,12 +147,12 @@ impl App {
     }
 
     /// The version that's there already.
-    pub fn have(&self) -> Option<&str> { let n = &self.facts.as_ref()?.name; self.locals.as_ref()?.iter().find(|l| l.name == *n).map(|l| l.version.as_str()) }
+    pub fn have(&self) -> Option<&str> { let n = if let Page::Match(o) = &self.page { &o.name } else { &self.facts.as_ref()?.name }; self.locals.as_ref()?.iter().find(|l| l.name == *n).map(|l| l.version.as_str()) }
     /// Why the package can't be installed.
     pub fn but(&self) -> Option<Trouble> {
         if let Page::Match(o) = &self.page { return o.but.clone(); }
         let f = self.facts.as_ref()?;
-        let own = Local { name: f.name.clone(), version: f.version.clone(), url: String::new(), conflicts: f.conflicts.clone(), provides: f.provides.clone() };
+        let own = Local { name: f.name.clone(), version: f.version.clone(), conflicts: f.conflicts.clone(), provides: f.provides.clone(), ..Default::default() };
         let hit = pacman::conflicts(&[own], self.locals.as_deref().unwrap_or(&[]));
         if !hit.is_empty() { return Some(Trouble::Conflict(hit)); }
         match self.plan.as_ref()? { Err(t) => Some(t.clone()), Ok(p) => find::but(p, &[&f.name], self.locals.as_deref().unwrap_or(&[])) }
@@ -160,6 +161,7 @@ impl App {
     pub fn ready(&self) -> bool { !self.asking && match &self.page { Page::Ask => self.whole && self.sign.is_some() && matches!(self.sum, Some(Some(_))) && matches!(self.plan, Some(Ok(_))) && self.but().is_none(), Page::Match(o) => o.but.is_none(), Page::Done { open, .. } => open.is_some(), _ => false } }
     pub fn verb(&self) -> &'static str {
         match (self.have(), &self.facts, &self.page) {
+            (_, _, Page::Match(o)) if o.again => "重新安装",
             (Some(old), Some(f), Page::Ask) => match versions::compare(&f.version, old) { std::cmp::Ordering::Greater => "更新", std::cmp::Ordering::Equal => "重新安装", _ => "降级" },
             _ => "安装",
         }
@@ -172,7 +174,8 @@ impl App {
     }
     fn title_of(&self, o: &Offer) -> String { o.title.clone().or_else(|| self.called.clone()).unwrap_or_else(|| o.name.clone()) }
 
-    fn install(&mut self) {
+    /// `left`: although the last time was cut off.
+    fn install(&mut self, left: bool) {
         let job = match std::mem::replace(&mut self.page, Page::Reading) {
             Page::Match(o) => { self.offer = Some(o.clone()); self.page = Page::Match(o.clone()); Job::Offer(o) }
             p => {
@@ -184,22 +187,22 @@ impl App {
         };
         let (stop, t, w) = (Arc::new(Stop::default()), self.to.clone(), self.waker.clone());
         self.asking = true;
-        let h = install::start(job, stop.clone(), move |n| { t.send(Msg::News(n)).ok(); w.wake(); });
-        *self.job.lock().unwrap() = Some((stop, h));
+        let h = install::start(job, left, stop.clone(), move |n| { t.send(Msg::News(n)).ok(); w.wake(); });
+        *self.job.lock().unwrap() = Some((stop, h, self.title()));
     }
     fn news(&mut self, n: News) {
-        let over = matches!(n, News::Done(_) | News::Back | News::Failed(_));
+        let over = matches!(n, News::Done(..) | News::Back | News::Failed(_));
         match n {
             News::Begun => { self.asking = false; self.open = None; self.page = Page::Work { doing: None, part: 0.0, safe: true }; }
             News::Now(d, p, s) => if let Page::Work { doing, part, safe } = &mut self.page { *doing = Some(d); *part = part.max(p); *safe = s; },
-            News::Done(v) => { let n = self.offer.as_ref().map(|o| o.name.clone()).or(self.facts.as_ref().map(|f| f.name.clone())).unwrap_or_default(); self.done(&n, v); }
+            News::Done(v, bad) => { let n = self.offer.as_ref().map(|o| o.name.clone()).or(self.facts.as_ref().map(|f| f.name.clone())).unwrap_or_default(); self.done(&n, v, bad); }
             News::Back => self.ask_again(),
-            News::Failed(y) => { let load = matches!(self.page, Page::Work { doing: Some(Doing::Load(..)), .. }); self.asking = false; self.page = Page::Failed(y, load); }
+            News::Failed(y) => { self.asking = false; self.page = if y == Why::Pacman(Trouble::Left) { Page::Left } else { Page::Failed(y) }; }
         }
-        if over && let Some((_, h)) = self.job.lock().unwrap().take() { h.join().ok(); }
+        if over && let Some((_, h, _)) = self.job.lock().unwrap().take() { h.join().ok(); }
     }
     fn ask_again(&mut self) { self.asking = false; self.page = match &self.offer { Some(o) => Page::Match(o.clone()), None => Page::Ask }; }
-    fn done(&mut self, name: &str, version: String) {
+    fn done(&mut self, name: &str, version: String, bad: bool) {
         let lang = crate::formats::lang();
         let near = |p: &PathBuf| p.file_stem().is_some_and(|s| name.starts_with(&*s.to_string_lossy()));
         let v: Vec<(PathBuf, crate::formats::Entry)> = pacman::entries(name, &version).into_iter().filter_map(|p| { let e = crate::formats::entry(&std::fs::read_to_string(&p).ok()?, &lang).filter(|e| !e.hidden)?; Some((p, e)) }).collect();
@@ -208,16 +211,16 @@ impl App {
         // By now the icon theme has it.
         if let Some(i) = open.as_ref().map(|e| e.1.icon.clone()).filter(|i| !i.is_empty()) { self.icons = Icons::new(&self.theme.icon_theme); self.mark = Some(i); }
         self.asking = false;
-        self.page = Page::Done { version, open: open.map(|e| e.0) };
+        self.page = Page::Done { version, open: open.map(|e| e.0), bad };
     }
-    fn stop(&self) { if let Some((s, _)) = &*self.job.lock().unwrap() { s.stop(); } }
+    fn stop(&self) { if let Some((s, ..)) = &*self.job.lock().unwrap() { s.stop(); } }
 
     pub fn act(&mut self, a: Act, w: &mut Window) {
         match a {
             Act::Main if !self.ready() => {}
-            Act::Main => if let Page::Done { open: Some(p), .. } = &self.page { bowu_core::apps::spawn(std::process::Command::new("gio").arg("launch").arg(p)).ok(); w.close(); } else { self.install(); },
+            Act::Main => if let Page::Done { open: Some(p), .. } = &self.page { bowu_core::apps::spawn(std::process::Command::new("gio").arg("launch").arg(p)).ok(); w.close(); } else { self.install(false); },
             Act::Leave => if let Page::Work { safe, .. } = &self.page { if *safe { self.stop(); } } else { self.stop(); w.close(); },
-            Act::Again => match &self.page { Page::Offline => self.search(), _ => { self.ask_again(); self.locals = Some(pacman::locals()); self.install(); } },
+            Act::Again => match &self.page { Page::Offline(_) => self.search(), p => { let left = matches!(p, Page::Left); self.ask_again(); self.locals = Some(pacman::locals()); self.install(left); } },
             // Its folder, if nothing opens texts.
             Act::Log => { std::thread::spawn(|| { let l = install::log_file(); if !std::process::Command::new("gio").arg("open").arg(&l).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) && let Some(d) = l.parent() { bowu_core::apps::open(&[d.to_owned()]).ok(); } }); }
             Act::Row(i) => { self.open = if self.open == Some(i) { None } else { Some(i) }; self.scroll = 0.0; }
@@ -246,7 +249,7 @@ impl App {
     fn fit(&mut self, w: &mut Window) {
         // It may grow when there's more to say, but only shrinks when there's no question any more.
         let (wide, tall) = crate::view::size(self);
-        let stage = match &self.page { Page::Work { .. } | Page::Done { .. } | Page::Failed(..) => 2, Page::Ask if self.but().is_some() => 1, Page::Bad(_) => 3, _ => 0 };
+        let stage = match &self.page { Page::Work { .. } | Page::Done { .. } | Page::Failed(_) | Page::Left => 2, Page::Ask if self.but().is_some() => 1, Page::Bad(_) => 3, _ => 0 };
         if stage != self.stage { (self.stage, self.tall) = (stage, 0.0); }
         self.tall = self.tall.max(tall);
         w.resize(wide.round() as i32, self.tall.round() as i32);

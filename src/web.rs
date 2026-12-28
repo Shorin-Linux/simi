@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 
 /// What came instead.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Miss { /** The server says there's no such thing. */ Gone, /** No network, or the server's down. */ Down }
+pub enum Miss { /** The server says there's no such thing. */ Gone, /** It answers, but with nothing of use. */ Server, /** Nobody answers. */ Down }
 
 /// Nothing about the user: no configuration of theirs, no name of ours that would tell more than what this is.
 fn curl(safe: bool) -> Command {
@@ -17,8 +17,15 @@ fn curl(safe: bool) -> Command {
 pub fn get(url: &str, most: usize, seconds: u32) -> Result<Vec<u8>, Miss> {
     let o = curl(true).args(["-A", "simi", "--max-time", &seconds.to_string(), "--max-filesize", &most.to_string(), "-w", "%{stderr}%{http_code}", "--url", url]).stderr(Stdio::piped()).output().map_err(|_| Miss::Down)?;
     if o.status.success() && o.stdout.len() <= most { return Ok(o.stdout); }
-    let e = String::from_utf8_lossy(&o.stderr);
-    Err(if e.ends_with("\n404") || e.ends_with("\n410") { Miss::Gone } else { Miss::Down })
+    Err(missed(&String::from_utf8_lossy(&o.stderr)))
+}
+/// By the status at the end, which is 000 if there was no answer.
+fn missed(e: &str) -> Miss { match e.get(e.len().saturating_sub(3)..).unwrap_or("") { "404" | "410" => Miss::Gone, s if s >= "400" && s <= "599" => Miss::Server, _ => Miss::Down } }
+/// What a download is missing, by what curl says when it failed.
+pub fn failed(out: &str) -> Miss {
+    let Some(s) = out.lines().rev().find_map(|l| l.split_once("returned error: ")).and_then(|x| x.1.get(..3)) else { return Miss::Down };
+    // Too many at once, or it took too long to ask: it may work later.
+    if s.starts_with('4') && !matches!(s, "408" | "425" | "429") { Miss::Gone } else { Miss::Server }
 }
 /// A large one, into `to`, with what the servers say about it in `head`. Recipes are tried with plain curl, so that comes first: some servers send a browser something else. Others only serve one.
 pub fn load(url: &str, to: &Path, head: &Path, browser: bool) -> Command {
@@ -102,6 +109,11 @@ mod tests {
         let j = Json::read(r#" {"a":[1,-2.5e1,null,true],"b":"x\"\u4e2d\ud83d\ude00\/","c":{},"d":[]} "#).unwrap();
         assert_eq!((j.text("b"), j.list("a").len(), j.list("a")[1].clone(), j.get("c")), (Some("x\"中😀/"), 4, Json::Number(-25.0), Some(&Json::Map(vec![]))));
         for bad in ["", "{", "[1,", "\"", "{\"a\"}", "[1]x", "\"\\ud83d\"", "\"\\u12\"", "nul", &"[".repeat(9999)] { assert_eq!(Json::read(bad), None, "{bad:.20}"); }
+    }
+    #[test]
+    fn why_nothing_came() {
+        for (s, m) in [("curl: (22) The requested URL returned error: 404\n404", Miss::Gone), ("curl: (22) x\n502", Miss::Server), ("curl: (22) x\n403", Miss::Server), ("curl: (6) Could not resolve host: x\n000", Miss::Down), ("curl: (28) Operation timed out\n200", Miss::Down), ("", Miss::Down)] { assert_eq!(missed(s), m, "{s}"); }
+        for (s, m) in [("curl: (22) The requested URL returned error: 403\n", Miss::Gone), ("curl: (22) The requested URL returned error: 404 Not Found", Miss::Gone), ("curl: (22) The requested URL returned error: 503", Miss::Server), ("curl: (22) The requested URL returned error: 429", Miss::Server), ("curl: (7) Failed to connect to x port 443", Miss::Down)] { assert_eq!(failed(s), m, "{s}"); }
     }
     #[test]
     fn how_large_a_download_is() {

@@ -56,6 +56,11 @@ fn main() {
     });
     // The window is gone, but pacman mustn't be left half way. What can still be stopped is.
     let job = running.lock().ok().and_then(|mut j| j.take());
-    if let Some((stop, h)) = job { stop.stop(); h.join().ok(); }
+    if let Some((stop, h, title)) = job { stop.stop(); if let Ok(install::News::Failed(why)) = h.join() { tell(&view::failed(&title), &view::why(&why)); } }
     if let Err(e) = r { eprintln!("simi: {e}"); std::process::exit(1); }
+}
+
+/// Says something on the desktop when there's no window any more to say it.
+fn tell(title: &str, text: &str) {
+    std::process::Command::new("busctl").args(["--user", "--quiet", "call", "org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify", "susssasa{sv}i", "--", "simi", "0", "simi", title, text, "0", "0", "-1"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().ok();
 }

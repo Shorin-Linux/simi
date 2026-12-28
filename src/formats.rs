@@ -11,7 +11,7 @@ pub enum Kind { #[default] Arch, Deb, Rpm }
 pub struct Facts {
     pub kind: Kind, pub name: String, pub version: String, pub arch: String, pub about: String,
     pub url: String, /** Who made it, with an address. */ pub by: Vec<String>, /** Bytes, once installed. */ pub size: u64,
-    pub depends: Vec<String>, pub conflicts: Vec<String>, pub provides: Vec<String>, pub replaces: Vec<String>,
+    pub depends: Vec<String>, pub conflicts: Vec<String>, pub provides: Vec<String>,
     /// What runs as root when it's installed.
     pub script: String,
 }
@@ -40,11 +40,11 @@ pub fn pkginfo(b: &[u8]) -> Option<Facts> {
         match k.trim() {
             "pkgname" => f.name = v, "pkgver" => f.version = v, "arch" => f.arch = v, "pkgdesc" => f.about = v, "url" => f.url = v,
             "size" => f.size = v.parse().unwrap_or(0),
-            "depend" => f.depends.push(v), "conflict" => f.conflicts.push(v), "provides" => f.provides.push(v), "replaces" => f.replaces.push(v),
+            "depend" => f.depends.push(v), "conflict" => f.conflicts.push(v), "provides" => f.provides.push(v),
             _ => {}
         }
     }
-    for v in [&mut f.depends, &mut f.conflicts, &mut f.provides, &mut f.replaces] { v.truncate(LINES); }
+    for v in [&mut f.depends, &mut f.conflicts, &mut f.provides] { v.truncate(LINES); }
     (crate::check::is_name(&f.name) && crate::check::is_version(&f.version) && !f.arch.is_empty()).then_some(f)
 }
 

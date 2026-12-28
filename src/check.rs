@@ -20,9 +20,34 @@ impl Item {
     }
 }
 
+/// An entry in pacman's list of what's installed that was never finished.
+pub fn is_half(entry: &std::path::Path) -> bool { std::fs::metadata(entry.join("desc")).map_or(true, |m| m.len() == 0) }
+
+/// pacman's lock, which one that's cut off leaves behind.
+pub const LOCK: &str = "/var/lib/pacman/db.lck";
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lock { Free, /** Somebody's installing something. */ Busy, /** From before the computer was started, so whoever had it is gone. */ Left }
+pub fn lock() -> Lock {
+    let Ok(m) = std::fs::symlink_metadata(LOCK) else { return Lock::Free };
+    let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    // Where that can't be told, it's better to wait.
+    if is_left(std::os::unix::fs::MetadataExt::mtime(&m), &stat) && !runs("pacman") { Lock::Left } else { Lock::Busy }
+}
+fn is_left(made: i64, stat: &str) -> bool { stat.lines().find_map(|l| l.strip_prefix("btime ")?.trim().parse::<i64>().ok()).is_some_and(|b| made < b) }
+fn runs(name: &str) -> bool { std::fs::read_dir("/proc").map_or(true, |d| d.flatten().any(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) && std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim_end() == name))) }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn whose_lock() {
+        let stat = "cpu  1 2 3\nctxt 5\nbtime 1798435680\nprocesses 9\n";
+        assert!(is_left(1798435675, stat) && !is_left(1798435680, stat) && !is_left(1798435700, stat));
+        assert!(!is_left(5, "") && !is_left(5, "btime x\n"));
+        assert!(!runs("no such program"));
+        let own = std::fs::read_to_string("/proc/self/comm").unwrap();
+        assert!(runs(own.trim_end()));
+    }
     #[test]
     fn nothing_else_gets_through() {
         for ok in ["gtk3", "lib32-glibc", "libc++", "r8168_x", "7zip", "@x", "a"] { assert!(is_name(ok), "{ok}"); }

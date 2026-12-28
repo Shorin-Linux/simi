@@ -1,9 +1,12 @@
 //! Asking pacman, as the user: what's installed, what the repositories have, and what would happen. Nothing here changes anything.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+use bowu_core::process::TempDir;
 
 use crate::check::{self, Item};
 use crate::versions;
@@ -13,7 +16,7 @@ const PACMAN: &str = "/usr/bin/pacman";
 
 /// A package that's installed.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Local { pub name: String, pub version: String, pub url: String, pub conflicts: Vec<String>, pub provides: Vec<String> }
+pub struct Local { pub name: String, pub version: String, pub url: String, pub conflicts: Vec<String>, pub provides: Vec<String>, pub depends: Vec<String> }
 
 /// Everything installed. pacman takes ten times as long to say it.
 pub fn locals() -> Vec<Local> { locals_in(Path::new(LOCAL)) }
@@ -25,7 +28,7 @@ fn local(s: &str) -> Option<Local> {
     for s in s.lines() {
         if s.starts_with('%') && s.ends_with('%') { part = s; continue; }
         if s.is_empty() { continue; }
-        match part { "%NAME%" => l.name = s.into(), "%VERSION%" => l.version = s.into(), "%URL%" => l.url = s.into(), "%CONFLICTS%" => l.conflicts.push(s.into()), "%PROVIDES%" => l.provides.push(s.into()), _ => {} }
+        match part { "%NAME%" => l.name = s.into(), "%VERSION%" => l.version = s.into(), "%URL%" => l.url = s.into(), "%CONFLICTS%" => l.conflicts.push(s.into()), "%PROVIDES%" => l.provides.push(s.into()), "%DEPENDS%" => l.depends.push(s.into()), _ => {} }
     }
     (!l.name.is_empty()).then_some(l)
 }
@@ -35,49 +38,102 @@ pub fn entries(name: &str, version: &str) -> Vec<PathBuf> {
     s.lines().filter(|l| l.starts_with("usr/share/applications/") && l.ends_with(".desktop")).map(|l| Path::new("/").join(l)).collect()
 }
 
+/// Whether an installed package's files are there and as they were packed. It's in the list of what's installed even if pacman was stopped while writing them.
+pub fn is_whole(name: &str) -> bool {
+    let Ok(o) = Command::new(PACMAN).args(["-Qkk", "--", name]).env("LC_ALL", "C").stdin(Stdio::null()).output() else { return true };
+    o.status.success() || !lacks(&String::from_utf8_lossy(&o.stderr))
+}
+/// Settings may be changed, and rights or times too. Those pacman names on another line or for another reason.
+fn lacks(s: &str) -> bool { s.lines().any(|l| l.starts_with("warning: ") && ["(No such file or directory)", "(Size mismatch)", "checksum mismatch)", "(File type mismatch)", "(Symlink path mismatch)"].iter().any(|e| l.ends_with(e))) }
+
 /// What goes wrong when asking, or later when installing.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Trouble {
     /** The databases are older than what the servers have, or something installed would have to be updated with it. */ Old,
-    /** Something it needs isn't in any repository. */ Needs(String),
+    /** It's the package that is too old for this system. */ Aged,
+    /** These wouldn't work any more. */ Breaks(Vec<String>),
+    /** The file isn't a whole package. */ Broken,
+    /** Something it needs isn't in any repository. How it names that. */ Needs(String),
     /** Can't be together with this. */ Conflict(Vec<String>),
-    Offline, Locked, Space, /** It couldn't write a file. */ Write,
-    /** Files that belong to something else. */ Files,
+    /** Nothing can be reached. */ Offline, /** The network works, but not the server. */ Server, /** The server doesn't have the file any more. */ Gone,
+    Locked, /** The lock is from before the computer was started. */ Left,
+    Space, /** It couldn't write a file. */ Write,
+    /** Files that belong to something else, or else the first one that's just there. */ Files(Option<String>),
     Other(String),
 }
 /// From pacman's own words, in English.
 pub fn trouble(out: &str) -> Trouble {
     let has = |s: &str| out.contains(s);
     if has("unable to lock database") { return Trouble::Locked; }
-    if has("not enough free disk space") || has("No space left on device") || has("Disk quota exceeded") { return Trouble::Space; }
+    if FULL.iter().any(|s| has(s)) { return Trouble::Space; }
     if has("could not extract") { return Trouble::Write; }
-    if has("exists in filesystem") || has("exists in both") { return Trouble::Files; }
+    if has("exists in filesystem") || has("exists in both") {
+        let free = |l: &str| l.strip_suffix(" exists in filesystem").and_then(|l| l.split_once(": ")).map(|x| x.1.to_owned());
+        return Trouble::Files(if has("(owned by ") || has("exists in both") { None } else { out.lines().find_map(free) });
+    }
     if has("conflicting dependencies") || has("unresolvable package conflicts") {
         // ":: a-1-1 and b-2-1 are in conflict. Remove b? [y/N]"
         return Trouble::Conflict(out.lines().filter_map(|l| l.split_once("Remove ").and_then(|x| x.1.split_once('?')).map(|x| x.0.to_owned())).collect());
     }
+    // There's never been one, so nothing's to be found in it.
+    if has("database file for") { return Trouble::Old; }
     if let Some(l) = out.lines().find_map(|l| l.split_once("target not found: ").or(l.split_once("unable to satisfy dependency '")).or(l.split_once("cannot resolve \""))) {
-        let n: String = l.1.chars().take_while(|c| !matches!(c, '\'' | '"' | ',' | ' ')).collect();
-        return Trouble::Needs(versions::wish(&n).0.to_owned());
+        return Trouble::Needs(l.1.chars().take_while(|c| !matches!(c, '\'' | '"' | ',' | ' ')).collect());
     }
-    // Installing it would break something that's there, which only happens with half an update.
-    if has("breaks dependency") || has("could not satisfy dependencies") || has("requested URL returned error: 404") || has("signature from") || has("invalid or corrupted package") || has("could not find or read package") || has("database file for") { return Trouble::Old; }
+    let b = breaks(out);
+    if !b.is_empty() { let mut v: Vec<String> = b.into_iter().map(|b| b.2).collect(); v.sort(); v.dedup(); return Trouble::Breaks(v); }
+    // One it was given, not one it downloaded.
+    if has("could not find or read package") || has("missing package metadata") || out.lines().any(|l| l.starts_with("error: '") && (l.ends_with("': invalid or corrupted package") || l.ends_with("': cannot open package file"))) { return Trouble::Broken; }
+    if has("could not satisfy dependencies") || has("returned error: 404") || has("signature from") || has("invalid or corrupted package (") || has("failed to commit transaction (invalid or corrupted package") { return Trouble::Old; }
+    if has("requested URL returned error: ") { return Trouble::Server; }
     if has("Could not resolve host") || has("Failed to connect") || has("Operation too slow") || has("timed out") || has("Connection") || has("failed retrieving file") || has("failed to retrieve") { return Trouble::Offline; }
     let l = out.lines().rfind(|l| l.starts_with("error:")).or_else(|| out.lines().rfind(|l| !l.trim().is_empty())).unwrap_or("");
     Trouble::Other(crate::formats::clean(l.trim_start_matches("error:")))
 }
+/// How pacman and curl say that the disk is full.
+pub const FULL: [&str; 6] = ["not enough free disk space", "No space left on device", "Disk quota exceeded", "Failure writing output to destination", "client returned ERROR on write", "Failed writing received data to disk"];
+/// What would come in which version, and which package that breaks: ":: installing x (2-1) breaks dependency 'x=1' required by y".
+fn breaks(out: &str) -> Vec<(String, String, String)> {
+    out.lines().filter_map(|l| {
+        let (new, by) = l.strip_prefix(":: installing ")?.split_once(" breaks dependency '")?;
+        let (name, version) = new.split_once(" (")?;
+        Some((name.into(), version.trim_end_matches(')').into(), by.rsplit_once(" required by ")?.1.trim().into()))
+    }).collect()
+}
 
 fn pacman(args: &[&str], file: Option<&File>) -> Result<String, String> {
     let mut c = Command::new(PACMAN);
+    let tidy = tidy();
+    if let Some(d) = &tidy { c.arg("-b").arg(d.path()); }
     c.args(args).env("LC_ALL", "C").stdin(match file.and_then(|f| f.try_clone().ok()) { Some(f) => f.into(), None => Stdio::null() });
     let o = c.output().map_err(|e| e.to_string())?;
     let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     if o.status.success() { Ok(out.into_owned()) } else { Err(format!("{out}\n{err}")) }
 }
 
+/// The database without what's only half there since the power went while something was being installed. pacman wouldn't touch those packages, not even to ask what it would do. The part that runs as root puts them in order.
+fn tidy() -> Option<TempDir> { tidied(Path::new(LOCAL), &bowu_core::cache_dir().join("simi")) }
+fn tidied(local: &Path, to: &Path) -> Option<TempDir> {
+    let all: Vec<PathBuf> = std::fs::read_dir(local).ok()?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect();
+    if !all.iter().any(|p| check::is_half(p)) { return None; }
+    std::fs::create_dir_all(to).ok()?;
+    let d = TempDir::new(to).ok()?;
+    let link = |a: &Path, b: &Path| std::os::unix::fs::symlink(a, b).ok();
+    std::fs::create_dir(d.path().join("local")).ok()?;
+    link(&local.with_file_name("sync"), &d.path().join("sync"))?;
+    link(&local.join("ALPM_DB_VERSION"), &d.path().join("local/ALPM_DB_VERSION"))?;
+    // It takes no links for the folders themselves.
+    for p in all.iter().filter(|p| !check::is_half(p)) {
+        let n = d.path().join("local").join(p.file_name()?);
+        std::fs::create_dir(&n).ok()?;
+        for f in ["desc", "files"] { link(&p.join(f), &n.join(f))?; }
+    }
+    Some(d)
+}
+
 /// A package in a repository.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct There { pub repo: String, pub name: String, pub version: String, pub about: String, pub url: String }
+pub struct There { pub repo: String, pub name: String, pub version: String, pub url: String }
 /// Those of `names` the repositories have. Of several with one name it's the first, which pacman would take.
 pub fn there(names: &[String]) -> Vec<There> {
     let names: Vec<&str> = names.iter().map(String::as_str).filter(|n| check::is_name(n)).collect();
@@ -93,7 +149,7 @@ fn infos(s: &str) -> Vec<There> {
         let mut t = There::default();
         for l in part.lines() {
             let Some((k, v)) = l.split_once(" : ") else { continue };
-            match k.trim() { "Repository" => t.repo = v.into(), "Name" => t.name = v.into(), "Version" => t.version = v.into(), "Description" => t.about = v.into(), "URL" => t.url = v.into(), _ => {} }
+            match k.trim() { "Repository" => t.repo = v.into(), "Name" => t.name = v.into(), "Version" => t.version = v.into(), "URL" => t.url = v.into(), _ => {} }
         }
         if !t.name.is_empty() && !out.iter().any(|o| o.name == t.name) { out.push(t); }
     }
@@ -102,8 +158,8 @@ fn infos(s: &str) -> Vec<There> {
 
 /// What pacman would do.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Plan { pub items: Vec<Item>, /** To download. */ pub bytes: u64, /** Installed ones it can't be together with. */ pub conflicts: Vec<String> }
-const PLAN: &str = "%r|%n|%v|%s|%H|%P";
+pub struct Plan { pub items: Vec<Item>, /** To download. */ pub bytes: u64, /** Installed ones it can't be together with. */ pub conflicts: Vec<String>, /** Installed ones that what it brings from a repository needs, and which there's an update for. */ pub old: Vec<String> }
+const PLAN: &str = "%r|%n|%v|%s|%H|%P|%D";
 
 /// What `pacman -S` would install for these, each as `name` or `repo/name`.
 pub fn plan(targets: &[String], locals: &[Local]) -> Result<Plan, Trouble> {
@@ -113,28 +169,78 @@ pub fn plan(targets: &[String], locals: &[Local]) -> Result<Plan, Trouble> {
 }
 /// What `pacman -U` would install for this file. pacman reads it itself, so this also says whether it takes it.
 pub fn plan_file(f: &File, locals: &[Local]) -> Result<Plan, Trouble> { planned(pacman(&["-Up", "--print-format", PLAN, "--", "/proc/self/fd/0"], Some(f)), locals) }
+/// The same for several, which are ours.
+pub fn plan_files(f: &[&Path], locals: &[Local]) -> Result<Plan, Trouble> {
+    let mut a = vec!["-Up", "--print-format", PLAN, "--"];
+    a.extend(f.iter().filter_map(|p| p.to_str()));
+    planned(pacman(&a, None), locals)
+}
 fn planned(r: Result<String, String>, locals: &[Local]) -> Result<Plan, Trouble> {
     let s = r.map_err(|e| match trouble(&e) {
-        // It's there, but not in the version that's needed: a newer system has it.
-        Trouble::Needs(n) if locals.iter().any(|l| l.name == n) || !there(std::slice::from_ref(&n)).is_empty() => Trouble::Old,
+        Trouble::Needs(d) => { let v = versions_of(&d, locals); lacking(d, &v) }
+        Trouble::Breaks(v) => {
+            let have = |n: &str| locals.iter().find(|l| l.name == n).map_or("", |l| &l.version);
+            let newer = breaks(&e).iter().all(|b| versions::compare(&b.1, have(&b.0)).is_gt());
+            // Those that have a newer version themselves would come with an update.
+            if newer && { let t = there(&v); v.iter().all(|n| t.iter().any(|t| t.name == *n && versions::compare(&t.version, have(n)).is_gt())) } { Trouble::Old } else { Trouble::Breaks(v) }
+        }
         t => t,
     })?;
-    read_plan(&s, locals).ok_or_else(|| Trouble::Other("pacman".into()))
+    let (mut p, needs) = read_plan(&s, locals).ok_or_else(|| Trouble::Other("pacman".into()))?;
+    if !needs.is_empty() { p.old = beneath(needs, locals, &pending()); }
+    Ok(p)
 }
-fn read_plan(s: &str, locals: &[Local]) -> Option<Plan> {
+/// In which versions there is what's needed, installed or in a repository.
+fn versions_of(d: &str, locals: &[Local]) -> Vec<String> {
+    let n = versions::wish(d).0.to_owned();
+    let of = |p: &str| { let (m, _, v) = versions::wish(p); (m == n && !v.is_empty()).then(|| v.to_owned()) };
+    let mut v: Vec<String> = locals.iter().flat_map(|l| (l.name == n).then(|| l.version.clone()).into_iter().chain(l.provides.iter().filter_map(|p| of(p)))).collect();
+    if !check::is_name(&n) { return v; }
+    // Also those that only provide it, as with libraries.
+    for l in pacman(&["-Sddp", "--print-format", "%n|%v|%P", "--", &n], None).unwrap_or_default().lines() {
+        if let [m, w, p] = l.split('|').collect::<Vec<_>>()[..] { if m == n { v.push(w.into()); } v.extend(p.split_whitespace().filter_map(of)); }
+    }
+    v
+}
+/// Whether what's needed isn't there at all, or this system is too old for it or too new.
+fn lacking(d: String, there: &[String]) -> Trouble {
+    if there.is_empty() { return Trouble::Needs(d); }
+    let (_, op, v) = versions::wish(&d);
+    if matches!(op, "=" | "<" | "<=") && there.iter().all(|h| !versions::compare(h, v).is_lt()) { Trouble::Aged } else { Trouble::Old }
+}
+/// What the repositories have in a newer version, without what the user holds back.
+fn pending() -> HashSet<String> { pacman(&["-Qu"], None).unwrap_or_default().lines().filter(|l| !l.ends_with("[ignored]")).filter_map(|l| Some(l.split_once(' ')?.0.to_owned())).collect() }
+/// Which of `among` are needed for these dependencies, directly or not.
+fn beneath(mut needs: Vec<String>, locals: &[Local], among: &HashSet<String>) -> Vec<String> {
+    if among.is_empty() { return vec![]; }
+    let by: HashMap<&str, &Local> = locals.iter().map(|l| (l.name.as_str(), l)).collect();
+    let (mut asked, mut seen, mut out) = (HashSet::new(), HashSet::new(), vec![]);
+    while let Some(d) = needs.pop() {
+        if !asked.insert(d.clone()) { continue; }
+        let fits = |l: &&Local| versions::fits(&l.name, &l.version, &l.provides, &d);
+        let Some(l) = by.get(versions::wish(&d).0).copied().filter(|l| fits(l)).or_else(|| locals.iter().find(fits)) else { continue };
+        if !seen.insert(l.name.as_str()) { continue; }
+        if among.contains(&l.name) { out.push(l.name.clone()); }
+        needs.extend(l.depends.iter().cloned());
+    }
+    out.sort();
+    out
+}
+/// And what those from the repositories depend on. The others were made for the system as it is, or for whatever was then.
+fn read_plan(s: &str, locals: &[Local]) -> Option<(Plan, Vec<String>)> {
     let mut p = Plan::default();
-    let mut new = vec![];
+    let (mut new, mut needs) = (vec![], vec![]);
     for l in s.lines().filter(|l| l.contains('|')) {
         let f: Vec<&str> = l.split('|').collect();
-        let [repo, name, version, size, conflicts, provides] = f[..] else { return None };
+        let [repo, name, version, size, conflicts, provides, depends] = f[..] else { return None };
         p.items.push(Item::read(&format!("{repo} {name} {version}"))?);
-        if repo != "local" { p.bytes += size.parse::<u64>().unwrap_or(0); }
         let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
-        new.push(Local { name: name.into(), version: version.into(), url: String::new(), conflicts: words(conflicts), provides: words(provides) });
+        if repo != "local" { p.bytes += size.parse::<u64>().unwrap_or(0); needs.extend(words(depends)); }
+        new.push(Local { name: name.into(), version: version.into(), conflicts: words(conflicts), provides: words(provides), ..Default::default() });
     }
     if p.items.is_empty() { return None; }
     p.conflicts = conflicts(&new, locals);
-    Some(p)
+    Some((p, needs))
 }
 /// Which installed packages the new ones can't be together with.
 pub fn conflicts(new: &[Local], locals: &[Local]) -> Vec<String> {
@@ -172,27 +278,33 @@ pub fn known_sum(name: &str, version: &str) -> Vec<(String, String)> {
     }).collect()
 }
 
-/// The processor packages may be for, besides "any".
+/// The processor recipes are for, besides "any".
 pub fn machine() -> &'static str { std::env::consts::ARCH }
+/// Whether pacman takes packages for this processor. Some systems have newer ones than the plain x86_64 as well.
+pub fn runs_here(arch: &str) -> bool {
+    static MORE: OnceLock<String> = OnceLock::new();
+    ["any", machine()].contains(&arch) || MORE.get_or_init(|| Command::new("/usr/bin/pacman-conf").arg("Architecture").stdin(Stdio::null()).stderr(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()).lines().any(|l| l.trim() == arch)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn l(name: &str, version: &str, conflicts: &[&str], provides: &[&str]) -> Local { let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect(); Local { name: name.into(), version: version.into(), url: String::new(), conflicts: v(conflicts), provides: v(provides) } }
+    fn l(name: &str, version: &str, conflicts: &[&str], provides: &[&str]) -> Local { let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect(); Local { name: name.into(), version: version.into(), conflicts: v(conflicts), provides: v(provides), ..Default::default() } }
 
     #[test]
     fn reads_what_is_installed() {
         let s = "%NAME%\nwechat-appimage\n\n%VERSION%\n4.1.13-8\n\n%DEPENDS%\nfuse2\n\n%CONFLICTS%\nwechat\nwechat-bin\n\n%PROVIDES%\nwechat\n\n";
-        assert_eq!(local(s).unwrap(), l("wechat-appimage", "4.1.13-8", &["wechat", "wechat-bin"], &["wechat"]));
+        assert_eq!(local(s).unwrap(), Local { depends: vec!["fuse2".into()], ..l("wechat-appimage", "4.1.13-8", &["wechat", "wechat-bin"], &["wechat"]) });
         assert_eq!(local(""), None);
     }
     #[test]
     fn plans() {
         let have = [l("nss", "3.1-1", &[], &[]), l("pulseaudio", "17-1", &[], &[]), l("jack", "1-1", &["pipewire-pulse"], &[]), l("simv", "0.1-1", &["simv"], &["simv"])];
-        let p = read_plan("extra|nss|3.2-1|1000||\nextra|pipewire-pulse|1:1.6-1|500|pulseaudio|pulse-native-provider\nlocal|simv|0.2-1|99|simv-git|\n", &have).unwrap();
+        let (p, needs) = read_plan("extra|nss|3.2-1|1000|||glibc  zlib>=1\nextra|pipewire-pulse|1:1.6-1|500|pulseaudio|pulse-native-provider|\nlocal|simv|0.2-1|99|simv-git||gtk3\n", &have).unwrap();
+        assert_eq!(needs, ["glibc", "zlib>=1"]);
         assert_eq!((p.items.len(), p.bytes, p.conflicts.join(" ")), (3, 1500, "jack pulseaudio".into()));
         assert_eq!(updates(&p, &["simv"], &have), ["nss"]);
-        assert_eq!(read_plan("extra|a b|1|1||\n", &[]), None);
+        assert_eq!(read_plan("extra|a b|1|1|||\n", &[]), None);
         assert_eq!(read_plan("", &[]), None);
         assert_eq!(missing(["nss>=3.2".to_string(), "pulseaudio".into(), "gone: why".into(), "gone".into()].iter(), &have), ["nss>=3.2", "gone"]);
     }
@@ -201,20 +313,60 @@ mod tests {
         for (s, t) in [
             ("error: failed to synchronize all databases (unable to lock database)", Trouble::Locked),
             (":: a-1-1 and wechat-2-1 are in conflict. Remove wechat? [y/N] \nerror: unresolvable package conflicts detected\nerror: failed to prepare transaction (conflicting dependencies)", Trouble::Conflict(vec!["wechat".into()])),
-            ("warning: cannot resolve \"gtkmm>=2\", a dependency of \"b\"\nerror: failed to prepare transaction (could not satisfy dependencies)", Trouble::Needs("gtkmm".into())),
+            ("warning: cannot resolve \"gtkmm>=2\", a dependency of \"b\"\nerror: failed to prepare transaction (could not satisfy dependencies)", Trouble::Needs("gtkmm>=2".into())),
+            (":: unable to satisfy dependency 'glibc<2' required by old1\nerror: failed to prepare transaction (could not satisfy dependencies)", Trouble::Needs("glibc<2".into())),
             ("error: target not found: nosuch", Trouble::Needs("nosuch".into())),
+            ("warning: database file for 'core' does not exist (use '-Sy' to download)\nerror: target not found: gtk3", Trouble::Old),
             ("installing big...\nerror: could not extract /usr/share/big/big (Write failed)\nerror: failed to commit transaction (transaction aborted)", Trouble::Write),
-            (":: installing x (2-1) breaks dependency 'x=1' required by y\nerror: failed to prepare transaction (could not satisfy dependencies)", Trouble::Old),
+            (":: installing x (2-1) breaks dependency 'x=1' required by y\n:: installing x (2-1) breaks dependency 'x<2' required by b\nerror: failed to prepare transaction (could not satisfy dependencies)", Trouble::Breaks(vec!["b".into(), "y".into()])),
             ("error: failed retrieving file 'x.pkg.tar.zst' from mirror : The requested URL returned error: 404", Trouble::Old),
+            ("error: failed retrieving file 'x.pkg.tar.zst' from mirror : The requested URL returned error: 503", Trouble::Server),
             ("error: failed retrieving file 'x.pkg.tar.zst' from mirror : Could not resolve host: mirror", Trouble::Offline),
+            ("error: failed retrieving file 'x.pkg.tar.zst' from mirror : Failure writing output to destination, passed 4096 returned 0", Trouble::Space),
             ("error: Partition / too full: 9 blocks needed, 1 blocks free\nerror: failed to commit transaction (not enough free disk space)", Trouble::Space),
-            ("simv: /usr/bin/simv exists in filesystem (owned by other)\nerror: failed to commit transaction (conflicting files)", Trouble::Files),
+            ("error: failed to commit transaction (conflicting files)\nsimv: /usr/bin/simv exists in filesystem (owned by other)", Trouble::Files(None)),
+            ("error: failed to commit transaction (conflicting files)\ndirty: /usr/bin/a b exists in filesystem\ndirty: /usr/bin/c exists in filesystem", Trouble::Files(Some("/usr/bin/a b".into()))),
+            ("error: could not open file cut.pkg.tar.zst: Truncated zstd input\nerror: 'cut.pkg.tar.zst': cannot open package file", Trouble::Broken),
+            ("error: missing package metadata in x\nerror: '/proc/self/fd/0': invalid or corrupted package", Trouble::Broken),
+            ("error: x: signature from \"A <a@b>\" is unknown trust\nerror: failed to commit transaction (invalid or corrupted package (PGP signature))", Trouble::Old),
+            ("error: could not open file /var/lib/pacman/local/x-1-1/desc: No such file or directory\nerror: failed to prepare transaction (invalid or corrupted package)", Trouble::Other("failed to prepare transaction (invalid or corrupted package)".into())),
             ("error: what is this", Trouble::Other("what is this".into())),
         ] { assert_eq!(trouble(s), t, "{s}"); }
     }
     #[test]
+    fn too_old_or_too_new() {
+        for (d, there, t) in [("lib=1-1", &["2-1"][..], Trouble::Aged), ("lib<2", &["2.1-1", "3-1"], Trouble::Aged), ("lib.so=1-64", &["2-64"], Trouble::Aged), ("lib>=3", &["2-1"], Trouble::Old), ("lib=3-1", &["2-1"], Trouble::Old), ("lib", &["2-1"], Trouble::Old), ("lib<2", &[], Trouble::Needs("lib<2".into()))] { assert_eq!(lacking(d.into(), &there.iter().map(|s| s.to_string()).collect::<Vec<_>>()), t, "{d}"); }
+    }
+    #[test]
+    fn half_an_update() {
+        let on = |n: &str, d: &[&str]| Local { depends: d.iter().map(|s| s.to_string()).collect(), ..l(n, "1-1", &[], &[]) };
+        let have = [on("gtk3", &["glib2", "libx.so=1-64"]), on("glib2", &["glibc", "gtk3"]), on("glibc", &[]), Local { provides: vec!["libx.so=1-64".into()], ..on("libx", &["glibc"]) }, on("other", &["glibc"])];
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        assert_eq!(beneath(vec!["gtk3>=1".into()], &have, &set(&["glibc", "libx", "other"])), ["glibc", "libx"]);
+        assert!(beneath(vec!["glib2".into()], &have, &set(&["other"])).is_empty() && beneath(vec!["new".into()], &have, &set(&["glibc"])).is_empty());
+    }
+    #[test]
+    fn files_that_are_missing() {
+        assert!(lacks("warning: big: /usr/bin/big (No such file or directory)\n") && lacks("warning: big: /usr/share/a (SHA256 checksum mismatch)\n") && lacks("warning: big: /usr/share/a b (Size mismatch)\n"));
+        assert!(!lacks("backup file: big: /etc/big.conf (SHA256 checksum mismatch)\nwarning: big: /usr/share/big (Permissions mismatch)\nwarning: big: /usr/share/x (Permission denied)\nwarning: big: /usr/share/x (Modification time mismatch)\n"));
+    }
+    #[test]
+    fn without_what_is_half_there() {
+        let d = tempfile::tempdir().unwrap();
+        let (local, to) = (d.path().join("local"), d.path().join("cache"));
+        let put = |n: &str, f: &str, s: &str| { std::fs::create_dir_all(local.join(n)).unwrap(); std::fs::write(local.join(n).join(f), s).unwrap(); };
+        put("a-1-1", "desc", "%NAME%\na\n");
+        std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").unwrap();
+        assert!(tidied(&local, &to).is_none());
+        put("b-1-1", "mtree", "x");
+        let t = tidied(&local, &to).unwrap();
+        assert!(t.path().join("local/a-1-1/desc").is_file() && t.path().join("local/ALPM_DB_VERSION").is_file() && !t.path().join("local/b-1-1").exists());
+    }
+    #[test]
+    fn processors() { assert!(runs_here("any") && runs_here(machine()) && !runs_here("m68k") && !runs_here("")); }
+    #[test]
     fn several_repositories() {
-        let v = infos("Repository      : mine\nName            : simv\nVersion         : 2-1\nDescription     : a : b\nURL             : https://x.org/simv\n\nRepository      : extra\nName            : simv\nVersion         : 1-1\n\n");
-        assert_eq!((v.len(), v[0].repo.as_str(), v[0].about.as_str()), (1, "mine", "a : b"));
+        let v = infos("Repository      : mine\nName            : simv\nVersion         : 2-1\nURL             : https://x.org/simv\n\nRepository      : extra\nName            : simv\nVersion         : 1-1\n\n");
+        assert_eq!((v.len(), v[0].repo.as_str(), v[0].url.as_str()), (1, "mine", "https://x.org/simv"));
     }
 }

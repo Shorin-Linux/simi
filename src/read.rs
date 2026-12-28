@@ -62,7 +62,7 @@ fn put(f: &mut Facts, tag: u8, v: String) {
     match tag {
         b'k' => f.kind = match v.as_str() { "deb" => Kind::Deb, "rpm" => Kind::Rpm, _ => Kind::Arch },
         b'n' => f.name = v, b'v' => f.version = v, b'a' => f.arch = v, b't' => f.about = v, b'u' => f.url = v, b's' => f.script = v, b'z' => f.size = v.parse().unwrap_or(0),
-        b'b' => f.by.push(v), b'd' => f.depends.push(v), b'c' => f.conflicts.push(v), b'p' => f.provides.push(v), b'r' => f.replaces.push(v),
+        b'b' => f.by.push(v), b'd' => f.depends.push(v), b'c' => f.conflicts.push(v), b'p' => f.provides.push(v),
         _ => {}
     }
 }
@@ -77,7 +77,7 @@ impl Out {
     fn facts(&mut self, f: &Facts) {
         let kind = match f.kind { Kind::Arch => "arch", Kind::Deb => "deb", Kind::Rpm => "rpm" };
         for (t, v) in [(b'k', kind), (b'n', &f.name), (b'v', &f.version), (b'a', &f.arch), (b't', &f.about), (b'u', &f.url), (b's', &f.script), (b'z', &f.size.to_string())] { self.put(t, v.as_bytes()); }
-        for (t, v) in [(b'b', &f.by), (b'd', &f.depends), (b'c', &f.conflicts), (b'p', &f.provides), (b'r', &f.replaces)] { for s in v { self.put(t, s.as_bytes()); } }
+        for (t, v) in [(b'b', &f.by), (b'd', &f.depends), (b'c', &f.conflicts), (b'p', &f.provides)] { for s in v { self.put(t, s.as_bytes()); } }
         self.put(b'.', b"");
     }
 }

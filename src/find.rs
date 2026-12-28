@@ -1,6 +1,10 @@
 //! Which package takes the place of a deb or an rpm. Rather none than one that's only called the same.
 
-use crate::aur::{self, Allowed, Listed, Place, Recipe};
+use std::sync::{Arc, Mutex};
+
+use bowu_core::process::TempDir;
+
+use crate::aur::{self, Allowed, Built, Listed, Place, Recipe};
 use crate::formats::Facts;
 use crate::makers::{maker, maker_by};
 use crate::pacman::{self, Local, Plan, There, Trouble};
@@ -14,27 +18,39 @@ pub struct Offer {
     /** What to ask the repositories for, each `repo/name`: the program itself, or what building it takes. */ pub targets: Vec<String>,
     /** What pacman makes of that. */ pub plan: Plan,
     /** To build. */ pub recipes: Vec<Recipe>, pub row: Option<Row>, pub makers: Vec<String>,
-    /** Why it can't be installed, although it's the right one. */ pub but: Option<Trouble>,
+    /** Of the program's own packages, those a repository has. Building the others comes first. */ pub near: Vec<String>,
+    /** Why it can't be installed, although it's the right one. */ pub but: Option<Trouble>, /** It's there, but not all of it. */ pub again: bool,
+    /** What has been built so far, one for each recipe, for when it can't be installed right away. */ pub built: Arc<Mutex<Vec<(TempDir, Vec<Built>)>>>,
 }
-impl Offer { pub fn allowed(&self) -> Allowed<'_> { match &self.row { Some(r) => Allowed::Row(r), None => Allowed::Makers(&self.makers) } } }
+impl Offer { pub fn allowed(&self) -> Allowed<'_> { match &self.row { Some(r) => Allowed::Row(r), None => Allowed::Makers(&self.makers) } }
+    /// What comes with it: what it needs itself first, then the rest, also what's only there for building.
+    pub fn brings(&self) -> Vec<String> {
+        let own: Vec<String> = self.recipes.iter().flat_map(|r| r.info.needs(&r.names)).map(|d| crate::versions::wish(&d).0.to_owned()).collect();
+        let mut v: Vec<String> = self.plan.items.iter().rev().map(|i| i.name.clone()).filter(|n| *n != self.name && !self.near.contains(n)).collect();
+        v.sort_by_key(|n| own.iter().position(|o| o == n).unwrap_or(own.len()));
+        v
+    }
+}
 
 #[derive(Debug)]
-pub enum Answer { Offer(Box<Offer>), /** It's installed. */ Have { title: Option<String>, name: String, version: String }, None, /** Nobody could be asked. */ Offline }
+pub enum Answer { Offer(Box<Offer>), /** It's installed. */ Have { title: Option<String>, name: String, version: String }, None, /** Nobody could be asked. */ Offline, /** Nobody who'd know gave an answer. */ Server }
 
 pub fn find(f: &Facts, locals: &[Local]) -> Answer {
     if let Some(r) = table::find(&f.name) { return by_table(r, locals); }
     let makers = makers(f);
     if makers.is_empty() || !crate::check::is_name(&f.name) { return Answer::None; }
     let names = alike(&f.name);
-    if let Some(l) = names.iter().find_map(|n| locals.iter().find(|l| l.name == *n && is_by(&l.url, &makers))) { return Answer::Have { title: None, name: l.name.clone(), version: l.version.clone() }; }
+    if let Some(l) = names.iter().find_map(|n| locals.iter().find(|l| l.name == *n && is_by(&l.url, &makers))) && pacman::is_whole(&l.name) { return Answer::Have { title: None, name: l.name.clone(), version: l.version.clone() }; }
     if let Some(t) = same(&names, &makers, &pacman::there(&names)) { return from_repo(None, &[t], locals); }
-    let l = match aur::ask(Place::Vaur, &names) { Ok(l) => l, Err(_) => return Answer::Offline };
+    // Whether it's only that one: the AUR would answer then.
+    let nobody = |m| if m == Miss::Down && aur::ask(Place::Aur, &names[..1]) == Err(Miss::Down) { Answer::Offline } else { Answer::Server };
+    let l = match aur::ask(Place::Vaur, &names) { Ok(l) => l, Err(m) => return nobody(m) };
     for n in &names {
         let Some(l) = l.iter().find(|l| l.name == *n && is_by(&l.url, &makers)) else { continue };
         match aur::fetch(Place::Vaur, l, vec![n.clone()], &Allowed::Makers(&makers)) {
             Ok(Some(r)) => if let Some(o) = to_build(None, n, vec![r], vec![], &makers, locals) { return o; },
             Ok(None) => {}
-            Err(_) => return Answer::Offline,
+            Err(m) => return nobody(m),
         }
     }
     Answer::None
@@ -63,17 +79,22 @@ pub fn alike(name: &str) -> Vec<String> {
 /// The first of these names that's by the same people.
 pub fn same<'a>(names: &[String], makers: &[String], there: &'a [There]) -> Option<&'a There> { names.iter().find_map(|n| there.iter().find(|t| t.name == *n && is_by(&t.url, makers))) }
 
-fn by_table(r: Row, locals: &[Local]) -> Answer {
-    if let Some(l) = r.packages.iter().find_map(|p| locals.iter().find(|l| l.name == p[0])) { return Answer::Have { title: Some(r.title), name: l.name.clone(), version: l.version.clone() }; }
+fn by_table(mut r: Row, locals: &[Local]) -> Answer {
+    if let Some(l) = r.packages.iter().find_map(|p| locals.iter().find(|l| l.name == p[0])) {
+        if pacman::is_whole(&l.name) { return Answer::Have { title: Some(r.title), name: l.name.clone(), version: l.version.clone() }; }
+        // The same one again, not another it can't be together with.
+        r.packages.retain(|p| p[0] == l.name);
+    }
     let names: Vec<String> = r.packages.iter().flatten().cloned().collect();
     let there = pacman::there(&names);
     let at = |n: &String| there.iter().find(|t| t.name == *n);
     if let Some(t) = r.packages.iter().find_map(|p| p.iter().map(at).collect::<Option<Vec<_>>>()) { return from_repo(Some(&r), &t, locals); }
     if r.hosts.is_empty() { return Answer::None; }
     let far: Vec<String> = names.iter().filter(|n| at(n).is_none()).cloned().collect();
-    let (mut down, mut lacks) = (false, false);
+    let (mut down, mut up, mut lacks) = (false, false, false);
     for place in [Place::Vaur, Place::Aur] {
-        let l = match aur::ask(place, &far) { Ok(l) => l, Err(_) => { down = true; continue; } };
+        let l = match aur::ask(place, &far) { Ok(l) => l, Err(m) => { down = true; up |= m != Miss::Down; continue; } };
+        up = true;
         for p in &r.packages {
             match recipes(place, p, &l, &there, &Allowed::Row(&r)) {
                 Ok(Some((v, near))) => match to_build(Some(&r), &p[0], v, near, &[], locals) { Some(o) => return o, None => lacks = true },
@@ -84,7 +105,7 @@ fn by_table(r: Row, locals: &[Local]) -> Answer {
         // What the repositories don't have is missing for the original as well.
         if lacks { return Answer::None; }
     }
-    if down { Answer::Offline } else { Answer::None }
+    if !down { Answer::None } else if up { Answer::Server } else { Answer::Offline }
 }
 /// What to build for these packages, and which of them a repository has.
 type Parts = (Vec<Recipe>, Vec<String>);
@@ -103,7 +124,7 @@ fn recipes(place: Place, p: &[String], l: &[Listed], there: &[There], allowed: &
 
 fn from_repo(r: Option<&Row>, t: &[&There], locals: &[Local]) -> Answer {
     let targets: Vec<String> = t.iter().map(|t| format!("{}/{}", t.repo, t.name)).collect();
-    let mut o = Offer { title: r.map(|r| r.title.clone()), name: t[0].name.clone(), version: t[0].version.clone(), from: t[0].repo.clone(), plan: Plan::default(), recipes: vec![], row: r.cloned(), makers: vec![], but: None, targets };
+    let mut o = Offer { title: r.map(|r| r.title.clone()), name: t[0].name.clone(), version: t[0].version.clone(), from: t[0].repo.clone(), plan: Plan::default(), recipes: vec![], row: r.cloned(), makers: vec![], near: vec![], but: None, again: locals.iter().any(|l| l.name == t[0].name), built: Arc::default(), targets };
     let asked: Vec<&str> = t.iter().map(|t| t.name.as_str()).collect();
     match pacman::plan(&o.targets, locals) { Ok(p) => { o.but = but(&p, &asked, locals); o.plan = p; } Err(e) => o.but = Some(e) }
     Answer::Offer(Box::new(o))
@@ -111,7 +132,7 @@ fn from_repo(r: Option<&Row>, t: &[&There], locals: &[Local]) -> Answer {
 /// What stands in the way of a plan.
 pub fn but(p: &Plan, asked: &[&str], locals: &[Local]) -> Option<Trouble> {
     if !p.conflicts.is_empty() { return Some(Trouble::Conflict(p.conflicts.clone())); }
-    (!pacman::updates(p, asked, locals).is_empty()).then_some(Trouble::Old)
+    (!p.old.is_empty() || !pacman::updates(p, asked, locals).is_empty()).then_some(Trouble::Old)
 }
 
 /// None if what it needs isn't in the repositories.
@@ -121,9 +142,9 @@ fn to_build(r: Option<&Row>, main: &str, recipes: Vec<Recipe>, near: Vec<String>
     needs.push("base-devel".into());
     let mut needs = pacman::missing(&needs, locals);
     needs.retain(|d| !new.iter().any(|n| crate::versions::fits(&n.name, &n.version, &n.provides, d)));
-    needs.extend(near);
+    needs.extend(near.iter().cloned());
     let first = recipes.iter().find(|r| r.names.iter().any(|n| n == main))?;
-    let mut o = Offer { title: r.map(|r| r.title.clone()), name: main.into(), version: first.info.version.clone(), from: first.place.name().into(), targets: vec![], plan: Plan::default(), recipes: vec![], row: r.cloned(), makers: makers.to_vec(), but: None };
+    let mut o = Offer { title: r.map(|r| r.title.clone()), name: main.into(), version: first.info.version.clone(), from: first.place.name().into(), targets: vec![], plan: Plan::default(), recipes: vec![], row: r.cloned(), makers: makers.to_vec(), near: near.iter().filter_map(|n| Some(n.split_once('/')?.1.to_owned())).collect(), but: None, again: locals.iter().any(|l| l.name == main), built: Arc::default() };
     let hit = pacman::conflicts(&new, locals);
     if !hit.is_empty() { o.but = Some(Trouble::Conflict(hit)); }
     if !needs.is_empty() {

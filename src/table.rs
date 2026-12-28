@@ -16,7 +16,7 @@ fn rows(s: &str) -> impl Iterator<Item = Row> {
     let words = |s: Option<&str>, by: char| s.unwrap_or("").split(by).map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()).collect::<Vec<_>>();
     s.lines().filter(|l| l.contains('|') && !l.starts_with('#')).map(move |l| {
         let mut f = l.split('|');
-        Row { title: f.next().unwrap_or("").trim().into(), names: words(f.next(), ','), packages: words(f.next(), ',').iter().map(|p| words(Some(p), '+')).collect(), hosts: words(f.next(), ','), keepers: words(f.next(), ','), sums: words(f.next(), ',') }
+        Row { title: f.next().unwrap_or("").trim().into(), names: words(f.next(), ','), packages: words(f.next(), ',').iter().map(|p| p.split(" + ").map(|w| w.trim().to_owned()).collect()).collect(), hosts: words(f.next(), ','), keepers: words(f.next(), ','), sums: words(f.next(), ',') }
     })
 }
 #[cfg(test)]
@@ -55,5 +55,6 @@ mod tests {
         assert_eq!(find("code").unwrap().packages, [["visual-studio-code-bin"]]);
         assert_eq!(find("google-chrome"), None);
         assert_eq!(rows("a | b | c, d + e\n# x | y\n").next().unwrap().packages, [vec!["c"], vec!["d", "e"]]);
+        assert_eq!(rows("a | b | libc++ + e, notepad++\n").next().unwrap().packages, [vec!["libc++", "e"], vec!["notepad++"]]);
     }
 }

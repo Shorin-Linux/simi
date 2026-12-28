@@ -12,7 +12,7 @@ use bowu_core::ops::Progress;
 use bowu_core::process::{self, TempDir};
 
 use crate::makers;
-use crate::pacman::{Local, Trouble};
+use crate::pacman::{FULL, Local, Trouble};
 use crate::table::Row;
 use crate::web::{self, Json, Miss};
 
@@ -37,7 +37,7 @@ pub fn ask(place: Place, names: &[String]) -> Result<Vec<Listed>, Miss> {
     let q: Vec<String> = names.iter().filter(|n| crate::check::is_name(n)).map(|n| format!("arg[]={}", bowu_core::escape(n.as_bytes()).replace('+', "%2B"))).collect();
     if q.is_empty() { return Ok(vec![]); }
     let b = web::get(&format!("{}/rpc/v5/info?{}", place.url(), q.join("&")), SMALL, 15)?;
-    listed(&String::from_utf8_lossy(&b)).ok_or(Miss::Down)
+    listed(&String::from_utf8_lossy(&b)).ok_or(Miss::Server)
 }
 fn listed(s: &str) -> Option<Vec<Listed>> {
     let j = Json::read(s)?;
@@ -73,7 +73,7 @@ impl Info {
         [key.to_owned(), format!("{key}{}", Self::arch())].iter().flat_map(|k| e.and_then(|e| e.1.get(k)).or_else(|| self.all.get(k)).cloned().unwrap_or_default()).collect()
     }
     fn fits_here(&self, name: &str) -> bool { self.each.iter().any(|e| e.0 == name) && self.of(name, "arch").iter().any(|a| a == "any" || a == crate::pacman::machine()) }
-    pub fn as_local(&self, name: &str) -> Local { Local { name: name.into(), version: self.version.clone(), url: String::new(), conflicts: self.of(name, "conflicts"), provides: self.of(name, "provides") } }
+    pub fn as_local(&self, name: &str) -> Local { Local { name: name.into(), version: self.version.clone(), conflicts: self.of(name, "conflicts"), provides: self.of(name, "provides"), ..Default::default() } }
     /// What has to be there to build and run these.
     pub fn needs(&self, names: &[String]) -> Vec<String> {
         let mut v: Vec<String> = names.iter().flat_map(|n| self.of(n, "depends")).collect();
@@ -177,7 +177,7 @@ impl Recipe {
         for (n, b) in &self.files { fs::write(d.join("recipe").join(n), b)?; }
         fs::write(d.join("pacman.conf"), "[options]\nArchitecture = auto\n")?;
         // Packed quickly, as it's unpacked again right away.
-        fs::write(d.join("makepkg.conf"), "source /etc/makepkg.conf\nunset SRCPKGDEST LOGDEST GPGKEY\nexport PKGDEST=/build/to SRCDEST=/build/from BUILDDIR=/build/work PACKAGER='simi <simi@localhost>'\nMAKEFLAGS=${MAKEFLAGS:--j$(nproc)}\nPKGEXT=.pkg.tar.zst\nCOMPRESSZST=(zstd -c -q -T0 -1 -)\nBUILDENV=(!distcc !color !ccache !check !sign)\nOPTIONS+=(!debug)\n")
+        fs::write(d.join("makepkg.conf"), "source /etc/makepkg.conf\nunset SRCPKGDEST LOGDEST GPGKEY\nexport PKGDEST=/build/to SRCDEST=/build/from BUILDDIR=/build/work PACKAGER='simi <simi@localhost>'\nMAKEFLAGS=${MAKEFLAGS:--j$(nproc)}\nCARCH=MACHINE\nPKGEXT=.pkg.tar.zst\nCOMPRESSZST=(zstd -c -q -T0 -1 -)\nBUILDENV=(!distcc !color !ccache !check !sign)\nOPTIONS+=(!debug)\n".replace("MACHINE", crate::pacman::machine()))
     }
 }
 
@@ -260,7 +260,7 @@ pub fn build(r: &Recipe, allowed: &Allowed, p: &Progress, tell: &(dyn Fn(Step) +
         // The server's own no.
         if !ok && !stopped() && out.contains("(22)") { (ok, out) = get(!asks)?; }
         if stopped() { return Err(other(&"")); }
-        if !ok { log(&out); return Err(if out.contains("(23)") || out.contains("No space") { Trouble::Space } else { Trouble::Offline }); }
+        if !ok { log(&out); return Err(if out.contains("(23)") || FULL.iter().any(|s| out.contains(s)) { Trouble::Space } else { match web::failed(&out) { Miss::Gone => Trouble::Gone, Miss::Server => Trouble::Server, Miss::Down => Trouble::Offline } }); }
         whole.lock().unwrap().0 += to.metadata().map_or(0, |m| m.len());
         fs::remove_file(&head).ok();
     }
@@ -268,7 +268,7 @@ pub fn build(r: &Recipe, allowed: &Allowed, p: &Progress, tell: &(dyn Fn(Step) +
     let run = process::run(jail(d).args(["--", "makepkg", "--config", "/build/makepkg.conf", "--nodeps", "--noconfirm", "--nocheck", "--skippgpcheck", "--noprogressbar"]), "", p, |_| {}, log);
     let (ok, out) = run.map_err(|e| other(&e))?;
     if stopped() { return Err(other(&"")); }
-    if !ok { return Err(if out.contains("No space left") || out.contains("Disk quota") { Trouble::Space } else { Trouble::Other(String::new()) }); }
+    if !ok { return Err(if FULL.iter().any(|s| out.contains(s)) { Trouble::Space } else if out.contains("did not pass the validity check") { /* What's there now is another version. */ Trouble::Gone } else { Trouble::Other(String::new()) }); }
     let mut made = vec![];
     for f in fs::read_dir(d.join("to")).map_err(|e| other(&e))?.flatten().map(|e| e.path()) {
         let file = fs::File::open(&f).map_err(|e| other(&e))?;
@@ -281,7 +281,8 @@ pub fn build(r: &Recipe, allowed: &Allowed, p: &Progress, tell: &(dyn Fn(Step) +
         made.push(Built { file: f, name: facts.name.clone(), version: facts.version.clone() });
     }
     if made.len() != r.names.len() { return Err(Trouble::Other(String::new())); }
-    fs::remove_dir_all(d.join("work")).ok();
+    // It may be kept for a while.
+    for n in ["work", "from"] { fs::remove_dir_all(d.join(n)).ok(); }
     Ok((room, made))
 }
 fn script(d: &Path, f: &Path) -> Option<Vec<u8>> {

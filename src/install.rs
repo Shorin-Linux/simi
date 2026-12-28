@@ -12,9 +12,9 @@ use std::time::Instant;
 use bowu_core::ops::Progress;
 
 use crate::aur;
-use crate::check::Item;
-use crate::find::Offer;
-use crate::pacman::{Plan, Trouble, trouble};
+use crate::check::{self, Item, Lock};
+use crate::find::{self, Offer};
+use crate::pacman::{self, Plan, Trouble, trouble};
 
 const PKEXEC: &str = "/usr/bin/pkexec";
 fn helper() -> String { std::env::var("SIMI_ROOT").ok().filter(|_| cfg!(debug_assertions)).unwrap_or_else(|| "/usr/lib/simi/simi-root".into()) }
@@ -34,14 +34,14 @@ pub struct Shown { pub file: File, pub stamp: Stamp, pub sum: String, pub name: 
 pub enum Job { File(Shown, Plan), Offer(Box<Offer>) }
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Why { Pacman(Trouble), /** Nobody asks for the password. */ NoAgent, /** The file isn't what was shown any more, or the repositories aren't. */ Changed, Build }
+pub enum Why { Pacman(Trouble), /** While downloading: the servers have newer versions by now. */ Late, /** Nobody asks for the password. */ NoAgent, /** The file isn't what was shown any more, or the repositories aren't. */ Changed, Build }
 #[derive(Clone, PartialEq, Debug)]
-pub enum Doing { /** Done, of all if known, and bytes a second. */ Load(u64, Option<u64>, u64), Build, Install }
+pub enum Doing { Prepare, /** Somebody else is installing something. */ Wait, /** Done, of all if known, and bytes a second. */ Load(u64, Option<u64>, u64), Build, Install, /** Removes what was only needed for building. */ Clean }
 #[derive(Clone, PartialEq, Debug)]
 pub enum News {
     /** The password was right. */ Begun,
     /** What it's at, how much of everything is done, and whether it can still be stopped. */ Now(Doing, f32, bool),
-    Done(String), /** No password, or stopped: as if nothing had been asked. */ Back, Failed(Why),
+    /** The version, and whether a script of its or of the system's failed. */ Done(String, bool), /** No password, or stopped: as if nothing had been asked. */ Back, Failed(Why),
 }
 
 /// How the window stops it.
@@ -58,23 +58,42 @@ impl Stop {
     fn is_on(&self) -> bool { self.now.cancel.load(Relaxed) }
 }
 
-/// Of the last time only.
-pub fn log_file() -> PathBuf {
-    let d = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| bowu_core::home().join(".local/state"));
-    d.join("simi/install.log")
+fn logs() -> PathBuf { std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| bowu_core::home().join(".local/state")).join("simi") }
+/// Of the last time only. It stays locked for as long as this window's there, and another one takes the next name.
+static LOG: Mutex<Option<(File, PathBuf)>> = Mutex::new(None);
+pub fn log_file() -> PathBuf { LOG.lock().ok().and_then(|l| l.as_ref().map(|l| l.1.clone())).unwrap_or_else(|| logs().join("install.log")) }
+fn free_log(d: &std::path::Path) -> Option<(File, PathBuf)> {
+    fs::create_dir_all(d).ok()?;
+    let mut own = None;
+    for n in 1..=9 {
+        let p = d.join(if n == 1 { "install.log".into() } else { format!("install-{n}.log") });
+        if own.is_some() && !p.exists() { continue; }
+        let Ok(f) = File::options().append(true).create(true).open(&p) else { continue };
+        if matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)) { continue; }
+        if own.is_none() { own = Some((f, p)); } else { fs::remove_file(&p).ok(); }
+    }
+    own
 }
-struct Log(Mutex<Option<File>>);
+struct Log;
 impl Log {
-    fn new() -> Self { let p = log_file(); p.parent().map(fs::create_dir_all); fs::remove_file(&p).ok(); Log(Mutex::new(File::create(p).ok())) }
-    fn add(&self, l: &str) { if let Ok(mut f) = self.0.lock() && let Some(f) = &mut *f { writeln!(f, "{l}").ok(); } }
+    fn new() -> Self {
+        let mut l = LOG.lock().unwrap();
+        if l.is_none() { *l = free_log(&logs()); }
+        if let Some((f, _)) = &*l { f.set_len(0).ok(); }
+        Log
+    }
+    fn add(&self, l: &str) { if let Ok(mut f) = LOG.lock() && let Some((f, _)) = &mut *f { writeln!(f, "{l}").ok(); } }
 }
 
-pub fn start(job: Job, stop: Arc<Stop>, tell: impl Fn(News) + Send + Sync + 'static) -> std::thread::JoinHandle<()> {
+/// `left`: the user wants to go on although the last time was cut off. What comes of it is also what the thread returns, for when the window's gone.
+pub fn start(job: Job, left: bool, stop: Arc<Stop>, tell: impl Fn(News) + Send + Sync + 'static) -> std::thread::JoinHandle<News> {
     std::thread::spawn(move || {
         let log = Log::new();
-        let r = run(&job, &stop, &log, &tell);
+        let r = run(&job, left, &stop, &log, &tell);
         *stop.to.lock().unwrap() = None;
-        tell(match r { Ok(v) => News::Done(v), Err(_) if stop.is_on() => News::Back, Err(End::Back) => News::Back, Err(End::Why(w)) => { log.add(&format!("==> {w:?}")); News::Failed(w) } });
+        let n = match r { Ok((v, bad)) => News::Done(v, bad), Err(End::Back) => News::Back, Err(End::Why(w)) => { log.add(&format!("==> {w:?}")); News::Failed(w) } };
+        tell(n.clone());
+        n
     })
 }
 
@@ -85,49 +104,62 @@ type R<T> = Result<T, End>;
 type Span = (f32, f32);
 fn along((a, b): Span, k: f32) -> f32 { a + (b - a) * k.clamp(0.0, 1.0) }
 
-fn run(job: &Job, stop: &Stop, log: &Log, tell: &(dyn Fn(News) + Sync)) -> R<String> {
-    if std::path::Path::new("/var/lib/pacman/db.lck").exists() { return Err(Trouble::Locked.into()); }
-    let mut root = Root::new(stop, log, tell)?;
+fn run(job: &Job, left: bool, stop: &Stop, log: &Log, tell: &(dyn Fn(News) + Sync)) -> R<(String, bool)> {
+    match check::lock() { Lock::Busy => return Err(Trouble::Locked.into()), Lock::Left if !left => return Err(Trouble::Left.into()), _ => {} }
+    let mut root = Root::new(left, stop, log, tell)?;
     tell(News::Begun);
     match job {
         Job::File(s, plan) => {
             if stamp(&s.file) != Some(s.stamp) { return Err(End::Why(Why::Changed)); }
             let far = plan.items.iter().any(|i| i.repo != "local");
-            root.put(&[Sent { file: &s.file, size: s.stamp.2, sum: &s.sum, name: &s.name, version: &s.version }], &plan.items, if far { [(0.0, 0.1), (0.1, 0.7), (0.7, 1.0)] } else { [(0.0, 0.3), (0.3, 0.3), (0.3, 1.0)] })?;
-            Ok(s.version.clone())
+            let bad = root.put(&[Sent { file: &s.file, size: s.stamp.2, sum: &s.sum, name: &s.name, version: &s.version }], &plan.items, &[], if far { FAR } else { [(0.0, 0.3), (0.3, 0.3), (0.3, 1.0)] })?;
+            Ok((s.version.clone(), bad))
         }
-        Job::Offer(o) if o.recipes.is_empty() => { root.get(o, false, [(0.0, 0.75), (0.75, 1.0)])?; Ok(o.version.clone()) }
+        Job::Offer(o) if o.recipes.is_empty() => { let bad = root.get(o, false, [(0.0, 0.75), (0.75, 1.0)])?; Ok((o.version.clone(), bad)) }
         Job::Offer(o) => {
+            // What was built already, but couldn't be installed.
+            let mut built = o.built.lock().unwrap();
+            let kept = built.len() == o.recipes.len() && o.near.is_empty();
             let mut at = 0.02;
-            if !o.targets.is_empty() { root.get(o, true, [(0.02, 0.12), (0.12, 0.2)])?; at = 0.2; }
-            let (each, mut rooms, mut made) = ((0.85 - at) / o.recipes.len() as f32, vec![], vec![]);
-            for (i, r) in o.recipes.iter().enumerate() {
+            if !kept && !o.targets.is_empty() { root.get(o, true, [(0.02, 0.12), (0.12, 0.2)])?; at = 0.2; }
+            let each = (0.85 - at) / o.recipes.len() as f32;
+            for (i, r) in o.recipes.iter().enumerate().skip(built.len()) {
                 let at = at + each * i as f32;
                 let part = Mutex::new(at);
-                let (room, b) = aur::build(r, &o.allowed(), &stop.now, &|s| {
+                let b = aur::build(r, &o.allowed(), &stop.now, &|s| {
                     let mut p = part.lock().unwrap();
                     let d = match s { aur::Step::Load(n, all, v) => { *p = p.max(all.map_or(at, |a| along((at, at + each * 0.7), n as f32 / a.max(1) as f32))); Doing::Load(n, all, v) } aur::Step::Build => { *p = at + each * 0.75; Doing::Build } };
                     tell(News::Now(d, *p, true));
-                }, &|l| log.add(l)).map_err(|t| End::Why(match t { Trouble::Other(_) => Why::Build, t => Why::Pacman(t) }))?;
-                rooms.push(room);
-                made.extend(b);
+                }, &|l| log.add(l));
+                built.push(b.map_err(|t| if stop.is_on() { End::Back } else { End::Why(match t { Trouble::Other(_) => Why::Build, t => Why::Pacman(t) }) })?);
             }
+            let made: Vec<&aur::Built> = built.iter().flat_map(|b| &b.1).collect();
             let mut files = vec![];
             for b in &made { let f = File::open(&b.file).map_err(|_| End::Why(Why::Build))?; let (s, h) = (f.metadata().map_or(0, |m| m.len()), sum(&f).ok_or(End::Why(Why::Build))?); files.push((f, s, h, b)); }
-            let plan: Vec<Item> = made.iter().map(|b| Item { repo: "local".into(), name: b.name.clone(), version: b.version.clone() }).collect();
-            root.put(&files.iter().map(|(file, size, sum, b)| Sent { file, size: *size, sum, name: &b.name, version: &b.version }).collect::<Vec<_>>(), &plan, [(0.85, 0.9), (0.9, 0.9), (0.9, 1.0)])?;
-            Ok(made.iter().find(|b| b.name == o.name).map_or(o.version.clone(), |b| b.version.clone()))
+            let plan: Vec<Item> = if !kept { made.iter().map(|b| Item { repo: "local".into(), name: b.name.clone(), version: b.version.clone() }).collect() } else {
+                // What it runs with was removed again.
+                let l = pacman::locals();
+                let p = pacman::plan_files(&made.iter().map(|b| b.file.as_path()).collect::<Vec<_>>(), &l)?;
+                if let Some(t) = find::but(&p, &made.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), &l) { return Err(t.into()); }
+                p.items
+            };
+            let bad = root.put(&files.iter().map(|(file, size, sum, b)| Sent { file, size: *size, sum, name: &b.name, version: &b.version }).collect::<Vec<_>>(), &plan, &o.near, if kept { FAR } else { [(0.85, 0.9), (0.9, 0.9), (0.9, 1.0)] })?;
+            let version = made.iter().find(|b| b.name == o.name).map_or(o.version.clone(), |b| b.version.clone());
+            built.clear();
+            Ok((version, bad))
         }
     }
 }
 
+/// Of the bar: handing it over, downloading, writing.
+const FAR: [Span; 3] = [(0.0, 0.1), (0.1, 0.7), (0.7, 1.0)];
 fn line(i: &Item) -> String { format!("{} {} {}", i.repo, i.name, i.version) }
 struct Sent<'a> { file: &'a File, size: u64, sum: &'a str, name: &'a str, version: &'a str }
 /// The part that runs as root, for as long as this one needs it.
-struct Root<'a> { child: Child, from: BufReader<std::process::ChildStdout>, stop: &'a Stop, log: &'a Log, tell: &'a (dyn Fn(News) + Sync) }
+struct Root<'a> { child: Child, from: BufReader<std::process::ChildStdout>, /** The old lock may go. */ left: bool, /** There'll be something to remove at the end. */ cleans: bool, stop: &'a Stop, log: &'a Log, tell: &'a (dyn Fn(News) + Sync) }
 
 impl<'a> Root<'a> {
-    fn new(stop: &'a Stop, log: &'a Log, tell: &'a (dyn Fn(News) + Sync)) -> R<Self> {
+    fn new(left: bool, stop: &'a Stop, log: &'a Log, tell: &'a (dyn Fn(News) + Sync)) -> R<Self> {
         let other = |e: std::io::Error| End::Why(Why::Pacman(Trouble::Other(format!("pkexec：{e}"))));
         let mut c = Command::new(PKEXEC).args(["--disable-internal-agent", &helper()]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(other)?;
         stop.asking.store(c.id(), Relaxed);
@@ -151,18 +183,23 @@ impl<'a> Root<'a> {
         // Whatever it complains about later.
         std::thread::spawn(move || { let mut b = [0u8; 4096]; while err.read(&mut b).is_ok_and(|n| n > 0) {} });
         *stop.to.lock().unwrap() = to;
-        Ok(Root { child: c, from, stop, log, tell })
+        Ok(Root { child: c, from, left, cleans: false, stop, log, tell })
     }
 
-    fn get(&mut self, o: &Offer, aside: bool, spans: [Span; 2]) -> R<()> {
-        let mut s = String::from(if aside { "get aside\n" } else { "get\n" });
+    fn head(&self, kind: &str) -> String { format!("{kind}\n{}", if self.left { "left\n" } else { "" }) }
+    /// Whether a script failed.
+    fn get(&mut self, o: &Offer, aside: bool, spans: [Span; 2]) -> R<bool> {
+        self.cleans |= aside;
+        let mut s = self.head(if aside { "get aside" } else { "get" });
         for i in o.plan.items.iter().filter(|i| o.targets.contains(&format!("{}/{}", i.repo, i.name))) { s += &format!("want {}\n", line(i)); }
         for i in &o.plan.items { s += &format!("plan {}\n", line(i)); }
         self.send(&(s + "go\n"), &[], (0.0, 0.0))?;
         self.wait([spans[0], spans[1]], o.plan.items.len())
     }
-    fn put(&mut self, files: &[Sent], plan: &[Item], spans: [Span; 3]) -> R<()> {
-        let mut s = String::from("put\n");
+    /// `keep` was installed before for building, but stays.
+    fn put(&mut self, files: &[Sent], plan: &[Item], keep: &[String], spans: [Span; 3]) -> R<bool> {
+        let mut s = self.head("put");
+        for k in keep { s += &format!("keep {k}\n"); }
         for f in files { s += &format!("file {} {} {} {}\n", f.size, f.sum, f.name, f.version); }
         for i in plan { s += &format!("plan {}\n", line(i)); }
         self.send(&(s + "go\n"), files, spans[0])?;
@@ -188,28 +225,29 @@ impl<'a> Root<'a> {
                 if to.write_all(&b[..n]).is_err() { return Ok(()); }
                 at += n as u64;
                 done += n as u64;
-                if last.elapsed().as_millis() > 100 { last = Instant::now(); (self.tell)(News::Now(Doing::Install, along(span, done as f32 / all as f32), true)); }
+                if last.elapsed().as_millis() > 100 { last = Instant::now(); (self.tell)(News::Now(Doing::Prepare, along(span, done as f32 / all as f32), true)); }
             }
         }
         to.flush().ok();
         Ok(())
     }
 
-    /// Until the job's over. `n` packages are installed.
-    fn wait(&mut self, [load, write]: [Span; 2], n: usize) -> R<()> {
+    /// Until the job's over. `n` packages are installed. Whether a script failed.
+    fn wait(&mut self, [load, write]: [Span; 2], n: usize) -> R<bool> {
         let (mut said, mut l) = (String::new(), String::new());
-        let (mut last, mut now, mut part, mut speed, mut safe) = ((Instant::now(), 0u64), 0, load.0, 0u64, true);
+        let (mut last, mut now, mut part, mut speed, mut safe, mut loads) = ((Instant::now(), 0u64), 0, load.0, 0u64, true, false);
         loop {
             l.clear();
             if self.from.read_line(&mut l).unwrap_or(0) == 0 { return Err(Trouble::Other("simi-root".into()).into()); }
             let (k, v) = l.trim_end().split_once(' ').unwrap_or((l.trim_end(), ""));
             match k {
-                "done" => return Ok(()),
+                // pacman is content with either.
+                "done" => return if gaps(&said).iter().all(|n| pacman::is_whole(n)) { Ok(said.contains("command failed to execute correctly")) } else { Err(Trouble::Write.into()) },
                 "stopped" => return Err(End::Back),
                 "fail" => return Err(match v.split(' ').next().unwrap_or("") {
                     "changed" | "sum" => End::Why(Why::Changed),
-                    "space" => Trouble::Space.into(),
-                    _ => match trouble(&said) { Trouble::Other(s) if s.is_empty() => Trouble::Other(v.into()), t => t }.into(),
+                    "space" => Trouble::Space.into(), "locked" => Trouble::Locked.into(), "left" => Trouble::Left.into(),
+                    _ => match trouble(&said) { Trouble::Old if loads && safe => End::Why(Why::Late), Trouble::Other(s) if s.is_empty() => Trouble::Other(v.into()).into(), t => t.into() },
                 }),
                 "say" => {
                     let v = &crate::formats::clean(&v.replace("\u{1b}[?25h", ""));
@@ -223,22 +261,61 @@ impl<'a> Root<'a> {
                     (self.tell)(News::Now(Doing::Install, part, false));
                 }
                 "load" => {
+                    loads = true;
                     let Some((have, all)) = v.split_once(' ').and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?))) else { continue };
                     let t = last.0.elapsed().as_secs_f64();
                     if t > 0.4 { let v = (have.saturating_sub(last.1) as f64 / t) as u64; speed = if speed == 0 { v } else { (speed * 3 + v) / 4 }; last = (Instant::now(), have); }
                     part = part.max(along(load, have as f32 / all.max(1) as f32));
                     (self.tell)(News::Now(Doing::Load(have, Some(all), speed), part, true));
                 }
+                // Then it starts all over, and what it said before is of no use.
+                "wait" => { said.clear(); safe = true; (self.tell)(News::Now(Doing::Wait, part, true)); }
                 "write" => { safe = false; part = part.max(write.0); (self.tell)(News::Now(Doing::Install, part, false)); }
                 _ => {}
             }
         }
     }
 }
+/// The packages pacman warned about while it wrote them, which can be nothing or a missing file.
+fn gaps(said: &str) -> Vec<&str> {
+    let (mut now, mut v) = ("", vec![]);
+    for l in said.lines() {
+        if let Some((_, n)) = l.strip_suffix("...").and_then(|l| l.split_once("ing ")).filter(|x| !x.1.contains(' ')) { now = n; }
+        if l.contains("warning given when extracting") && !now.is_empty() && v.last() != Some(&now) { v.push(now); }
+    }
+    v
+}
 impl Drop for Root<'_> {
     fn drop(&mut self) {
-        // It ends once its input does.
+        // It ends once its input does, and removes what was only there for building.
         *self.stop.to.lock().unwrap() = None;
+        if self.cleans { (self.tell)(News::Now(Doing::Clean, 1.0, false)); }
+        let mut l = String::new();
+        while self.from.read_line(&mut l).is_ok_and(|n| n > 0) { if let Some(l) = l.strip_prefix("say ") { self.log.add(&crate::formats::clean(l)); } l.clear(); }
         self.child.wait().ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn what_wasnt_written() {
+        assert_eq!(gaps("installing a...\ninstalling b...\nwarning: warning given when extracting /usr/b (Can't create '/usr/b')\nwarning: warning given when extracting /usr/c (x)\nupgrading c...\n:: Running post-transaction hooks..."), ["b"]);
+        assert!(gaps("loading package files...\ninstalling a...\n").is_empty());
+    }
+    #[test]
+    fn a_log_for_each_window() {
+        let d = tempfile::tempdir().unwrap();
+        let name = |l: &Option<(File, PathBuf)>| l.as_ref().unwrap().1.file_name().unwrap().to_string_lossy().into_owned();
+        let a = free_log(d.path());
+        (&a.as_ref().unwrap().0).write_all(b"one\n").unwrap();
+        let b = free_log(d.path());
+        assert_eq!((name(&a), name(&b)), ("install.log".into(), "install-2.log".into()));
+        assert_eq!(fs::read_to_string(&a.as_ref().unwrap().1).unwrap(), "one\n");
+        drop((a, b));
+        // Only the last one's is kept.
+        assert_eq!(name(&free_log(d.path())), "install.log");
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
     }
 }
