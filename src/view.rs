@@ -77,7 +77,7 @@ pub fn needs(s: &App) -> Vec<String> {
 
 pub fn words(t: &Trouble) -> String {
     match t {
-        Trouble::Old => "请先更新系统".into(), Trouble::Aged => "此软件包版本过旧".into(), Trouble::Breaks(v) => format!("安装后 {} 将无法使用", v.join("、")), Trouble::Broken => "安装包已损坏".into(), Trouble::Needs(n) => format!("缺少依赖 {}", crate::versions::wish(n).0), Trouble::Conflict(v) if v.is_empty() => "与已安装的软件冲突".into(), Trouble::Conflict(v) => format!("与已安装的 {} 冲突", v.join("、")),
+        Trouble::Old => "请先更新系统".into(), Trouble::Aged => "此软件包版本过旧".into(), Trouble::Breaks(v) => format!("安装后 {} 将无法使用", v.join("、")), Trouble::Broken => "安装包已损坏".into(), Trouble::Needs(n) => format!("缺少依赖 {}", crate::versions::wish(n).0), Trouble::Conflict(v) if v.is_empty() => "与已安装的软件冲突".into(), Trouble::Conflict(v) => format!("与 {} 冲突，请先卸载", v.join("、")),
         Trouble::Offline => "网络连接失败".into(), Trouble::Server => "无法连接软件包服务器".into(), Trouble::Gone => "下载失败，软件包可能已过期".into(), Trouble::Locked => "正在进行另一项安装，请稍后再试".into(), Trouble::Left => "上次安装意外中断".into(), Trouble::Space => "磁盘空间不足".into(), Trouble::Files(None) => "与其他软件的文件冲突".into(), Trouble::Files(Some(p)) => format!("文件已存在：{p}"), Trouble::Write => "写入文件失败".into(), Trouble::Other(s) => format!("pacman：{s}"),
     }
 }
@@ -316,13 +316,13 @@ pub mod tests {
         let v = [0.5, 0.5, 0.5, 1.0];
         let theme = Theme { airy: true, chrome: v, view: v, text: v, accent: v, accent_text: v, menu: v, border: v, selected: v, icon_theme: "none".into(), font: "Noto Sans CJK SC".into(), font_size: font };
         let mut s = App::new(theme, crate::drawing("--pictures", |_| {}), bowu_ui::window::Waker::idle(), format!("/x/{}.rpm", "a-very-long-name-".repeat(9)).into(), { let (a, b) = mpsc::channel(); (b, a) }, None, Arc::default(), std::time::Instant::now());
-        s.facts = Some(Facts { kind: Kind::Arch, name: "a-very-long-name-".repeat(6), version: "1:2.3.4-5".into(), arch: "x86_64".into(), about: "说明很长".repeat(30), url: String::new(), by: vec![], size: 5 << 30, depends: vec![], conflicts: vec![], provides: vec![], script: "post_install() {\n  true\n}\n".repeat(40) });
+        s.facts = Some(Facts { kind: Kind::Arch, name: "a-very-long-name-".repeat(6), marks: vec![], version: "1:2.3.4-5".into(), arch: "x86_64".into(), about: "说明很长".repeat(30), url: String::new(), by: vec![], size: 5 << 30, depends: vec![], conflicts: vec![], provides: vec![], script: "post_install() {\n  true\n}\n".repeat(40) });
         s.needs = (0..40).map(|i| format!("lib-number-{i}")).collect();
         s.sign = Some(Sign::By("Somebody With A Very Long Name Indeed, Who Signs Everything There Is".into()));
         s
     }
     pub fn pages() -> Vec<(&'static str, Page, Option<usize>)> {
-        let offer = |but: Option<Trouble>, needs: usize| Page::Match(Box::new(Offer { title: Some("很长的名字".repeat(12)), name: "a-very-long-name-".repeat(6), version: "1.2.3-4".into(), from: "archlinuxcn".into(), targets: vec![], plan: crate::pacman::Plan { items: (0..needs).map(|i| crate::check::Item { repo: "extra".into(), name: format!("lib-number-{i}"), version: "1".into() }).collect(), ..Default::default() }, recipes: vec![], row: None, makers: vec![], near: vec![], but, again: false, built: Arc::new(Mutex::new(vec![])) }));
+        let offer = |but: Option<Trouble>, needs: usize| Page::Match(Box::new(Offer { title: Some("很长的名字".repeat(12)), name: "a-very-long-name-".repeat(6), version: "1.2.3-4".into(), from: "extra".into(), targets: vec![], plan: crate::pacman::Plan { items: (0..needs).map(|i| crate::check::Item { repo: "extra".into(), name: format!("lib-number-{i}"), version: "1".into() }).collect(), ..Default::default() }, recipes: vec![], makers: vec![], near: vec![], but, again: false, built: Arc::new(Mutex::new(vec![])) }));
         let work = |doing, safe| Page::Work { doing: Some(doing), part: 0.5, safe };
         vec![
             ("reading", Page::Reading, None), ("ask", Page::Ask, None), ("a script", Page::Ask, Some(2)), ("needs", Page::Ask, Some(1)), ("search", Page::Search, None), ("match", offer(None, 0), None), ("match with more", offer(None, 30), None), ("but", offer(Some(Trouble::Breaks((0..9).map(|i| format!("program-{i}")).collect())), 0), None),

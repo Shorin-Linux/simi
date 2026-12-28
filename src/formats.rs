@@ -14,6 +14,8 @@ pub struct Facts {
     pub depends: Vec<String>, pub conflicts: Vec<String>, pub provides: Vec<String>,
     /// What runs as root when it's installed.
     pub script: String,
+    /// What tells it apart from others with its name, see the table.
+    pub marks: Vec<String>,
 }
 
 /// The most a description, a script and the like may have.
@@ -81,8 +83,8 @@ pub fn control(b: &[u8]) -> Option<Facts> {
     (!f.name.is_empty()).then_some(f)
 }
 
-/// An rpm's header, and where what follows it begins.
-pub fn rpm(f: &File, len: u64) -> Option<(Facts, u64)> {
+/// An rpm's header, its scripts, and where what follows it begins.
+pub fn rpm(f: &File, len: u64) -> Option<(Facts, String, u64)> {
     /// A header may have this much, which is more than those with a hundred thousand files need.
     const MOST: u64 = 64 << 20;
     let head = |at: u64| -> Option<(u32, u64, u64)> {
@@ -102,12 +104,13 @@ pub fn rpm(f: &File, len: u64) -> Option<(Facts, u64)> {
     f.read_exact_at(&mut b, at + 16).ok()?;
     let (index, store) = b.split_at(count as usize * 16);
     let mut o = Facts { kind: Kind::Rpm, ..Default::default() };
-    let mut release = String::new();
+    let (mut release, mut scripts) = (String::new(), String::new());
     for e in index.as_chunks::<16>().0 {
         let n = |i: usize| u32::from_be_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]);
         // One text, or the first of several.
         if !matches!(n(4), 6 | 8 | 9) { continue; }
         let Some(s) = store.get(n(8) as usize..) else { continue };
+        if matches!(n(0), 1023..=1026 | 1151 | 1152) && scripts.len() < SMALL { let s = &s[..s.len().min(SMALL)]; scripts += &String::from_utf8_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(s.len())]); scripts.push('\n'); continue; }
         let s = &s[..s.len().min(4096)];
         let v = clean(&String::from_utf8_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(s.len())]));
         match n(0) {
@@ -117,7 +120,7 @@ pub fn rpm(f: &File, len: u64) -> Option<(Facts, u64)> {
         }
     }
     if !release.is_empty() { o.version = format!("{}-{release}", o.version); }
-    (!o.name.is_empty()).then_some((o, at + 16 + n))
+    (!o.name.is_empty()).then_some((o, scripts, at + 16 + n))
 }
 
 /// What the menu shows for a program.
@@ -208,8 +211,11 @@ mod tests {
     fn reads_rpms() {
         let b = an_rpm(&[(1000, "google-chrome-stable"), (1001, "120.0"), (1002, "1"), (1011, "Google LLC"), (1020, "https://chrome.google.com/"), (1022, "x86_64")]);
         let (f, n) = file(&b);
-        let (o, at) = rpm(&f, n).unwrap();
+        let (o, _, at) = rpm(&f, n).unwrap();
         assert_eq!((o.name.as_str(), o.version.as_str(), o.by.join(""), at), ("google-chrome-stable", "120.0-1", "Google LLC".into(), n));
+        // Its scripts tell programs of one name apart.
+        let (f, n) = file(&an_rpm(&[(1000, "wps-office"), (1001, "12"), (1023, "productName=\"WPS365\""), (1022, "x86_64"), (1026, "end")]));
+        assert_eq!(rpm(&f, n).unwrap().1, "productName=\"WPS365\"\nend\n");
     }
     #[test]
     fn hostile_rpms() {

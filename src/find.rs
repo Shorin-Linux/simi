@@ -2,9 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use bowu_core::process::TempDir;
-
-use crate::aur::{self, Allowed, Built, Listed, Place, Recipe};
+use crate::aur::{self, Allowed, Listed, Place, Recipe};
 use crate::formats::Facts;
 use crate::makers::{maker, maker_by};
 use crate::pacman::{self, Local, Plan, There, Trouble};
@@ -17,16 +15,18 @@ pub struct Offer {
     pub name: String, pub version: String, /** The repository's name, VAUR or AUR. */ pub from: String,
     /** What to ask the repositories for, each `repo/name`: the program itself, or what building it takes. */ pub targets: Vec<String>,
     /** What pacman makes of that. */ pub plan: Plan,
-    /** To build. */ pub recipes: Vec<Recipe>, pub row: Option<Row>, pub makers: Vec<String>,
+    /** To build. */ pub recipes: Vec<Recipe>, pub makers: Vec<String>,
     /** Of the program's own packages, those a repository has. Building the others comes first. */ pub near: Vec<String>,
     /** Why it can't be installed, although it's the right one. */ pub but: Option<Trouble>, /** It's there, but not all of it. */ pub again: bool,
-    /** What has been built so far, one for each recipe, for when it can't be installed right away. */ pub built: Arc<Mutex<Vec<(TempDir, Vec<Built>)>>>,
+    /** What has been built so far, one for each recipe, for when it can't be installed right away. */ pub built: Arc<Mutex<Vec<aur::Room>>>,
 }
-impl Offer { pub fn allowed(&self) -> Allowed<'_> { match &self.row { Some(r) => Allowed::Row(r), None => Allowed::Makers(&self.makers) } }
+impl Offer {
     /// What comes with it: what it needs itself first, then the rest, also what's only there for building.
     pub fn brings(&self) -> Vec<String> {
-        let own: Vec<String> = self.recipes.iter().flat_map(|r| r.info.needs(&r.names)).map(|d| crate::versions::wish(&d).0.to_owned()).collect();
-        let mut v: Vec<String> = self.plan.items.iter().rev().map(|i| i.name.clone()).filter(|n| *n != self.name && !self.near.contains(n)).collect();
+        let own: Vec<String> = self.recipes.iter().rev().flat_map(|r| r.info.needs(&r.names)).map(|d| crate::versions::wish(&d).0.to_owned()).collect();
+        // Those no repository has are built as well.
+        let built = self.recipes.iter().rev().filter(|r| r.row.as_ref().is_some_and(|r| r.names.is_empty())).flat_map(|r| r.names.clone());
+        let mut v: Vec<String> = built.chain(self.plan.items.iter().rev().map(|i| i.name.clone())).filter(|n| *n != self.name && !self.near.contains(n)).collect();
         v.sort_by_key(|n| own.iter().position(|o| o == n).unwrap_or(own.len()));
         v
     }
@@ -39,12 +39,17 @@ pub enum Answer { Offer(Box<Offer>), /** It's installed. */ Have { title: Option
 pub struct Case { row: Option<Row>, makers: Vec<String>, names: Vec<String>, /** Installed already. */ pub local: Option<Local> }
 /// Quickly. The answer as well, if that's all it takes.
 pub fn begin(f: &Facts, locals: &[Local]) -> (Case, Option<Answer>) {
-    let row = table::find(&f.name);
+    let row = table::find(&f.name, &f.marks);
     let (makers, names) = if row.is_none() && crate::check::is_name(&f.name) { (makers(f), alike(&f.name)) } else { (vec![], vec![]) };
-    let local = match &row { Some(r) => r.packages.iter().find_map(|p| locals.iter().find(|l| l.name == p[0])), None => names.iter().find_map(|n| locals.iter().find(|l| l.name == *n && is_by(&l.url, &makers))) }.cloned();
+    let local = match &row { Some(r) => r.packages.iter().find_map(|p| locals.iter().find(|l| l.name == p[0])).or_else(|| another(f, locals)), None => names.iter().find_map(|n| locals.iter().find(|l| l.name == *n && is_by(&l.url, &makers))) }.cloned();
     let c = Case { row, makers, names, local };
     let a = match &c.local { Some(l) => pacman::is_whole(&l.name).then(|| c.have(l)), None => (c.row.is_none() && c.makers.is_empty()).then_some(Answer::None) };
     (c, a)
+}
+/// The same program from a package that isn't in the table: it goes by the deb's name, and nothing says that it's something else.
+fn another<'a>(f: &Facts, locals: &'a [Local]) -> Option<&'a Local> {
+    let (by, name) = (makers(f), f.name.to_ascii_lowercase());
+    locals.iter().find(|l| (l.name == name || l.provides.iter().any(|p| crate::versions::wish(p).0 == name)) && !table::has(&l.name) && (by.is_empty() || is_by(&l.url, &by)))
 }
 impl Case {
     fn have(&self, l: &Local) -> Answer { Answer::Have { title: self.row.as_ref().map(|r| r.title.clone()), name: l.name.clone(), version: l.version.clone() } }
@@ -58,22 +63,19 @@ impl Case {
 
 /// Packages with the right name and address, but years older than what's downloaded.
 const AGED: [&str; 1] = ["utools"];
-/// Arch's own, which are as their makers want them, or changed by people who are trusted with everything else as well. What somebody else's was built from doesn't show.
-const OFFICIAL: [&str; 6] = ["core", "extra", "multilib", "core-testing", "extra-testing", "multilib-testing"];
 
 fn by_name(names: &[String], makers: &[String], locals: &[Local]) -> Answer {
     let names: Vec<String> = names.iter().filter(|n| !AGED.contains(&n.as_str())).cloned().collect();
     let names = names.as_slice();
     if names.is_empty() { return Answer::None; }
-    let there: Vec<There> = pacman::there(names).into_iter().filter(|t| OFFICIAL.contains(&t.repo.as_str())).collect();
-    if let Some(t) = same(names, makers, &there) { return from_repo(None, &[t], locals); }
+    if let Some(t) = same(names, makers, &pacman::there(names)) { return from_repo(None, &[t], locals); }
     // Whether it's only that one: the AUR would answer then.
     let nobody = |m| if m == Miss::Down && aur::ask(Place::Aur, &names[..1]) == Err(Miss::Down) { Answer::Offline } else { Answer::Server };
     let l = match aur::ask(Place::Vaur, names) { Ok(l) => l, Err(m) => return nobody(m) };
     for n in names {
         let Some(l) = l.iter().find(|l| l.name == *n && is_by(&l.url, makers)) else { continue };
         match aur::fetch(Place::Vaur, l, vec![n.clone()], &Allowed::Makers(makers)) {
-            Ok(Some(r)) => if let Some(o) = to_build(None, n, vec![r], vec![], makers, locals) { return o; },
+            Ok(Some(r)) => match to_build(None, n, vec![r], vec![], makers, locals) { Ok(Some(o)) => return o, Ok(None) => {} Err(m) => return nobody(m) },
             Ok(None) => {}
             Err(m) => return nobody(m),
         }
@@ -119,7 +121,7 @@ fn by_table(mut r: Row, locals: &[Local]) -> Answer {
         up = true;
         for p in &r.packages {
             match recipes(place, p, &l, &there, &Allowed::Row(&r)) {
-                Ok(Some((v, near))) => match to_build(Some(&r), &p[0], v, near, &[], locals) { Some(o) => return o, None => lacks = true },
+                Ok(Some((v, near))) => match to_build(Some(&r), &p[0], v, near, &[], locals) { Ok(Some(o)) => return o, Ok(None) => lacks = true, Err(_) => down = true },
                 Ok(None) => {}
                 Err(_) => down = true,
             }
@@ -146,43 +148,68 @@ fn recipes(place: Place, p: &[String], l: &[Listed], there: &[There], allowed: &
 
 fn from_repo(r: Option<&Row>, t: &[&There], locals: &[Local]) -> Answer {
     let targets: Vec<String> = t.iter().map(|t| format!("{}/{}", t.repo, t.name)).collect();
-    let mut o = Offer { title: r.map(|r| r.title.clone()), name: t[0].name.clone(), version: t[0].version.clone(), from: t[0].repo.clone(), plan: Plan::default(), recipes: vec![], row: r.cloned(), makers: vec![], near: vec![], but: None, again: locals.iter().any(|l| l.name == t[0].name), built: Arc::default(), targets };
+    let mut o = Offer { title: r.map(|r| r.title.clone()), name: t[0].name.clone(), version: t[0].version.clone(), from: t[0].repo.clone(), plan: Plan::default(), recipes: vec![], makers: vec![], near: vec![], but: None, again: locals.iter().any(|l| l.name == t[0].name), built: Arc::default(), targets };
     let asked: Vec<&str> = t.iter().map(|t| t.name.as_str()).collect();
     match pacman::plan(&o.targets, locals) { Ok(p) => { o.but = but(&p, &asked, locals); o.plan = p; } Err(e) => o.but = Some(e) }
     Answer::Offer(Box::new(o))
 }
-/// One of Arch's own packages.
+/// A package from a repository.
 pub fn tool(name: &str) -> Answer {
     let there = pacman::there(&[name.to_owned()]);
-    there.iter().find(|t| t.name == name && OFFICIAL.contains(&t.repo.as_str())).map_or(Answer::None, |t| from_repo(None, &[t], &pacman::locals()))
+    there.iter().find(|t| t.name == name).map_or(Answer::None, |t| from_repo(None, &[t], &pacman::locals()))
 }
 /// What stands in the way of a plan.
 pub fn but(p: &Plan, asked: &[&str], locals: &[Local]) -> Option<Trouble> {
-    if !p.conflicts.is_empty() { return Some(Trouble::Conflict(p.conflicts.clone())); }
+    if !p.conflicts.is_empty() { return Some(against(p.conflicts.clone(), locals)); }
     (!p.old.is_empty() || !pacman::updates(p, asked, locals).is_empty()).then_some(Trouble::Old)
 }
 
-/// None if what it needs isn't in the repositories.
-fn to_build(r: Option<&Row>, main: &str, recipes: Vec<Recipe>, near: Vec<String>, makers: &[String], locals: &[Local]) -> Option<Answer> {
-    let new: Vec<Local> = recipes.iter().flat_map(|r| r.names.iter().map(|n| r.info.as_local(n))).collect();
-    let mut needs: Vec<String> = recipes.iter().flat_map(|r| r.info.needs(&r.names)).collect();
-    needs.push("base-devel".into());
-    let mut needs = pacman::missing(&needs, locals);
-    needs.retain(|d| !new.iter().any(|n| crate::versions::fits(&n.name, &n.version, &n.provides, d)));
-    needs.extend(near.iter().cloned());
-    let first = recipes.iter().find(|r| r.names.iter().any(|n| n == main))?;
-    let mut o = Offer { title: r.map(|r| r.title.clone()), name: main.into(), version: first.info.version.clone(), from: first.place.name().into(), targets: vec![], plan: Plan::default(), recipes: vec![], row: r.cloned(), makers: makers.to_vec(), near: near.iter().filter_map(|n| Some(n.split_once('/')?.1.to_owned())).collect(), but: None, again: locals.iter().any(|l| l.name == main), built: Arc::default() };
+/// These are in the way, and with them what was installed as one with them: its files are as well.
+pub fn against(mut hit: Vec<String>, locals: &[Local]) -> Trouble {
+    for n in hit.clone() { for g in table::group(&n) { if !hit.contains(&g) && locals.iter().any(|l| l.name == g) { hit.push(g); } } }
+    Trouble::Conflict(hit)
+}
+
+/// What something needs that no repository has, if the table knows where it's from.
+fn need(d: &str, have: &[Recipe]) -> Result<Option<Recipe>, Miss> {
+    let Some(r) = table::need(crate::versions::wish(d).0) else { return Ok(None) };
+    let mut miss = None;
+    for place in [Place::Vaur, Place::Aur] {
+        match aur::ask(place, &r.packages[0]).and_then(|l| recipes(place, &r.packages[0], &l, &[], &Allowed::Row(&r))) {
+            // There already, and still it isn't what's needed.
+            Ok(Some((v, _))) => return Ok(v.into_iter().next().filter(|n| !have.iter().any(|h| h.names == n.names))),
+            Ok(None) => {}
+            Err(m) => miss = Some(m),
+        }
+    }
+    miss.map_or(Ok(None), Err)
+}
+/// None if what it needs isn't anywhere.
+fn to_build(r: Option<&Row>, main: &str, mut recipes: Vec<Recipe>, near: Vec<String>, makers: &[String], locals: &[Local]) -> Result<Option<Answer>, Miss> {
+    let (new, needs, plan) = loop {
+        let new: Vec<Local> = recipes.iter().flat_map(|r| r.names.iter().map(|n| r.info.as_local(n))).collect();
+        let mut needs: Vec<String> = recipes.iter().flat_map(|r| r.info.needs(&r.names)).collect();
+        needs.push("base-devel".into());
+        let mut needs = pacman::missing(&needs, locals);
+        needs.retain(|d| !new.iter().any(|n| crate::versions::fits(&n.name, &n.version, &n.provides, d)));
+        needs.extend(near.iter().cloned());
+        let plan = if needs.is_empty() { Ok(Plan::default()) } else { pacman::plan(&needs, locals) };
+        let Err(Trouble::Needs(n)) = &plan else { break (new, needs, plan) };
+        match need(n, &recipes)? { Some(r) => recipes.push(r), None => { if cfg!(test) { println!("  {main}: 软件源里没有 {n}"); } return Ok(None); } }
+    };
+    let Some(recipes) = aur::in_order(recipes) else { return Ok(None) };
+    let Some(first) = recipes.iter().find(|r| r.names.iter().any(|n| n == main)) else { return Ok(None) };
+    let mut o = Offer { title: r.map(|r| r.title.clone()), name: main.into(), version: first.info.version.clone(), from: first.place.name().into(), targets: vec![], plan: Plan::default(), recipes: vec![], makers: makers.to_vec(), near: near.iter().filter_map(|n| Some(n.split_once('/')?.1.to_owned())).collect(), but: None, again: locals.iter().any(|l| l.name == main), built: Arc::default() };
     let hit = pacman::conflicts(&new, locals);
-    if !hit.is_empty() { o.but = Some(Trouble::Conflict(hit)); }
+    if !hit.is_empty() { o.but = Some(against(hit, locals)); }
     if !needs.is_empty() {
-        match pacman::plan(&needs, locals) {
+        match plan {
             Ok(p) => { if o.but.is_none() { o.but = but(&p, &[], locals); } o.targets = p.items.iter().map(|i| format!("{}/{}", i.repo, i.name)).collect(); o.plan = p; }
-            Err(Trouble::Needs(n)) => { if cfg!(test) { println!("  {} {main}: 软件源里没有 {n}", first.place.name()); } return None; }
             Err(e) => o.but = Some(e),
         }
     }
     o.recipes = recipes;
-    Some(Answer::Offer(Box::new(o)))
+    Ok(Some(Answer::Offer(Box::new(o))))
 }
 
 #[cfg(test)]
@@ -220,13 +247,28 @@ mod tests {
         assert_eq!(matched(["obsidian-server", "https://obsidian.md", ""], &[["obsidian", "https://obsidian.md"]]), None);
     }
     #[test]
-    fn whose_packages() {
-        assert!(!OFFICIAL.contains(&"archlinuxcn"));
+    fn installed_in_another_way() {
+        let on = |name: &str, url: &str, provides: &[&str]| Local { name: name.into(), version: "1-1".into(), url: url.into(), provides: provides.iter().map(|p| p.to_string()).collect(), ..Default::default() };
+        let have = [on("wechat-appimage", "https://weixin.qq.com", &["wechat"]), on("typora-free", "https://typora.io/", &["typora=0.11"]), on("code", "https://github.com/microsoft/vscode", &["vscode"]), on("wps-office-cn", "https://linux.wps.cn", &["wps-office"]), on("wps-office-mime-cn", "https://linux.wps.cn", &[])];
+        let deb = |name: &str, url: &str, by: &str, marks: &[&str]| Facts { kind: Kind::Deb, name: name.into(), url: url.into(), by: vec![by.into()], marks: marks.iter().map(|m| m.to_string()).collect(), ..Default::default() };
+        let local = |f: Facts| begin(&f, &have).0.local.map(|l| l.name);
+        assert_eq!(local(deb("wechat", "", "WeChat Team <>", &[])).as_deref(), Some("wechat-appimage"));
+        assert_eq!(local(deb("typora", "https://typora.io", "", &[])).as_deref(), Some("typora-free"));
+        // That's another program with the same name, or by somebody else.
+        assert_eq!(local(deb("code", "https://code.visualstudio.com/", "", &[])), None);
+        assert_eq!(local(deb("wps-office", "", "", &["productName=\"WPS365\""])), None);
+        assert_eq!(local(deb("wps-office", "", "", &[])).as_deref(), Some("wps-office-cn"));
+        // What came with it has to go as well.
+        assert_eq!(against(vec!["wps-office-cn".into()], &have), Trouble::Conflict(vec!["wps-office-cn".into(), "wps-office-mime-cn".into()]));
+        assert_eq!(against(vec!["other".into()], &have), Trouble::Conflict(vec!["other".into()]));
+    }
+    #[test]
+    fn too_old() {
         assert!(matches!(by_name(&["utools".into()], &["u-tools.cn".into()], &[]), Answer::None));
     }
     #[test]
     fn traps_are_in_the_table() {
-        for (deb, first) in [("code", "visual-studio-code-bin"), ("wechat", "wechat-bin"), ("google-chrome-stable", "google-chrome"), ("bytedance-feishu-stable", "feishu-bin"), ("steam-launcher", "steam"), ("com.alibabainc.dingtalk", "dingtalk-bin")] { assert_eq!(table::find(deb).unwrap().packages[0][0], first, "{deb}"); }
+        for (deb, first) in [("code", "visual-studio-code-bin"), ("wechat", "wechat-bin"), ("google-chrome-stable", "google-chrome"), ("bytedance-feishu-stable", "feishu-bin"), ("steam-launcher", "steam"), ("com.alibabainc.dingtalk", "dingtalk-bin")] { assert_eq!(table::find(deb, &[]).unwrap().packages[0][0], first, "{deb}"); }
     }
     #[test]
     fn names_alike() {
@@ -236,21 +278,34 @@ mod tests {
         assert_eq!(alike("-bin")[0], "-bin");
     }
 
-    /// Every row as it is right now, `SIMI_ROWS` for only those with this in them. Says what doesn't work any more, which is no mistake of the program.
+    /// Every row as it is right now, `SIMI_ROWS` for only those with this in them, on a system that has nothing but Arch's own repositories. Says what doesn't work any more, which is no mistake of the program.
     #[test]
     #[ignore = "asks the servers and pacman"]
     fn table() {
+        let d = tempfile::tempdir().unwrap();
+        let conf = d.path().join("pacman.conf");
+        std::fs::write(&conf, "[options]\nArchitecture = auto\nSigLevel = Required DatabaseOptional\n[core]\nServer = https://localhost/\n[extra]\nServer = https://localhost/\n[multilib]\nServer = https://localhost/\n").unwrap();
+        let s = std::process::Command::new("/usr/bin/bwrap").args(["--die-with-parent", "--dev-bind", "/", "/", "--ro-bind"]).arg(conf).args(["/etc/pacman.conf", "--"]).arg(std::env::current_exe().unwrap()).args(["--exact", "find::tests::table_inside", "--ignored", "--nocapture"]).status().unwrap();
+        assert!(s.success());
+    }
+    #[test]
+    #[ignore = "only for the one above"]
+    fn table_inside() {
         let only = std::env::var("SIMI_ROWS").unwrap_or_default();
-        let rows: Vec<Row> = table::all().into_iter().filter(|r| only.is_empty() || format!("{r:?}").contains(&only)).collect();
+        let rows: Vec<Row> = table::all().into_iter().filter(|r| !r.names.is_empty()).filter(|r| only.is_empty() || format!("{r:?}").contains(&only)).collect();
         let own: Vec<&String> = rows.iter().flat_map(|r| r.packages.iter().flatten()).collect();
-        let locals: Vec<Local> = pacman::locals().into_iter().filter(|l| !own.contains(&&l.name)).collect();
+        // Nor what's here from anywhere else.
+        let o = std::process::Command::new("/usr/bin/pacman").arg("-Qqm").output().unwrap();
+        let foreign: Vec<&str> = std::str::from_utf8(&o.stdout).unwrap().lines().collect();
+        let locals: Vec<Local> = pacman::locals().into_iter().filter(|l| !own.contains(&&l.name) && !foreign.contains(&l.name.as_str())).collect();
+        println!("只有 core、extra、multilib，另有 {} 个软件包不算在内", foreign.len());
         let next = std::sync::atomic::AtomicUsize::new(0);
         let bad = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|s| for _ in 0..4 { s.spawn(|| while let Some(r) = rows.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
             let t = std::time::Instant::now();
             let a = by_table(r.clone(), &locals);
             let t = t.elapsed().as_secs_f32();
-            let said = match &a { Answer::Offer(o) => format!("{} {} {}{}", o.from, o.name, o.version, o.but.as_ref().map_or(String::new(), |b| format!("  但是 {b:?}"))), a => format!("{a:?}") };
+            let said = match &a { Answer::Offer(o) => format!("{} {} {}{}{}", o.from, o.name, o.version, if o.recipes.len() > 1 { format!("（依次构建 {}）", o.recipes.iter().map(|r| r.names.join("、")).collect::<Vec<_>>().join("，")) } else { String::new() }, o.but.as_ref().map_or(String::new(), |b| format!("  但是 {b:?}"))), a => format!("{a:?}") };
             // The way it goes when VAUR is down.
             let far: Vec<String> = r.packages.iter().flatten().cloned().collect();
             let there = pacman::there(&far);
@@ -266,26 +321,36 @@ mod tests {
     #[ignore = "asks the servers and pacman"]
     fn names() {
         for (n, url) in std::env::var("SIMI_NAMES").expect("SIMI_NAMES").split(',').filter_map(|p| p.split_once('=')) {
-            assert!(table::find(n).is_none(), "{n} 在表里");
+            assert!(table::find(n, &[]).is_none(), "{n} 在表里");
             let f = Facts { kind: Kind::Deb, name: n.into(), url: url.into(), ..Default::default() };
             let a = by_name(&alike(n), &makers(&f), &[]);
             println!("{n}: {}", match &a { Answer::Offer(o) => format!("{} {} {}{}", o.from, o.name, o.version, o.but.as_ref().map_or(String::new(), |b| format!("  但是 {b:?}"))), a => format!("{a:?}") });
         }
     }
-    /// Builds what isn't in a repository, for the rows with `SIMI_ROWS` in them, and installs nothing. What it takes to build has to be there.
+    /// Builds what isn't in a repository, for the rows with `SIMI_ROWS` in them, and installs nothing. What it takes to build has to be there: `SIMI_NEEDS` says what that is.
     #[test]
     #[ignore = "downloads and builds a lot"]
     fn builds() {
         let only = std::env::var("SIMI_ROWS").expect("SIMI_ROWS");
         let locals = pacman::locals();
         for r in table::all().into_iter().filter(|r| only.split(',').any(|o| r.title == o)) {
-            let t = std::time::Instant::now();
             let Answer::Offer(o) = by_table(r.clone(), &locals) else { println!("坏 {}: 没有", r.title); continue };
+            // What it takes to do that, for a container that has nothing.
+            if std::env::var_os("SIMI_NEEDS").is_some() { println!("要装 {}", o.plan.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" ")); continue; }
+            let mut done: Vec<aur::Room> = vec![];
             for x in &o.recipes {
                 let log = std::sync::Mutex::new(String::new());
-                match aur::build(x, &o.allowed(), &Default::default(), &|_| {}, &|l| { let mut s = log.lock().unwrap(); s.push_str(l); s.push('\n'); }) {
-                    Ok((_d, b)) => println!("好 {}: {} | {:.0} 秒", r.title, b.iter().map(|b| format!("{} {} {} MiB", b.name, b.version, b.file.metadata().map_or(0, |m| m.len() >> 20))).collect::<Vec<_>>().join("、"), t.elapsed().as_secs_f32()),
-                    Err(e) => { let l = log.into_inner().unwrap(); println!("坏 {}: {e:?}\n{}", r.title, l.lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")); }
+                let (t, load) = (std::time::Instant::now(), std::sync::Mutex::new(0.0));
+                let before: Vec<_> = o.recipes.iter().zip(&done).collect();
+                let b = aur::build(x, &x.allowed(&o.makers), &before, &Default::default(), &|s| if matches!(s, aur::Step::Build) { *load.lock().unwrap() = t.elapsed().as_secs_f32(); }, &|l| { let mut s = log.lock().unwrap(); s.push_str(l); s.push('\n'); });
+                match b {
+                    Ok(b) => {
+                        let load = *load.lock().unwrap();
+                        println!("好 {}: {} | 下载 {:.0} 秒，构建 {:.0} 秒", r.title, b.1.iter().map(|b| format!("{} {} {} MiB", b.name, b.version, b.file.metadata().map_or(0, |m| m.len() >> 20))).collect::<Vec<_>>().join("、"), load, t.elapsed().as_secs_f32() - load);
+                        if let Some(d) = std::env::var_os("SIMI_KEEP") { for b in &b.1 { std::fs::copy(&b.file, std::path::Path::new(&d).join(b.file.file_name().unwrap())).unwrap(); } }
+                        done.push(b);
+                    }
+                    Err(e) => { let l = log.into_inner().unwrap(); println!("坏 {}: {e:?}\n{}", r.title, l.lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")); break; }
                 }
             }
         }

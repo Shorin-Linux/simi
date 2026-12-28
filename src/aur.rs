@@ -80,7 +80,11 @@ impl Info {
         v.extend(self.tools());
         v
     }
-    fn tools(&self) -> Vec<String> { ["makedepends".to_owned(), format!("makedepends{}", Self::arch())].iter().filter_map(|k| self.all.get(k)).flatten().cloned().collect() }
+    fn tools(&self) -> Vec<String> {
+        let mut v: Vec<String> = ["makedepends".to_owned(), format!("makedepends{}", Self::arch())].iter().filter_map(|k| self.all.get(k)).flatten().cloned().collect();
+        if self.sources().iter().any(|s| s.0.contains(GIT)) && !v.iter().any(|t| t == "git") { v.push("git".into()); }
+        v
+    }
     /// Each source, and whether its contents are checked against a sum.
     fn sources(&self) -> Vec<(String, bool)> {
         let mut out = vec![];
@@ -105,19 +109,43 @@ fn is_file_name(s: &str) -> bool { !s.is_empty() && s.len() < 200 && !s.starts_w
 /// Where a recipe may get its files from.
 pub enum Allowed<'a> { /** These places. */ Row(&'a Row), /** Whoever made what was downloaded. */ Makers(&'a [String]) }
 
-/// The files to download and what they'll be called, and those that come with the recipe. Or which of them comes from elsewhere, or in a way that isn't checked.
-fn sources(i: &Info, allowed: &Allowed) -> Result<(Vec<(String, String)>, Vec<String>), String> {
+/// Something to download, and what it'll be called.
+#[derive(PartialEq, Debug)]
+struct Far { name: String, url: String, /** What of a project's repository, as git asks for it. */ at: Option<String> }
+const GIT: &str = "git+https://";
+/// A project as it was at one tag or commit: where it is, and how git asks for it and keeps it. Nothing that would be something else tomorrow.
+fn state(url: &str) -> Option<(String, String)> {
+    let (at, what) = url.strip_prefix("git+")?.split_once('#')?;
+    if at.contains('?') { return None; }
+    let get = match what.split_once('=')? {
+        ("tag", t) if t.len() <= 100 && t.starts_with(|c: char| c.is_ascii_alphanumeric()) && !t.contains("..") && !t.contains("//") && !t.ends_with(['.', '/']) && !t.ends_with(".lock") && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-/".contains(&b)) => format!("refs/tags/{t}:refs/tags/{t}"),
+        ("commit", c) if matches!(c.len(), 40 | 64) && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => format!("{c}:refs/heads/simi"),
+        _ => return None,
+    };
+    Some((at.to_owned(), get))
+}
+
+/// What to download, and what comes with the recipe. Or which of them comes from elsewhere, or in a way that isn't checked.
+fn sources(i: &Info, allowed: &Allowed) -> Result<(Vec<Far>, Vec<String>), String> {
     let (mut far, mut near) = (vec![], [i.scripts(), i.beside("changelog")].concat());
     for (s, summed) in i.sources() {
         let no = || Err(s.clone());
         let (name, url) = match s.split_once("::") { Some((n, u)) => (n.to_owned(), u.to_owned()), None => (s.rsplit('/').next().unwrap_or("").to_owned(), s.clone()) };
+        // Only a project the table names, and only if all of it is checked against a sum.
+        if url.starts_with(GIT) {
+            let Some((at, get)) = state(&url).filter(|(at, _)| summed && matches!(allowed, Allowed::Row(r) if makers::is_project(at, &r.hosts))) else { return no() };
+            let name = if s == url { at.rsplit('/').next().unwrap_or("").trim_end_matches(".git").to_owned() } else { name };
+            if !is_file_name(&name) || name.starts_with('.') { return no(); }
+            far.push(Far { name, url: at, at: Some(get) });
+            continue;
+        }
         if !is_file_name(&name) || name.starts_with('.') { return no(); }
         if !url.contains("://") { if url != s || url != name || url.contains(':') { return no(); } near.push(name); continue; }
-        // Also refuses git+https: and whatever else there may be.
+        // Also refuses whatever else there may be.
         if !makers::address(&url).is_some_and(|a| a.0 || summed) { return no(); }
         let ok = match allowed { Allowed::Row(r) => makers::is_at(&url, &r.hosts), Allowed::Makers(m) => makers::maker(&url).is_some_and(|w| m.contains(&w)) };
         if !ok { return no(); }
-        far.push((name, url));
+        far.push(Far { name, url, at: None });
     }
     if let Some(n) = near.iter().find(|n| !is_file_name(n)) { return Err(n.clone()); }
     near.sort();
@@ -127,7 +155,7 @@ fn sources(i: &Info, allowed: &Allowed) -> Result<(Vec<(String, String)>, Vec<St
 
 /// All it takes to build one or more packages.
 #[derive(Clone, Debug)]
-pub struct Recipe { pub place: Place, pub names: Vec<String>, pub info: Info, files: Vec<(String, Vec<u8>)> }
+pub struct Recipe { pub place: Place, pub names: Vec<String>, pub info: Info, files: Vec<(String, Vec<u8>)>, /** What the table says about it, if it's from there. */ pub row: Option<Row> }
 
 fn sum(b: &[u8]) -> Option<String> {
     use std::io::Write;
@@ -155,7 +183,7 @@ pub fn fetch(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed) ->
     let mut files = vec![("PKGBUILD".to_owned(), build)];
     let got: Vec<_> = std::thread::scope(|s| near.iter().map(|n| s.spawn(|| (n.clone(), file(n)))).collect::<Vec<_>>().into_iter().map(|t| t.join()).collect());
     for r in got { let Ok((n, b)) = r else { return Err(Miss::Down) }; let Some(b) = some(b)? else { return no(&format!("缺少 {n}")) }; files.push((n, b)); }
-    let mut r = Recipe { place, names, info: Info::default(), files };
+    let mut r = Recipe { place, names, info: Info::default(), files, row: if let Allowed::Row(r) = allowed { Some((*r).clone()) } else { None } };
     let Some(d) = room().ok().filter(|d| r.write(d.path()).is_ok()) else { return no("不能写入缓存") };
     // What counts is what makepkg makes of it, not what's written beside it.
     let Some(i) = read(d.path()) else { return no("makepkg 读不了配方") };
@@ -164,7 +192,7 @@ pub fn fetch(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed) ->
     if let Some(t) = i.tools().iter().find(|d| FETCHERS.contains(&crate::versions::wish(d).0)) { return no(&format!("{t} 构建时要联网")); }
     // The table's were read by somebody.
     if matches!(allowed, Allowed::Makers(_)) && let Some(w) = crate::plain::changes(&r.files) { return no(&format!("不只是打包：{w}")); }
-    if place == Place::Aur && let Some((n, b)) = r.files.iter().find(|f| i.scripts().contains(&f.0) && !is_known(&f.1, allowed)) { return no(&format!("安装脚本 {n} 变了：{}", sum(b).unwrap_or_default().get(..32).unwrap_or(""))); }
+    if place == Place::Aur && let Some((n, b)) = r.files.iter().find(|f| (i.scripts().contains(&f.0) || f.0.ends_with(".hook")) && !is_known(&f.1, allowed)) { return no(&format!("安装脚本 {n} 变了：{}", sum(b).unwrap_or_default().get(..32).unwrap_or(""))); }
     r.info = i;
     Ok(Some(r))
 }
@@ -172,6 +200,10 @@ pub fn fetch(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed) ->
 fn is_known(script: &[u8], allowed: &Allowed) -> bool { matches!(allowed, Allowed::Row(r) if sum(script).is_some_and(|s| r.sums.iter().any(|k| s.starts_with(k.as_str())))) }
 
 impl Recipe {
+    /// What it has to keep to. `makers` is for one that isn't in the table.
+    pub fn allowed<'a>(&'a self, makers: &'a [String]) -> Allowed<'a> { match &self.row { Some(r) => Allowed::Row(r), None => Allowed::Makers(makers) } }
+    /// Whether one of these needs makes use of it.
+    fn serves(&self, needs: &[String]) -> bool { self.names.iter().any(|n| { let l = self.info.as_local(n); needs.iter().any(|d| crate::versions::fits(&l.name, &l.version, &l.provides, d)) }) }
     /// Whether it says itself that what it needs is only there for browsers.
     fn wants_browser(&self) -> bool { self.files.iter().find(|f| f.0 == "PKGBUILD").is_some_and(|f| String::from_utf8_lossy(&f.1).lines().any(|l| l.trim_start().starts_with("DLAGENTS") && l.contains("Mozilla"))) }
     fn write(&self, d: &Path) -> std::io::Result<()> {
@@ -195,15 +227,48 @@ fn room() -> std::io::Result<TempDir> {
     TempDir::new(&d)
 }
 
+/// What others need, each before those that need it. None if that can't be.
+pub fn in_order(mut v: Vec<Recipe>) -> Option<Vec<Recipe>> {
+    let mut out = vec![];
+    while !v.is_empty() {
+        let i = (0..v.len()).find(|i| { let needs = v[*i].info.needs(&v[*i].names); !v.iter().enumerate().any(|(n, o)| n != *i && o.serves(&needs)) })?;
+        out.push(v.remove(i));
+    }
+    Some(out)
+}
+
+/// Where what was built before is unpacked, for what's built with it.
+const WITH: &str = "with";
 /// Runs something where it sees the system but nothing of the user's, has no network, and can write only to `d`, which is /build there.
-fn jail(d: &Path) -> Command {
+fn jail(d: &Path) -> Command { jail_with(d, false) }
+/// Only for building itself: what comes out of it is looked at with the system's own programs.
+fn jail_with(d: &Path, with: bool) -> Command {
     let mut c = Command::new("/usr/bin/nice");
-    c.args(["-n", "10", "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64"]);
+    c.args(["-n", "10", "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv"]);
+    // As if it were installed already.
+    if with { c.args(["--overlay-src", "/usr", "--overlay-src"]).arg(d.join(WITH).join("usr")).args(["--ro-overlay", "/usr"]); } else { c.args(["--ro-bind", "/usr", "/usr"]); }
+    c.args(["--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64"]);
     for f in ["/opt", "/etc/makepkg.conf", "/etc/makepkg.conf.d", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/etc/ssl/certs", "/etc/ca-certificates", "/etc/fonts", "/etc/alternatives", "/etc/java-openjdk", "/var/lib/pacman/local"] { c.args(["--ro-bind-try", f, f]); }
     c.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind"]).arg(d).args(["/build", "--ro-bind"]).arg(d.join("pacman.conf")).args(["/etc/pacman.conf", "--chdir", "/build/recipe"]);
     for (k, v) in [("PATH", "/usr/bin:/usr/bin/core_perl"), ("HOME", "/build/home"), ("LANG", "C.UTF-8"), ("LC_ALL", "C.UTF-8"), ("USER", "user"), ("TERM", "dumb"), /* It would only expect the refusal it gets outside. */ ("FAKEROOTDONTTRYCHOWN", "1")] { c.args(["--setenv", k, v]); }
     c
 }
+/// Fetches one state of a project and nothing besides: no history, none of the projects it may contain, nothing that would run. Only https, and only where it says. In the same place as building, but with a network.
+const CLONE: &str = r#"
+git init -q --bare --template= "$3" && cd "$3" && exec git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=45 -c credential.helper= -c core.hooksPath=/dev/null -c transfer.fsckObjects=true \
+    fetch -q --depth=1 --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-maintenance "$1" "$2"
+"#;
+fn clone(d: &Path, f: &Far, get: &str) -> Command {
+    let mut c = jail(d);
+    c.arg("--share-net");
+    for f in ["/etc/resolv.conf", "/etc/hosts", "/etc/gai.conf"] { c.args(["--ro-bind-try", f, f]); }
+    for k in ["http_proxy", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] { if let Some(v) = std::env::var_os(k) { c.args(["--setenv", k]).arg(v); } }
+    c.args(["--setenv", "GIT_TERMINAL_PROMPT", "0", "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--chdir", "/build/from", "--", "bash", "-c", CLONE, "simi", &f.url, get, &f.name]);
+    c
+}
+/// How much there is of a download.
+fn weight(p: &Path) -> u64 { if p.is_dir() { fs::read_dir(p.join("objects/pack")).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum() } else { p.metadata().map_or(0, |m| m.len()) } }
+
 fn read(d: &Path) -> Option<Info> {
     let run = |a: &[&str]| {
         let p = Progress::default();
@@ -229,8 +294,10 @@ pub enum Step { /** A file, and where it's from. */ From(String, String), /** By
 #[derive(Debug)]
 pub struct Built { pub file: PathBuf, pub name: String, pub version: String }
 
-/// Downloads what a recipe needs and builds it. The folder with the packages in it goes away with what's returned first.
-pub fn build(r: &Recipe, allowed: &Allowed, p: &Progress, tell: &(dyn Fn(Step) + Sync), log: &(dyn Fn(&str) + Sync)) -> Result<(TempDir, Vec<Built>), Trouble> {
+/// The packages of one recipe, and the folder they're in.
+pub type Room = (TempDir, Vec<Built>);
+/// Downloads what a recipe needs and builds it. `before` are those built already that it may need. The folder with the packages in it goes away with what's returned first.
+pub fn build(r: &Recipe, allowed: &Allowed, before: &[(&Recipe, &Room)], p: &Progress, tell: &(dyn Fn(Step) + Sync), log: &(dyn Fn(&str) + Sync)) -> Result<Room, Trouble> {
     let other = |e: &dyn std::fmt::Display| Trouble::Other(e.to_string());
     let room = room().map_err(|e| disk(&e))?;
     let d = room.path();
@@ -240,14 +307,15 @@ pub fn build(r: &Recipe, allowed: &Allowed, p: &Progress, tell: &(dyn Fn(Step) +
     let stopped = || p.cancel.load(Relaxed);
     let asks = r.wants_browser();
     let whole: Mutex<(u64, Vec<Option<u64>>)> = Mutex::new((0, vec![None; far.len()]));
-    for (n, (name, url)) in far.iter().enumerate() {
+    for (n, f) in far.iter().enumerate() {
+        let (name, url) = (&f.name, &f.url);
         tell(Step::From(name.clone(), url.clone()));
         let (to, head) = (d.join("from").join(name), d.join("head"));
         let (began, last) = (Instant::now(), Mutex::new((Instant::now(), 0u64, 0u64)));
         let tick = |_| {
             let mut l = last.lock().unwrap();
             if l.0.elapsed() < Duration::from_millis(400) { return; }
-            let have = to.metadata().map_or(0, |m| m.len());
+            let have = weight(&to);
             // As it is now, without jumping about.
             let now = ((have.saturating_sub(l.1)) as f64 / l.0.elapsed().as_secs_f64()) as u64;
             let speed = if l.2 == 0 || began.elapsed().as_secs() < 2 { now } else { (l.2 * 3 + now) / 4 };
@@ -257,17 +325,28 @@ pub fn build(r: &Recipe, allowed: &Allowed, p: &Progress, tell: &(dyn Fn(Step) +
             // The last one is by far the largest or the only one, mostly. Those before it are over in no time.
             tell(Step::Load(w.0 + have, w.1[n].map(|v| v.max(have) + w.0), speed));
         };
-        let get = |browser| process::run(&mut web::load(url, &to, &head, browser), "", p, tick, |_| {}).map_err(|e| other(&e));
+        let get = |browser| process::run(&mut match &f.at { Some(g) => clone(d, f, g), None => web::load(url, &to, &head, browser) }, "", p, tick, |_| {}).map_err(|e| other(&e));
         let (mut ok, mut out) = get(asks)?;
         // The server's own no.
-        if !ok && !stopped() && out.contains("(22)") { (ok, out) = get(!asks)?; }
+        if !ok && !stopped() && f.at.is_none() && out.contains("(22)") { (ok, out) = get(!asks)?; }
         if stopped() { return Err(other(&"")); }
-        if !ok { log(&out); return Err(if out.contains("(23)") || FULL.iter().any(|s| out.contains(s)) { Trouble::Space } else { match web::failed(&out) { Miss::Gone => Trouble::Gone, Miss::Server => Trouble::Server, Miss::Down => Trouble::Offline } }); }
-        whole.lock().unwrap().0 += to.metadata().map_or(0, |m| m.len());
+        if !ok { log(&out); return Err(if out.contains("(23)") || FULL.iter().any(|s| out.contains(s)) { Trouble::Space } else if out.contains("find remote ref") { Trouble::Gone } else { match web::failed(&out) { Miss::Gone => Trouble::Gone, Miss::Server => Trouble::Server, Miss::Down => Trouble::Offline } }); }
+        whole.lock().unwrap().0 += weight(&to);
         fs::remove_file(&head).ok();
     }
     tell(Step::Build);
-    let run = process::run(jail(d).args(["--", "makepkg", "--config", "/build/makepkg.conf", "--nodeps", "--noconfirm", "--nocheck", "--skippgpcheck", "--noprogressbar"]), "", p, |_| {}, log);
+    let mut needs = r.info.needs(&r.names);
+    // The last ones first: what they need themselves came before them.
+    for (e, b) in before.iter().rev() {
+        if !e.serves(&needs) { continue; }
+        needs.extend(e.info.needs(&e.names));
+        for b in &b.1 { unpack(d, &b.file).ok_or_else(|| Trouble::Other(String::new()))?; }
+    }
+    let mut make = jail_with(d, d.join(WITH).is_dir());
+    make.args(["--", "makepkg", "--config", "/build/makepkg.conf", "--nodeps", "--noconfirm", "--nocheck", "--skippgpcheck", "--noprogressbar"]);
+    // It has what it needs of it, and can't ask for more.
+    if far.iter().any(|f| f.at.is_some()) { make.arg("--holdver"); }
+    let run = process::run(&mut make, "", p, |_| {}, log);
     let (ok, out) = run.map_err(|e| other(&e))?;
     if stopped() { return Err(other(&"")); }
     if !ok { return Err(if FULL.iter().any(|s| out.contains(s)) { Trouble::Space } else if out.contains("did not pass the validity check") { /* What's there now is another version. */ Trouble::Gone } else { Trouble::Other(String::new()) }); }
@@ -279,17 +358,33 @@ pub fn build(r: &Recipe, allowed: &Allowed, p: &Progress, tell: &(dyn Fn(Step) +
         let (Some(facts), Some(hooks)) = (facts, hooks) else { return Err(Trouble::Other(String::new())) };
         if !r.names.contains(&facts.name) { continue; }
         // The script could have been made while building, instead of being the one that was looked at.
-        if r.place == Place::Aur && (!hooks.is_empty() || !facts.script.is_empty() && !is_known(&script(d, &f).unwrap_or_default(), allowed)) { log("==> .INSTALL?"); return Err(Trouble::Other(String::new())); }
+        if r.place == Place::Aur && (!hooks.is_empty() && !hooks_of(d, &f).is_some_and(|h| !h.is_empty() && h.iter().all(|h| is_known(h, allowed))) || !facts.script.is_empty() && !is_known(&script(d, &f).unwrap_or_default(), allowed)) { log("==> .INSTALL?"); return Err(Trouble::Other(String::new())); }
         made.push(Built { file: f, name: facts.name.clone(), version: facts.version.clone() });
     }
     if made.len() != r.names.len() { return Err(Trouble::Other(String::new())); }
     // It may be kept for a while.
-    for n in ["work", "from"] { fs::remove_dir_all(d.join(n)).ok(); }
+    for n in ["work", "from", WITH] { fs::remove_dir_all(d.join(n)).ok(); }
     Ok((room, made))
 }
 fn script(d: &Path, f: &Path) -> Option<Vec<u8>> {
     let o = jail(d).args(["--", "bsdtar", "-xOqf"]).arg(Path::new("/build/to").join(f.file_name()?)).arg(".INSTALL").output().ok()?;
     o.status.success().then_some(o.stdout)
+}
+/// What a package has for pacman to run, which isn't only for itself.
+fn hooks_of(d: &Path, f: &Path) -> Option<Vec<Vec<u8>>> {
+    let run = |a: &[&str]| jail(d).args(["--", "bsdtar"]).args(a).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+    let f = format!("/build/to/{}", f.file_name()?.to_str()?);
+    let all = String::from_utf8(run(&["-tf", &f])?).ok()?;
+    let is = |l: &str| { let l = l.trim_start_matches("./").trim_start_matches('/'); !l.ends_with('/') && ["usr/share/libalpm/hooks/", "etc/pacman.d/hooks/"].iter().any(|h| l.starts_with(h)) };
+    all.lines().filter(|l| is(l)).map(|l| (!l.contains(['*', '?', '[', '\\'])).then(|| run(&["-xOf", &f, "--", l]))?).collect()
+}
+/// Puts a package's files where the next one is built with them.
+fn unpack(d: &Path, f: &Path) -> Option<()> {
+    let to = d.join(WITH);
+    fs::create_dir_all(to.join("usr")).ok()?;
+    let mut c = jail(d);
+    c.args(["--", "bsdtar", "-xf", "-", "-C", "/build/with", "--no-same-permissions", "--include", "usr/*"]).stdin(fs::File::open(f).ok()?);
+    c.output().ok()?.status.success().then_some(())
 }
 fn disk(e: &std::io::Error) -> Trouble { if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) { Trouble::Space } else { Trouble::Other(e.to_string()) } }
 
@@ -308,20 +403,45 @@ mod tests {
         assert!(i.fits_here("wps-office-cn") && !i.fits_here("other"));
         assert_eq!(i.as_local("wps-office-cn").conflicts, ["wps-office"]);
         let r = row("wps-linux-personal.wpscdn.cn");
-        assert_eq!(sources(&i, &Allowed::Row(&r)).unwrap(), (vec![("wps.deb".into(), "https://wps-linux-personal.wpscdn.cn/wps/x.deb?t=1".into())], vec!["wps-office-cn.install".into()]));
+        assert_eq!(sources(&i, &Allowed::Row(&r)).unwrap(), (vec![Far { name: "wps.deb".into(), url: "https://wps-linux-personal.wpscdn.cn/wps/x.deb?t=1".into(), at: None }], vec!["wps-office-cn.install".into()]));
         for bad in ["", "pkgbase = a", "pkgbase = -a\npkgver = 1\npkgrel = 1\npkgname = a", "pkgbase = a\npkgver = 1 2\npkgrel = 1\npkgname = a"] { assert_eq!(Info::read(bad), None, "{bad}"); }
     }
     #[test]
     fn sources_from_elsewhere() {
         let with = |s: &str| { let i = Info::read(&format!("pkgbase = a\npkgver = 1\npkgrel = 1\narch = any\n{s}\npkgname = a\n")).unwrap(); let r = row("a.com,github.com/a/b"); sources(&i, &Allowed::Row(&r)).is_ok() };
         for ok in ["", "source = https://a.com/x.deb\nsha256sums = SKIP", "source = x::https://github.com/a/b/x", "source = http://a.com/x.deb\nsha256sums = 00", "source = local.patch"] { assert!(with(ok), "{ok}"); }
-        for no in ["source = https://evil.com/x", "source = https://a.com/x\nsource = https://evil.com/y", "source_x86_64 = https://evil.com/x", "source = http://a.com/x.deb\nsha256sums = SKIP", "source = http://a.com/x.deb", "source = http://a.com/x.deb\nmd5sums = 00", "source = git+https://github.com/a/b", "source = git+https://github.com/a/b.git#tag=1", "source = ../../etc/x::https://a.com/x", "source = .bashrc::https://a.com/x", "source = ../x", "source = /etc/passwd", "source = x::y", "source = lark://x", "source = https://github.com/a/bb/x", "install = ../x.install", "changelog = /etc/passwd", "source = -o::https://a.com/x"] { assert!(!with(no), "{no}"); }
+        for no in ["source = https://evil.com/x", "source = https://a.com/x\nsource = https://evil.com/y", "source_x86_64 = https://evil.com/x", "source = http://a.com/x.deb\nsha256sums = SKIP", "source = http://a.com/x.deb", "source = http://a.com/x.deb\nmd5sums = 00", "source = git+https://github.com/a/b", "source = git+https://github.com/a/b.git#tag=1", "source = git+https://github.com/a/b.git#tag=1\nb2sums = SKIP", "source = ../../etc/x::https://a.com/x", "source = .bashrc::https://a.com/x", "source = ../x", "source = /etc/passwd", "source = x::y", "source = lark://x", "source = https://github.com/a/bb/x", "install = ../x.install", "changelog = /etc/passwd", "source = -o::https://a.com/x"] { assert!(!with(no), "{no}"); }
         let i = Info::read("pkgbase = a\npkgver = 1\npkgrel = 1\narch = any\nsource = https://cdn.a.com/x\npkgname = a\n").unwrap();
         assert!(sources(&i, &Allowed::Makers(&["a.com".into()])).is_ok() && sources(&i, &Allowed::Makers(&["b.com".into()])).is_err());
     }
     #[test]
+    fn a_state_of_a_project() {
+        let far = |s: &str, hosts: &str| { let i = Info::read(&format!("pkgbase = a\npkgver = 1\npkgrel = 1\narch = any\nsource = {s}\nb2sums = 00\npkgname = a\n")).unwrap(); let r = row(hosts); assert!(sources(&i, &Allowed::Makers(&["gitlab.gnome.org/gnome/gtk".into()])).is_err(), "{s}"); (i.tools(), sources(&i, &Allowed::Row(&r)).ok().map(|v| v.0)) };
+        let gtk = "gitlab.gnome.org/GNOME/gtk";
+        let (tools, v) = far("git+https://gitlab.gnome.org/GNOME/gtk.git#tag=2.24.33", gtk);
+        assert_eq!((tools, v.unwrap()), (vec!["git".to_owned()], vec![Far { name: "gtk".into(), url: "https://gitlab.gnome.org/GNOME/gtk.git".into(), at: Some("refs/tags/2.24.33:refs/tags/2.24.33".into()) }]));
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(far(&format!("x::git+https://gitlab.gnome.org/GNOME/gtk#commit={sha}"), gtk).1.unwrap(), [Far { name: "x".into(), url: "https://gitlab.gnome.org/GNOME/gtk".into(), at: Some(format!("{sha}:refs/heads/simi")) }]);
+        for no in ["git+https://gitlab.gnome.org/GNOME/gtk.git", "git+https://gitlab.gnome.org/GNOME/gtk.git#branch=main", "git+https://gitlab.gnome.org/GNOME/gtk.git#commit=0123abc", "git+https://gitlab.gnome.org/GNOME/gtk.git#tag=", "git+https://gitlab.gnome.org/GNOME/gtk.git#tag=-x", "git+https://gitlab.gnome.org/GNOME/gtk.git#tag=a..b", "git+https://gitlab.gnome.org/GNOME/gtk.git#tag=a:b", "git+https://gitlab.gnome.org/GNOME/gtk.git#tag=a b", "git+https://gitlab.gnome.org/GNOME/gtk.git?signed#tag=1", "git+https://gitlab.gnome.org/GNOME/glib.git#tag=1", "git+https://gitlab.gnome.org/GNOME/gtk/x.git#tag=1", "git+https://gitlab.gnome.org/GNOME/../evil/gtk.git#tag=1", "git+http://gitlab.gnome.org/GNOME/gtk.git#tag=1", "git+ssh://gitlab.gnome.org/GNOME/gtk.git#tag=1", "git+file:///etc#tag=1", "git://gitlab.gnome.org/GNOME/gtk.git#tag=1", "hg+https://gitlab.gnome.org/GNOME/gtk.git#tag=1", "../x::git+https://gitlab.gnome.org/GNOME/gtk.git#tag=1", ".x::git+https://gitlab.gnome.org/GNOME/gtk.git#tag=1"] { assert_eq!(far(no, gtk).1, None, "{no}"); }
+        assert_eq!(far("git+https://gitlab.gnome.org/GNOME/gtk.git#tag=1", "gitlab.gnome.org/GNOME").1, None);
+        // git gets just this, with a network, and nothing of the user's.
+        let c = clone(Path::new("/x"), &Far { name: "gtk".into(), url: "https://a.org/b".into(), at: None }, "refs/tags/1:refs/tags/1");
+        let a: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(a.iter().position(|a| a == "--share-net") > a.iter().position(|a| a == "--unshare-all") && a.ends_with(&["https://a.org/b".into(), "refs/tags/1:refs/tags/1".into(), "gtk".into()]));
+        assert!(!jail(Path::new("/x")).get_args().any(|a| a == "--share-net" || a == "--ro-overlay"));
+    }
+    #[test]
+    fn what_others_need_first() {
+        let r = |name: &str, needs: &[&str]| { let i = Info::read(&format!("pkgbase = {name}\npkgver = 2\npkgrel = 1\narch = any\n{}\npkgname = {name}\nprovides = lib{name}.so\n", needs.iter().map(|n| format!("depends = {n}\n")).collect::<String>())).unwrap(); Recipe { place: Place::Aur, names: vec![name.into()], info: i, files: vec![], row: None } };
+        let order = |v: Vec<Recipe>| in_order(v).map(|v| v.into_iter().map(|r| r.names[0].clone()).collect::<Vec<_>>());
+        assert_eq!(order(vec![r("disk", &["gtkmm", "nss"]), r("gtkmm", &["gtk2>=2"]), r("gtk2", &["cairo"])]).unwrap(), ["gtk2", "gtkmm", "disk"]);
+        assert_eq!(order(vec![r("a", &["x", "liby.so"]), r("x", &["liby.so"]), r("y", &[])]).unwrap(), ["y", "x", "a"]);
+        assert_eq!(order(vec![r("a", &["b"]), r("b", &["a"])]), None);
+        assert_eq!(order(vec![r("b", &["a>=3"]), r("a", &["a"])]).unwrap(), ["b", "a"]);
+    }
+    #[test]
     fn as_a_browser() {
-        let r = |s: &str| Recipe { place: Place::Aur, names: vec![], info: Info::default(), files: vec![("PKGBUILD".into(), s.into())] }.wants_browser();
+        let r = |s: &str| Recipe { place: Place::Aur, names: vec![], info: Info::default(), files: vec![("PKGBUILD".into(), s.into())], row: None }.wants_browser();
         assert!(r("pkgname=a\nDLAGENTS=(\"https::/usr/bin/wget -U 'Mozilla' -O %o %u\")\n"));
         assert!(!r("pkgname=a\n# Mozilla\nDLAGENTS=(\"https::/usr/bin/curl -e https://a.com -o %o %u\")\n") && !r(""));
     }

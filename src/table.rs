@@ -5,7 +5,7 @@ const TABLE: &str = include_str!("table.txt");
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     /** What people call it. */ pub title: String,
-    /** The deb's and the rpm's name. */ pub names: Vec<String>,
+    /** The deb's and the rpm's name. If there are several programs with it, also what only this one's scripts say. None for what others need. */ pub names: Vec<(String, Option<String>)>,
     /** Packages it can be, best first. Each may be several that belong together, the program itself first. */ pub packages: Vec<Vec<String>>,
     /** Where an AUR recipe may get its files: `host`, or `host/owner/project`. */ pub hosts: Vec<String>,
     pub keepers: Vec<String>,
@@ -16,13 +16,25 @@ fn rows(s: &str) -> impl Iterator<Item = Row> {
     let words = |s: Option<&str>, by: char| s.unwrap_or("").split(by).map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()).collect::<Vec<_>>();
     s.lines().filter(|l| l.contains('|') && !l.starts_with('#')).map(move |l| {
         let mut f = l.split('|');
-        Row { title: f.next().unwrap_or("").trim().into(), names: words(f.next(), ','), packages: words(f.next(), ',').iter().map(|p| p.split(" + ").map(|w| w.trim().to_owned()).collect()).collect(), hosts: words(f.next(), ','), keepers: words(f.next(), ','), sums: words(f.next(), ',') }
+        Row { title: f.next().unwrap_or("").trim().into(), names: words(f.next(), ',').into_iter().map(|n| match n.split_once(" 含 ") { Some((n, m)) => (n.trim().to_owned(), Some(m.trim().to_owned())), None => (n, None) }).collect(), packages: words(f.next(), ',').iter().map(|p| p.split(" + ").map(|w| w.trim().to_owned()).collect()).collect(), hosts: words(f.next(), ','), keepers: words(f.next(), ','), sums: words(f.next(), ',') }
     })
 }
 #[cfg(test)]
 pub fn all() -> Vec<Row> { rows(TABLE).collect() }
-/// The program a deb or an rpm of this name is.
-pub fn find(name: &str) -> Option<Row> { rows(TABLE).find(|r| r.names.iter().any(|n| n.eq_ignore_ascii_case(name))) }
+/// The program a deb or an rpm of this name is. `marks` are those found in it. Without any it's the one that has none.
+pub fn find(name: &str, marks: &[String]) -> Option<Row> { found(TABLE, name, marks) }
+fn found(s: &str, name: &str, marks: &[String]) -> Option<Row> {
+    let by = |f: &dyn Fn(&Option<String>) -> bool| rows(s).find(|r| r.names.iter().any(|n| n.0.eq_ignore_ascii_case(name) && f(&n.1)));
+    by(&|m| m.as_ref().is_some_and(|m| marks.contains(m))).or_else(|| by(&Option::is_none))
+}
+/// What tells programs of this name apart.
+pub fn marks(name: &str) -> Vec<String> { rows(TABLE).flat_map(|r| r.names).filter(|n| n.0.eq_ignore_ascii_case(name)).filter_map(|n| n.1).collect() }
+/// What others need under this name, for when no repository has it.
+pub fn need(name: &str) -> Option<Row> { rows(TABLE).find(|r| r.names.is_empty() && r.title == name) }
+/// What's installed together with this one.
+pub fn group(package: &str) -> Vec<String> { rows(TABLE).flat_map(|r| r.packages).find(|p| p[0] == package).unwrap_or_default() }
+/// Whether it's a program in here.
+pub fn has(package: &str) -> bool { rows(TABLE).any(|r| r.packages.iter().any(|p| p[0] == package)) }
 
 #[cfg(test)]
 mod tests {
@@ -35,8 +47,12 @@ mod tests {
         for l in TABLE.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) { assert!((3..=6).contains(&l.split('|').count()), "{l}"); }
         for r in rows(TABLE) {
             let t = &r.title;
-            assert!(!t.is_empty() && !r.names.is_empty() && !r.packages.is_empty(), "{t}");
-            for n in &r.names { assert!(is_name(n), "{t}: {n}"); assert!(seen.insert(n.to_lowercase()), "{t}: 包名 {n} 写了两次"); }
+            assert!(!t.is_empty() && !r.packages.is_empty(), "{t}");
+            // One nobody downloads has to say where it's from.
+            assert!(!r.names.is_empty() || !r.hosts.is_empty() && r.packages.len() == 1 && r.packages[0].len() == 1, "{t}: 依赖要写来源，只能有一个软件包");
+            for (n, m) in &r.names { assert!(is_name(n) && m.as_ref().is_none_or(|m| m.len() > 5), "{t}: {n}"); assert!(seen.insert((n.to_lowercase(), m.clone())), "{t}: 包名 {n} 写了两次"); }
+            // If in doubt it's another one.
+            for (n, m) in &r.names { assert!(m.is_none() || find(n, &[]).is_some_and(|o| o.title != *t), "{t}: {n} 还要有不带“含”的一行"); }
             for p in r.packages.iter().flatten() { assert!(is_name(p), "{t}: {p}"); }
             for h in &r.hosts {
                 let (host, path) = h.split_once('/').unwrap_or((h, ""));
@@ -50,11 +66,23 @@ mod tests {
     }
     #[test]
     fn finds_by_either_name() {
+        let find = |n: &str| super::find(n, &[]);
         assert_eq!(find("google-chrome-stable").unwrap().packages, [["google-chrome"]]);
         assert_eq!(find("Slack").unwrap().title, "Slack");
         assert_eq!(find("code").unwrap().packages, [["visual-studio-code-bin"]]);
         assert_eq!(find("google-chrome"), None);
         assert_eq!(rows("a | b | c, d + e\n# x | y\n").next().unwrap().packages, [vec!["c"], vec!["d", "e"]]);
+        assert_eq!(rows("a | b 含 x=\"1\", c | d").next().unwrap().names, [("b".into(), Some("x=\"1\"".into())), ("c".into(), None)]);
         assert_eq!(rows("a | b | libc++ + e, notepad++\n").next().unwrap().packages, [vec!["libc++", "e"], vec!["notepad++"]]);
+    }
+    #[test]
+    fn several_with_one_name() {
+        let t = "365 | wps 含 p=365 | b\nOwn | wps | a\nlib | | gtk2 | a.org | me\n";
+        let who = |n: &str, m: &[&str]| found(t, n, &m.iter().map(|m| m.to_string()).collect::<Vec<_>>()).map(|r| r.title);
+        assert_eq!((who("wps", &[]).as_deref(), who("WPS", &["p=365"]).as_deref(), who("wps", &["p=1"]).as_deref()), (Some("Own"), Some("365"), Some("Own")));
+        assert_eq!((who("gtk2", &[]), who("", &[])), (None, None));
+        assert_eq!(marks("wps-office"), ["productName=\"WPS365\""]);
+        assert!(marks("code").is_empty() && need("gtk2").is_some() && need("electron45").is_some_and(|r| r.packages == [["electron45-bin"]]) && need("dingtalk-bin").is_none());
+        assert_eq!(group("wps-office-cn").len(), 3);
     }
 }

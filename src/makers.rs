@@ -62,6 +62,8 @@ pub fn maker_by(s: &str) -> Option<String> {
     (!MAIL.contains(&d.as_str())).then_some(d)
 }
 
+/// Whether an address is that of one of these projects, each `host/owner/project`, and nothing in it or beside it.
+pub fn is_project(url: &str, places: &[String]) -> bool { address(url).is_some_and(|(safe, host, path)| safe && places.iter().any(|p| p.split_once('/').is_some_and(|(h, under)| host == h && shared(h) == Some(under.split('/').count()) && path.get(1..).is_some_and(|q| q.strip_suffix(".git").unwrap_or(q).eq_ignore_ascii_case(under))))) }
 /// Whether an address is at one of these places: `host`, or `host/owner/project`.
 pub fn is_at(url: &str, places: &[String]) -> bool {
     let Some((_, host, path)) = address(url) else { return false };
@@ -94,5 +96,8 @@ mod tests {
         for ok in ["https://dl.google.com/linux/x.deb", "http://dl.google.com/x", "https://github.com/2dust/v2rayN/releases/download/8/x.zip", "https://github.com/2DUST/v2rayn/x", "https://raw.githubusercontent.com/2dust/v2rayN/v1/LICENSE"] { assert!(is_at(ok, &a), "{ok}"); }
         for no in ["https://dl.google.com.evil.org/x", "https://evil.org/dl.google.com/x", "https://dl.google.com@evil.org/x", "https://evil.org#dl.google.com/", "https://x.dl.google.com/x", "https://google.com/x", "https://github.com/2dust/v2rayNG/x", "https://github.com/2dust/v2rayN", "https://github.com/evil/x", "https://github.com/2dust/v2rayN/../../evil/x/a", "https://github.com/2dust/v2rayN/%2e%2e/%2E%2e/evil/x", "https://github.com/2dust/v2rayN/..%2f..%2fevil", "git+https://github.com/2dust/v2rayN/x", "ftp://dl.google.com/x", "https://dl.google.com:8/x", "https://dl.google.com\\@evil.org/", "file:///etc/passwd", "//dl.google.com/x"] { assert!(!is_at(no, &a), "{no}"); }
         assert!(!is_at("https://github.com/a/b/c", &p(&["github.com"])));
+        let a = p(&["gitlab.gnome.org/GNOME/gtk", "a.com", "b.com/x/y", "github.com/z"]);
+        for ok in ["https://gitlab.gnome.org/GNOME/gtk.git", "https://gitlab.gnome.org/GNOME/gtk"] { assert!(is_project(ok, &a), "{ok}"); }
+        for no in ["http://gitlab.gnome.org/GNOME/gtk.git", "https://gitlab.gnome.org/GNOME/gtk/x", "https://gitlab.gnome.org/GNOME/gtkmm.git", "https://gitlab.gnome.org/GNOME/gtk.git/", "https://gitlab.gnome.org/GNOME/gtk?x", "https://gitlab.gnome.org/GNOME", "https://a.com", "https://a.com/a/b.git", "https://b.com/x/y.git", "https://github.com/z", "https://gitlab.gnome.org.a.com/GNOME/gtk.git", "ssh://gitlab.gnome.org/GNOME/gtk.git"] { assert!(!is_project(no, &a), "{no}"); }
     }
 }

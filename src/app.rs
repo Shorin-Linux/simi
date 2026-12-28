@@ -213,7 +213,7 @@ impl App {
         let f = self.facts.as_ref()?;
         let own = Local { name: f.name.clone(), version: f.version.clone(), conflicts: f.conflicts.clone(), provides: f.provides.clone(), ..Default::default() };
         let hit = pacman::conflicts(&[own], self.locals.as_deref().unwrap_or(&[]));
-        if !hit.is_empty() { return Some(Trouble::Conflict(hit)); }
+        if !hit.is_empty() { return Some(find::against(hit, self.locals.as_deref().unwrap_or(&[]))); }
         match self.plan.as_ref()? { Err(t) => Some(t.clone()), Ok(p) => find::but(p, &[&f.name], self.locals.as_deref().unwrap_or(&[])) }
     }
     /// Whether the button can be pressed: everything it takes is known.

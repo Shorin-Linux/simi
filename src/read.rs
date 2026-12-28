@@ -66,7 +66,7 @@ fn put(f: &mut Facts, tag: u8, v: String) {
     match tag {
         b'k' => f.kind = match v.as_str() { "deb" => Kind::Deb, "rpm" => Kind::Rpm, _ => Kind::Arch },
         b'n' => f.name = v, b'v' => f.version = v, b'a' => f.arch = v, b't' => f.about = v, b'u' => f.url = v, b's' => f.script = v, b'z' => f.size = v.parse().unwrap_or(0),
-        b'b' => f.by.push(v), b'd' => f.depends.push(v), b'c' => f.conflicts.push(v), b'p' => f.provides.push(v),
+        b'b' => f.by.push(v), b'd' => f.depends.push(v), b'c' => f.conflicts.push(v), b'p' => f.provides.push(v), b'm' => f.marks.push(v),
         _ => {}
     }
 }
@@ -81,7 +81,7 @@ impl Out {
     fn facts(&mut self, f: &Facts) {
         let kind = match f.kind { Kind::Arch => "arch", Kind::Deb => "deb", Kind::Rpm => "rpm" };
         for (t, v) in [(b'k', kind), (b'n', &f.name), (b'v', &f.version), (b'a', &f.arch), (b't', &f.about), (b'u', &f.url), (b's', &f.script), (b'z', &f.size.to_string())] { self.put(t, v.as_bytes()); }
-        for (t, v) in [(b'b', &f.by), (b'd', &f.depends), (b'c', &f.conflicts), (b'p', &f.provides)] { for s in v { self.put(t, s.as_bytes()); } }
+        for (t, v) in [(b'b', &f.by), (b'd', &f.depends), (b'c', &f.conflicts), (b'p', &f.provides), (b'm', &f.marks)] { for s in v { self.put(t, s.as_bytes()); } }
         self.put(b'.', b"");
     }
     fn image(&mut self, i: &Image) {
@@ -116,17 +116,14 @@ fn tell(name: &str, out: &mut Out) -> Result<Option<String>, Broken> {
         let Some(parts) = formats::ar(&file, len) else { return Ok(None) };
         let of = |what: &str| parts.iter().find(|p| p.0.split_once(".tar").is_some_and(|(n, _)| n == what));
         let (_, at, end) = of("control").ok_or(Broken)?;
-        let mut a = Archive::open(&lib, &file, *at, *end).ok_or(Broken)?;
-        let facts = loop {
-            let Some((path, _)) = a.next()? else { return Err(Broken) };
-            if path == "control" { break formats::control(&a.read(SMALL)?).ok_or(Broken)?; }
-        };
+        let facts = about(&mut Archive::open(&lib, &file, *at, *end).ok_or(Broken)?)?;
         out.facts(&facts);
         if let Some((_, at, end)) = of("data") { face(&lib, &file, (*at, *end), &facts.name, out); }
         return Ok(Some(String::new()));
     }
     if head[..4] == [0xed, 0xab, 0xee, 0xdb] {
-        let (facts, at) = formats::rpm(&file, len).ok_or(Broken)?;
+        let (mut facts, scripts, at) = formats::rpm(&file, len).ok_or(Broken)?;
+        facts.marks = marked(&facts.name, &scripts);
         out.facts(&facts);
         face(&lib, &file, (at, len), &facts.name, out);
         return Ok(Some(String::new()));
@@ -161,6 +158,26 @@ fn tell(name: &str, out: &mut Out) -> Result<Option<String>, Broken> {
     Ok(Some(hooks))
 }
 
+/// What a deb says about itself.
+fn about(a: &mut Archive) -> Result<Facts, Broken> {
+    let (mut facts, mut scripts): (Option<Facts>, _) = (None, String::new());
+    // Its scripts are only of use if there are others with its name. They come in any order.
+    while facts.as_ref().is_none_or(|f| !crate::table::marks(&f.name).is_empty()) {
+        // Without them it's still a package.
+        let next = match a.next() { Err(_) if facts.is_some() => None, r => r? };
+        match next.as_ref().map(|n| n.0.as_str()) {
+            None => break,
+            Some("control") if facts.is_none() => facts = Some(formats::control(&a.read(SMALL)?).ok_or(Broken)?),
+            Some("preinst" | "postinst" | "prerm" | "postrm") if scripts.len() < SMALL => match a.read(SMALL) { Ok(b) => { scripts += &String::from_utf8_lossy(&b); scripts.push('\n'); } Err(_) if facts.is_some() => break, Err(e) => return Err(e) },
+            _ => {}
+        }
+    }
+    let mut f = facts.ok_or(Broken)?;
+    f.marks = marked(&f.name, &scripts);
+    Ok(f)
+}
+fn marked(name: &str, scripts: &str) -> Vec<String> { crate::table::marks(name).into_iter().filter(|m| scripts.contains(m.as_str())).collect() }
+
 /// Finds a program's name and icon in the files it brings. That there are none is no trouble.
 fn face(lib: &Lib, file: &File, (at, end): (u64, u64), name: &str, out: &mut Out) {
     let mut f = Face::new();
@@ -189,7 +206,7 @@ impl Face {
                 self.entries.push((stem.into(), e));
                 // They come in any order.
                 self.entries.sort_by(|a, b| a.0.cmp(&b.0));
-                let row = crate::table::find(name);
+                let row = crate::table::find(name, &[]);
                 self.main = crate::pick::main(self.entries.iter().map(|e| (e.0.as_str(), &e.1)), &[row.as_ref().map_or("", |r| &r.title), name], |_| 0);
             }
             if let Some(n) = self.main().map(|e| e.name.clone()).filter(|n| *n != self.told) { out.put(b'N', n.as_bytes()); self.told = n; }
