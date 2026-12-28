@@ -22,7 +22,6 @@ use crate::home::{self, Kept, New, No};
 use crate::image::{Fuse, Image};
 use crate::install::{Doing, Job, News, Why};
 use crate::pacman::Trouble;
-use crate::read::{self, Said};
 use crate::view::{El, at_work, join, why, words};
 use crate::{entry, formats, warn};
 
@@ -96,12 +95,14 @@ fn alike(a: &File, b: &File) -> bool {
 }
 /// What there is of the program already.
 fn now(i: &Image, f: &File, path: &Path) -> Now {
-    if let Some(k) = home::of(path) { return Now::This(k); }
-    let Some(k) = home::find(i, path).filter(Kept::is_whole) else { return Now::Nothing };
-    let Ok(own) = File::open(k.file()) else { return Now::Nothing };
-    if alike(f, &own) { return Now::This(k); }
-    let v = k.version().map(str::to_owned).unwrap_or_else(|| { let mut v = String::new(); read::read(&own, "", |s| if let Said::Image(i) = s { v = i.version; }); v });
+    home::tidy();
+    // One without its menu entry has to be installed again, right where it is.
+    if let Some(k) = home::of(i, path) { return if k.is_whole() { Now::This(k) } else { Now::Nothing }; }
+    let Some(mut k) = home::find(i, path).filter(Kept::is_whole) else { return Now::Nothing };
+    if File::open(k.file()).is_ok_and(|own| alike(f, &own)) { return Now::This(k); }
+    if !k.know() { return Now::Nothing; }
     // Only what looks like one says anything. Some are always called the same.
+    let v = k.version().to_owned();
     if v.contains('.') && v == i.version { Now::This(k) } else { Now::Other(v) }
 }
 
@@ -220,7 +221,7 @@ impl App {
         // For the page after it.
         self.stage_icon(128.0 * self.stage_k());
         let Some((file, stamp)) = self.file.as_ref().and_then(|(f, s)| Some((f.try_clone().ok()?, *s))) else { return self.stage_put(Err(No::Write)) };
-        let (path, image, icon, stop) = (self.path.clone(), self.on().image.clone(), self.face.clone(), Arc::new(AtomicBool::new(false)));
+        let (path, image, icon, stop) = (self.path.clone(), self.on().image.clone(), self.face.clone().filter(|f| self.is_good(f)), Arc::new(AtomicBool::new(false)));
         self.start(stop.clone(), move |tell| Msg::Put(home::put(&New { file: &file, path: &path, stamp, image: &image, icon: icon.as_deref() }, &stop, tell)));
     }
     pub fn stage_part(&mut self, p: f32) { self.on().part = p; }
@@ -237,7 +238,8 @@ impl App {
             Err(No::Running) => self.show(Scene::Quit),
             Err(No::Stopped) => self.show(Scene::Ask),
             Err(n) => {
-                let (why, again) = match n { No::Space => (words(&Trouble::Space), true), No::Changed => ("文件已有变化，请重新打开".into(), false), _ => (words(&Trouble::Write), true) };
+                let folder = || home::place().file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let (why, again) = match n { No::Space => (words(&Trouble::Space), true), No::Changed => ("文件已有变化，请重新打开".into(), false), No::Place => (format!("“{}”不是文件夹", folder()), true), No::Still => (format!("“{}”中的文件不能运行", folder()), true), _ => (words(&Trouble::Write), true) };
                 self.show(Scene::Failed(join(&name, if aim == Aim::Remove { "卸载失败" } else { "安装失败" }), why, again));
             }
         }
@@ -309,7 +311,7 @@ impl App {
     fn stage_icon(&self, size: f32) -> Option<Rc<Pixels>> {
         let px = (size * self.scale.get()).round() as u32;
         let own = self.stage.as_ref()?.mark().and_then(|m| self.icons.find(&[&m], size, px)).filter(|f| !f.components().any(|c| c.as_os_str() == "hicolor"));
-        if let Some(f) = own.or_else(|| self.face.clone()) { return self.picture(f, size); }
+        if let Some(f) = [own, self.face.clone()].into_iter().flatten().find(|f| self.is_good(f)) { return self.picture(f, size); }
         if self.whole { self.icon(&["application-x-executable", "package-x-generic"], size) } else { None }
     }
     fn folder(&self, size: f32) -> Option<Rc<Pixels>> {
@@ -317,10 +319,12 @@ impl App {
         match own { Some(f) => self.picture(f, size), None => self.icon(&["folder-applications", "folder"], size) }
     }
 
-    /// Has the pictures for the first page fetched. The larger folder has time until the first drag.
+    /// Has the pictures for the first page fetched. The larger folder has time until the first drag. The icon comes after the folder, as nobody knows how long that takes to draw.
     pub fn stage_ask(&self) {
         let k = self.stage_k();
-        if self.stage.as_ref().is_some_and(|s| s.scene == Scene::Ask) { self.stage_icon(ICON[2] * k); self.folder(128.0 * k); } else { self.stage_icon(128.0 * k); }
+        let (ask, reading) = self.stage.as_ref().map_or((false, false), |s| (s.scene == Scene::Ask, s.is_reading()));
+        if ask || reading { self.folder(128.0 * k); }
+        self.stage_icon(if ask { ICON[2] } else { 128.0 } * k);
     }
     pub fn stage_has_icon(&self) -> bool { self.whole || self.face.is_some() }
 

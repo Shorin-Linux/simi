@@ -1,7 +1,7 @@
 //! The window: what it's showing, and what the rest of the program has to say to it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -16,7 +16,7 @@ use bowu_ui::window::{Button, Cursor, Event, Program, Waker, Window};
 
 use crate::find::{self, Answer, Case, Offer};
 use crate::formats::{Facts, Kind};
-use crate::home::{Kept, No};
+use crate::home::{self, Kept, No};
 use crate::install::{self, Doing, Job, News, Shown, Stop, Why};
 use crate::pacman::{self, Local, Plan, Trouble};
 use crate::pictures::{Got, Pictures, Want};
@@ -50,7 +50,7 @@ pub enum Page {
 
 pub struct App {
     pub theme: Theme, pub icons: Icons, pics: Pictures, shown: RefCell<HashMap<(PathBuf, u32), Option<Rc<Pixels>>>>, asked: RefCell<Vec<(PathBuf, u32)>>, pub scale: Cell<f32>,
-    /** Pictures that have come. */ came: usize, began: Instant, pub waker: Waker, pub to: mpsc::Sender<Msg>, from: mpsc::Receiver<Msg>,
+    /** Pictures that have come. */ came: usize, /** Those that can't be drawn. */ bad: HashSet<PathBuf>, began: Instant, pub waker: Waker, pub to: mpsc::Sender<Msg>, from: mpsc::Receiver<Msg>,
     pub path: PathBuf, pub file_name: String, pub file: Option<(File, install::Stamp)>,
     /** For an AppImage, instead of a page. */ pub stage: Option<Stage>, /** Where that begins in the window. */ pub origin: [f32; 2], /** To go on although the last time was cut off. */ pub left: bool,
     pub page: Page, pub facts: Option<Facts>, /** What the menu calls it. */ pub called: Option<String>, pub face: Option<PathBuf>, /** Its icon's name, once it's installed. */ mark: Option<String>, /** All of the file has been read. */ pub whole: bool, /** Whether to go on waiting for the package's own icon. */ patient: bool,
@@ -79,7 +79,7 @@ impl App {
         let file_name = crate::formats::clean(&path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
         let stage = stage::is_for(&file_name, file.as_ref().map(|f| &f.0)).then(Stage::new);
         App {
-            stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, began, waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
+            stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, bad: HashSet::new(), began, waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
             locals: None, sum: None, plan: None, sign: None, case: None, offer: None, old: None, hurdle: None, needs: vec![], asking: false, job, tall: 0.0, measured: None, turn: false, last: None, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, tree: None, mouse: None, family: String::new(),
         }
     }
@@ -126,7 +126,7 @@ impl App {
             Msg::Found(a) => self.found(a),
             Msg::News(n) => self.news(n),
             // One is only the helper saying it's ready.
-            Msg::Picture(g) => if let Some(k) = self.asked.borrow().get(g.id as usize).cloned() { self.came += 1; self.shown.borrow_mut().insert(k, (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), /* It moves, and changes its size. */ apart: (self.stage.is_some() && !g.mask).then_some(Apart { row: g.w, solid: false }) }))); },
+            Msg::Picture(g) => if let Some(k) = self.asked.borrow().get(g.id as usize).cloned() { self.came += 1; if g.data.is_empty() { self.bad.insert(k.0.clone()); } self.shown.borrow_mut().insert(k, (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), /* It moves, and changes its size. */ apart: (self.stage.is_some() && !g.mask).then_some(Apart { row: g.w, solid: false }) }))); },
             Msg::Interface => { let t = theme::load(); if t != self.theme { self.icons = Icons::new(&t.icon_theme); self.theme = t; self.measured = None; self.shown.borrow_mut().clear(); if let Some(s) = &mut self.stage { s.forget(); } } }
         }
         if new { self.learn(); }
@@ -299,13 +299,16 @@ impl App {
     pub fn picture(&self, f: PathBuf, size: f32) -> Option<Rc<Pixels>> {
         let k = (f, (size * self.scale.get()).round() as u32);
         if let Some(p) = self.shown.borrow().get(&k) { return p.clone(); }
-        self.shown.borrow_mut().insert(k.clone(), None);
         let mut a = self.asked.borrow_mut();
+        // They come one after the other. Whether it can be drawn at all is known after the first.
+        if a[self.came..].iter().any(|o| o.0 == k.0) { return None; }
+        self.shown.borrow_mut().insert(k.clone(), None);
         let mask = k.0.file_stem().is_some_and(|n| n.to_string_lossy().ends_with("-symbolic"));
         self.pics.ask(Want { id: a.len() as u32, file: k.0.clone(), px: k.1, high: k.1, mask, stop: None });
         a.push(k);
         None
     }
+    pub fn is_good(&self, f: &PathBuf) -> bool { !self.bad.contains(f) }
     pub fn icon(&self, names: &[&str], size: f32) -> Option<Rc<Pixels>> { self.picture(self.icons.find(names, size, (size * self.scale.get()).round() as u32)?, size) }
     /// The program's own icon. The theme's version of it looks like everything else, so that comes first.
     pub fn face(&self, size: f32) -> Option<Rc<Pixels>> {
@@ -313,7 +316,7 @@ impl App {
         let mut names: Vec<&str> = self.mark.as_deref().into_iter().chain(own).chain(self.facts.as_ref().map(|f| f.name.as_str())).collect();
         for n in names.clone() { for e in ["-bin", "-stable", "-desktop"] { if let Some(n) = n.strip_suffix(e) { names.push(n); } } }
         let px = (size * self.scale.get()).round() as u32;
-        if let Some(f) = self.icons.find(&names, size, px).or_else(|| self.face.clone()) { return self.picture(f, size); }
+        if let Some(f) = [self.icons.find(&names, size, px), self.face.clone()].into_iter().flatten().find(|f| self.is_good(f)) { return self.picture(f, size); }
         if self.patient && !self.whole { return None; }
         self.icon(&["package-x-generic", "application-x-executable"], size)
     }
@@ -426,6 +429,8 @@ impl Program for App {
         if bare && t < ICONS { w.wake_after(ICONS - t); return false; }
         w.wake_after(PATIENCE.saturating_sub(t));
         self.spawn(|| { theme::refresh_interface(); Msg::Interface });
+        // The other window did that when it had a look at what's installed.
+        if self.stage.is_none() { std::thread::spawn(home::tidy); }
         true
     }
     fn draw(&mut self, p: &mut Painter, w: &mut Window, size: (f32, f32), k: f32) {

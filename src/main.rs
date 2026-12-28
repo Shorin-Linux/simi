@@ -33,6 +33,16 @@ mod shut;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
+/// Pictures from this program in a process of its own. What a stranger's icon wants to have drawn may take for ever, so one that isn't done soon counts as one that can't be drawn.
+fn drawing(done: impl Fn(pictures::Got) + Send + 'static) -> pictures::Pictures {
+    #[cfg(not(test))]
+    let own = || { let mut c = std::process::Command::new("/proc/self/exe"); c.arg("--pictures"); c };
+    // The tests' own program can't.
+    #[cfg(test)]
+    let own = home::tests::painter;
+    pictures::Pictures::with(own, |_| std::time::Duration::from_millis(1500), done)
+}
+
 fn main() {
     let Some(a) = std::env::args_os().nth(1) else { eprintln!("用法：simi 文件"); std::process::exit(2) };
     match a.to_str() {
@@ -53,7 +63,7 @@ fn main() {
     let w = waker.clone();
     let wake = move || if let Ok(w) = w.lock() && let Some(w) = &*w { w.wake(); };
     let (t, k) = (to.clone(), wake.clone());
-    let pics = pictures::Pictures::new(move |g| { t.send(app::Msg::Picture(g)).ok(); k(); });
+    let pics = drawing(move |g| { t.send(app::Msg::Picture(g)).ok(); k(); });
     // It takes longer to start than anything else that's needed.
     pics.prepare();
     let file = app::begin(&path, &to, wake);
