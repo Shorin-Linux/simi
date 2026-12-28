@@ -95,8 +95,8 @@ pub fn join(a: &str, b: &str) -> String { let latin = |c: Option<char>| c.is_som
 /// The text between the head and the card.
 fn note(s: &App) -> Option<String> {
     Some(match &s.page {
-        Page::Ask => match (s.but(), &s.facts) { (Some(t), _) => format!("{}。", words(&t)), (None, Some(f)) if !f.about.is_empty() => f.about.clone(), _ => return None },
-        Page::Match(o) => match &o.but { Some(t) => format!("{}。", words(t)), None if o.again => join(&s.title(), "安装不完整，是否重新安装？"), None => "已自动为您找到适配的软件包，是否安装？".into() },
+        Page::Ask => match (s.but(), &s.facts) { (Some(t), _) => words(&t), (None, Some(f)) if !f.about.is_empty() => f.about.clone(), _ => return None },
+        Page::Match(o) => match &o.but { Some(t) => words(t), None if o.again => join(&s.title(), "安装不完整，是否重新安装？"), None => "已自动为您找到适配的软件包，是否安装？".into() },
         _ => return None,
     })
 }
@@ -122,7 +122,7 @@ pub fn stops(s: &App) -> Vec<Act> {
     v
 }
 /// Label, whether it's the coloured one, what it does, and whether it can be pressed.
-fn buttons(s: &App) -> Vec<(&'static str, bool, Act, bool)> {
+pub fn buttons(s: &App) -> Vec<(&'static str, bool, Act, bool)> {
     let leave = |t| (t, false, Act::Leave, true);
     let old = s.old.is_some() && matches!(s.page, Page::Match(_) | Page::Offline(_));
     old.then_some(("打开", false, Act::Open, true)).into_iter().chain(match &s.page {
@@ -194,7 +194,7 @@ impl<'a> Pen<'a> {
             Face::Sign => (v.child(self.sign(mid(92.0), 66.0, 92.0)), 168.0),
             _ => (v.child(self.icon(mid(SMALL), 43.0 + down, SMALL)), 134.0 + down),
         };
-        let v = if let Face::Ring | Face::Low = p.face { v.child(picture(self.s.moving.clone(), RING * k, self.l.ink).pin(Some(mid(RING) * k), Some((22.0 + down) * k), None, None)) } else { v };
+        let v = if let Face::Ring | Face::Low = p.face { v.child(picture(self.s.moving.clone(), RING * k, self.l.ink).key("ring").pin(Some(mid(RING) * k), Some((22.0 + down) * k), None, None)) } else { v };
         let v = if let Face::Ring | Face::Lines = p.face { v.child(self.log()) } else { v };
         let v = v.child(self.on(self.big(p.title).text_center().cut(if p.file && p.note.is_empty() { Cut::Middle } else { Cut::End }), PAD, y, WIDE));
         if p.note.is_empty() { v } else { v.child(self.on(self.small(p.note).text_center().cut(if p.file { Cut::Middle } else { Cut::Wrap(2) }), PAD, y + 25.0, WIDE)) }
@@ -202,7 +202,7 @@ impl<'a> Pen<'a> {
     /// What pacman or makepkg said last, the newest at the bottom.
     fn log(&self) -> El {
         let (k, n) = (self.k, self.s.lines.len());
-        let c = el().h(68.0 * k).radius(12.0 * k).fill(self.l.card);
+        let c = el().key("log").h(68.0 * k).radius(12.0 * k).fill(self.l.card);
         let (off, shown) = self.s.rise();
         self.on(c.children(self.s.lines.iter().enumerate().map(|(i, t)| {
             let last = i + 1 == n;

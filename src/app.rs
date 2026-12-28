@@ -26,6 +26,7 @@ use crate::pacman::{self, Local, Plan, Trouble};
 use crate::pictures::{Got, Pictures, Want};
 use crate::read::{self, Said};
 use crate::stage::{self, Now, Stage};
+use crate::turn::{Press, Turn, mix, press};
 use crate::versions;
 use crate::view::{self, FACE, LARGE};
 
@@ -62,7 +63,7 @@ pub struct App {
     pub locals: Option<Vec<Local>>, sum: Option<Option<String>>, pub plan: Option<Result<Plan, Trouble>>, pub sign: Option<Sign>,
     case: Option<Arc<Case>>, /** What was offered, for trying again. */ offer: Option<Box<Offer>>, /** The menu entry of what's installed, but not whole. It may be so on purpose. */ pub old: Option<PathBuf>, /** Why the package itself can't be installed. */ hurdle: Option<Trouble>, /** What comes with it. */ pub needs: Vec<String>, /** The password is being asked for. */ pub asking: bool, job: Running,
     /** When it began with what it does. */ pub since: Instant, made: Made, motion: Option<Motion>, /** The picture of that, for this frame. */ pub moving: Option<Rc<Pixels>>, /** What pacman or makepkg said last. */ pub lines: Vec<String>, /** How many there were by then. */ heard: u64, /** When the last ones came, and whether the newest is still on its way up. */ came_up: (Instant, bool),
-    /** The text under the head, and how many lines it takes. */ pub measured: Option<(String, f32)>, /** Something else is there than before. */ turn: bool, /** What was, since when it's giving way, and whether that comes first. */ last: Option<(view::El, Instant, bool)>, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, pub down: Option<Act>, tree: Option<view::El>, mouse: Option<(f32, f32)>, family: String,
+    /** The text under the head, and how many lines it takes. */ pub measured: Option<(String, f32)>, /** Something else is there than before. */ turn: bool, /** The page before, while it's giving way. */ last: Option<Turn>, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, pub down: Option<Press>, tree: Option<view::El>, mouse: Option<(f32, f32)>, family: String,
 }
 
 /// What's being installed, and what people call it. It goes on when the window doesn't.
@@ -73,9 +74,6 @@ const PATIENCE: Duration = Duration::from_millis(600);
 /// So long after the start the window opens, whatever is still missing. For icons alone it doesn't wait as long.
 pub const LATEST: Duration = Duration::from_millis(400);
 const ICONS: Duration = Duration::from_millis(200);
-/// How long a page takes to give way to the next, and how long that waits if there's too much of both.
-const FADE: f32 = 0.25;
-const LATER: f32 = 0.22;
 /// A line's way up into its place.
 const RISE: Duration = Duration::from_millis(250);
 /// How often what others say is looked at.
@@ -94,7 +92,7 @@ struct Motion { what: Option<What>, since: Instant, /** How far the ring is fill
 #[derive(Default)]
 struct Made { kept: RefCell<HashMap<(u8, u32), (Rc<Pixels>, u32)>>, count: Cell<u32>, ring: Option<Ring>, strip: Option<Strip> }
 /// Their numbers begin here. Those of files begin at 0.
-const OWN: u32 = 1 << 24;
+pub const OWN: u32 = 1 << 24;
 impl Made { fn next(&self) -> u32 { self.count.set((self.count.get() + 1) % OWN); OWN + self.count.get() } }
 
 impl App {
@@ -326,8 +324,13 @@ impl App {
             _ => {}
         }
     }
-    /// What a press there would do.
-    fn under(&self, x: f32, y: f32) -> Option<Act> { self.tree.as_ref()?.hit(x, y, &|e| e.action.is_some())?.action }
+    /// The button that's meant by a press there.
+    fn under(&self, x: f32, y: f32) -> Option<Press> { let t = self.tree.as_ref()?; self.last.as_ref().filter(|l| !l.is_over()).map_or_else(|| press(t, x, y), |l| l.press(t, x, y)).filter(|p| self.is_there(p)) }
+    /// Whether there's still such a button, wherever it is by now.
+    fn is_there(&self, p: &Press) -> bool {
+        if let Act::Row(_) = p.act { return view::stops(self).contains(&p.act); }
+        if self.stage.is_some() { self.stage_buttons() } else { view::buttons(self) }.iter().any(|b| (b.0, b.2, b.3) == (&p.key, p.act, true))
+    }
     fn fit(&mut self, p: &mut Painter, w: &mut Window) {
         self.measured = view::measure(self, p, self.scale.get());
         let (wide, high) = view::size(self);
@@ -341,7 +344,7 @@ impl App {
     /// Makes the picture that moves as it is now, and sees to it that the next one comes.
     fn move_on(&mut self, l: &Look, w: &mut Window) {
         // What's fading away goes on for so long.
-        let Some(m) = self.moves().or(self.last.as_ref().filter(|l| l.2).map(|_| Moves::Strip)) else { (self.motion, self.moving) = (None, None); return };
+        let Some(m) = self.moves().or(self.last.as_ref().filter(|l| l.found).map(|_| Moves::Strip)) else { (self.motion, self.moving) = (None, None); return };
         let (now, what) = (Instant::now(), match m { Moves::Strip => None, Moves::Ring(w, _) => Some(w) });
         let o = self.motion.take().filter(|o| o.what == what).unwrap_or(Motion { what, since: now, part: 0.0, at: now });
         let (t, q) = (now.duration_since(o.since).as_secs_f32(), self.scale.get() * view::grown(self));
@@ -490,7 +493,7 @@ impl Program for App {
             Event::Down { button: Button::Left, x, y, .. } if self.stage.is_some() && self.stage_down((x, y)) => { self.at = None; w.set_cursor(Cursor::Grabbing); }
             Event::Up { button: Button::Left, .. } if self.stage_is_held() => { self.stage_up(w, true); w.set_cursor(Cursor::Default); }
             Event::Down { button: Button::Left, x, y, .. } => { self.down = self.under(x, y); self.at = None; }
-            Event::Up { button: Button::Left, x, y } => if let Some(a) = self.down.take() && self.under(x, y) == Some(a) { self.act(a, w); },
+            Event::Up { button: Button::Left, x, y } => if let Some(p) = self.down.take() && p.is_on(x, y) && self.is_there(&p) { self.act(p.act, w); },
             Event::Scroll { dy, .. } if self.open.is_some() => self.scroll += dy,
             _ => return,
         }
@@ -536,36 +539,40 @@ impl Program for App {
         self.origin = [((size.0 / k - wide) / 2.0).max(0.0).round(), ((size.1 / k - high) / 2.0).max(0.0).round()];
         put(p, &self.made(0, 0, |id| (slope(id, l.a, l.b), 0)).0, [0.0, 0.0, size.0, size.1], 1.0);
         if self.stage.is_some() {
+            self.last.take_if(|l| l.is_over());
+            let new = self.stage.as_ref().is_some_and(Stage::is_turning);
             let t = self.stage_draw(p, w, &l, k);
+            if new { self.last = self.tree.take().map(|page| Turn { page, since: Instant::now(), found: false, hot: String::new() }); }
             if let Some((x, y)) = self.mouse && !self.stage_is_held() { self.hot = t.hit(x, y, &|e| e.action.is_some()).map_or(String::new(), |e| e.key.clone()); }
             self.tree = Some(t);
             return;
         }
         let place = [self.origin[0], self.origin[1], wide, high];
         let strip = |t: &view::El| t.find(&|e| e.key == "strip").is_some();
-        // Its first step comes at once.
-        let part = |since: Instant, late: f32| ease(EASE, (since.elapsed().as_secs_f32() + 0.016 - late) / FADE);
-        let late = |l: &(view::El, Instant, bool)| if l.2 { LATER } else { 0.0 };
-        self.last.take_if(|l| part(l.1, late(l)) >= 1.0 || l.0.rect != place);
-        // A page that's still on its way is let in before the next one takes its place.
-        let held = if self.turn && self.last.is_some() { self.tree.take().filter(|o| o.rect == place) } else { None };
+        self.last.take_if(|l| l.is_over() || l.page.rect != place);
+        // A page that has begun to come is let in before the next one takes its place.
+        let held = if self.turn && self.last.as_ref().is_some_and(Turn::has_come) { self.tree.take().filter(|o| o.rect == place) } else { None };
         let t = match held {
             Some(mut t) => { if let Some(m) = &self.moving { renew(&mut t, m); } t }
             None => {
                 let mut t = view::view(self, &l);
                 t.layout(p, k, place);
                 if let Some(e) = t.find(&|e| e.key == "open") { self.scroll = e.scroll.unwrap_or(0.0); }
-                if std::mem::take(&mut self.turn) && self.last.is_none() { self.last = self.tree.take().filter(|o| o.rect == t.rect).map(|o| { let first = strip(&o) && !strip(&t); (o, Instant::now(), first) }); }
+                if std::mem::take(&mut self.turn) && self.last.is_none() { self.last = self.tree.take().filter(|o| o.rect == t.rect).map(|page| { let found = strip(&page) && !strip(&t); Turn { page, since: Instant::now(), found, hot: self.hot.clone() } }); }
                 t
             }
         };
         let ground = std::mem::take(&mut p.quads);
-        if let (Some((o, _, true)), Some(m)) = (&mut self.last, &self.moving) { renew(o, m); }
-        if let Some((o, ..)) = &self.last { o.paint(p, k, "", false); }
+        if let Some(o) = &mut self.last {
+            if let Some(m) = &self.moving { renew(&mut o.page, m); }
+            // The log doesn't change with the page.
+            if let Some(n) = t.find(&|e| e.key == "log") { take_over(&mut o.page, n); }
+            o.page.paint(p, k, &o.hot, false);
+        }
         let old = std::mem::take(&mut p.quads);
         t.paint(p, k, &self.hot, self.down.is_some());
         if let Some(l) = &self.last {
-            if old == p.quads { self.last = None; } else { p.quads = mix(&old, &p.quads, 1.0 - part(l.1, 0.0), part(l.1, late(l))); w.redraw_briefly(); }
+            if old == p.quads { self.last = None; } else { p.quads = mix(&old, &p.quads, l.at(), l.pace()); w.redraw_briefly(); }
         }
         p.quads.splice(0..0, ground);
         // Something else may be under the pointer now.
@@ -579,11 +586,14 @@ fn is_last(n: &News) -> bool { matches!(n, News::Done(..) | News::Back | News::F
 /// Whether it's the same it's doing, only further.
 pub fn same(a: &Doing, b: &Doing) -> bool { std::mem::discriminant(a) == std::mem::discriminant(b) }
 
-/// The packages go on passing by on a page that's fading.
+/// What moves goes on on a page that's fading.
 fn renew(e: &mut view::El, now: &Rc<Pixels>) {
-    if e.key == "strip" && let Some(p) = &mut e.pic && p.0.w == now.w { p.0 = now.clone(); }
+    if (e.key == "strip" || e.key == "ring") && let Some(p) = &mut e.pic && p.0.w == now.w { p.0 = now.clone(); }
     for k in &mut e.kids { renew(k, now); }
 }
+
+/// Puts something of the new page into the old one, so that it stays.
+fn take_over(e: &mut view::El, new: &view::El) { if e.key == new.key { *e = new.clone(); } else { for k in &mut e.kids { take_over(k, new); } } }
 
 /// A picture just there.
 pub fn put(p: &mut Painter, i: &Rc<Pixels>, rect: [f32; 4], shown: f32) {
@@ -591,34 +601,9 @@ pub fn put(p: &mut Painter, i: &Rc<Pixels>, rect: [f32; 4], shown: f32) {
     p.push(Quad { rect, clip: [0.0; 4], uv: [0.0, 0.0, i.w as f32, i.h as f32], color: [255, 255, 255, (shown.clamp(0.0, 1.0) * 255.0).round() as u8], radius: 0.0, line: 0.0, kind: Kind::Apart, apart: i.id });
 }
 
-/// Between two pages: what only one of them has fades, `gone` and `come` being how much of it shows. What both have stays as it is, also if it moves.
-fn mix(old: &[Quad], new: &[Quad], gone: f32, come: f32) -> Vec<Quad> {
-    let at = |q: &Quad, k: f32| { let mut q = *q; q.color[3] = (f32::from(q.color[3]) * k).round() as u8; q };
-    let same = |a: &Quad, b: &Quad| a == b || a.kind == Kind::Apart && b.kind == Kind::Apart && a.apart.min(b.apart) >= OWN && a.rect == b.rect;
-    let (mut out, mut i) = (Vec::with_capacity(old.len() + new.len()), 0);
-    for q in new {
-        let Some(n) = old[i..].iter().position(|o| same(o, q)) else { out.push(at(q, come)); continue };
-        out.extend(old[i..i + n].iter().map(|q| at(q, gone)));
-        out.push(*q);
-        i += n + 1;
-    }
-    out.extend(old[i..].iter().map(|q| at(q, gone)));
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn between_two_pages() {
-        let q = |x: f32, a: u8| Quad { rect: [x, 0.0, 9.0, 9.0], clip: [0.0; 4], uv: [0.0; 4], color: [1, 2, 3, a], radius: 0.0, line: 0.0, kind: Kind::Rect, apart: 0 };
-        let (old, new) = ([q(0.0, 255), q(1.0, 200), q(9.0, 255)], [q(0.0, 255), q(2.0, 100), q(9.0, 255), q(3.0, 100)]);
-        assert_eq!(mix(&old, &new, 0.75, 0.25), [q(0.0, 255), q(2.0, 25), q(1.0, 150), q(9.0, 255), q(3.0, 25)]);
-        assert_eq!(mix(&new, &new, 0.5, 0.5), new);
-        // One that moves is another picture every time.
-        let m = |n: u32, x: f32| Quad { kind: Kind::Apart, apart: n, ..q(x, 255) };
-        assert_eq!(mix(&[m(OWN + 1, 0.0), m(3, 5.0)], &[m(OWN + 2, 0.0), m(4, 5.0)], 0.0, 0.5), [m(OWN + 2, 0.0), Quad { color: [1, 2, 3, 128], ..m(4, 5.0) }, Quad { color: [1, 2, 3, 0], ..m(3, 5.0) }]);
-    }
     #[test]
     fn whose_signature() {
         let good = "[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG 498EF247F340C1E0 Fabian Bornschein <fabiscafe@archlinux.org>\n[GNUPG:] VALIDSIG 5E6D 2026\n[GNUPG:] TRUST_FULLY 0 pgp\n";

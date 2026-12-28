@@ -21,7 +21,7 @@ use crate::install::{Doing, Job, News, Why};
 use crate::pacman::Trouble;
 use crate::look::Look;
 use crate::view::{self, El, Face, LARGE, Pen, Plain, SIZE, SMALL, at_work, join, why, words};
-use crate::{entry, formats};
+use crate::{entry, formats, turn};
 
 /// What's installed of the same program.
 #[derive(Clone, Debug)]
@@ -38,11 +38,15 @@ enum Scene {
 }
 
 pub struct Stage {
-    pub image: Image, pub name: String, now: Now, /** The package it can't start without. */ tool: &'static str, scene: Scene, aim: Aim, /** The scene's first frame. */ since: Option<Instant>, /** Whether it fades in. */ soft: bool, /** What the last frame drew. */ last: Vec<Quad>, /** The last one of the scene before: whatever is in both stays as it is. */ old: Vec<Quad>,
+    pub image: Image, pub name: String, now: Now, /** The package it can't start without. */ tool: &'static str, scene: Scene, aim: Aim, /** The scene's first frame. */ since: Option<Instant>, /** Whether it fades in. */ soft: bool, /** What the last frame drew. */ last: Drawn, /** The last one of the scene before. */ old: Drawn,
     /** Where the pointer took hold of the icon, and where it is now. */ grab: Option<[(f32, f32); 2]>, /** It goes back from there. */ back: Option<(Instant, (f32, f32))>, /** It goes into the folder from there. */ drop: Option<(Instant, (f32, f32))>,
     /** Whether the icon is over the folder, since when, and how large the folder was then. */ hot: (bool, Instant, f32),
     job: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>, Instant)>, part: f32, /** Not even what's missing is to be installed: it goes back to the start once that has stopped. */ away: bool, /** What came of it while the icon was still on its way. */ came: Option<Result<Kept, No>>,
 }
+
+/// A frame, and what it takes to show it again.
+#[derive(Default)]
+struct Drawn { quads: Vec<Quad>, pictures: Vec<Rc<Pixels>>, place: (u32, f32, [f32; 2]) }
 
 /// Where everything is on the first page.
 const ICON: [f32; 4] = [68.0, 68.0, 120.0, 120.0];
@@ -55,7 +59,6 @@ const REST: f32 = ROUND * 2.0 + 0.5;
 const FLY: f32 = 0.3;
 const BACK: f32 = 0.25;
 const GROW: f32 = 0.2;
-const FADE: f32 = 0.25;
 /// How long it may take before the window says that it's still at it.
 const SLOW: f32 = 0.7;
 
@@ -98,8 +101,10 @@ fn now(i: &Image, f: &File, path: &Path) -> Now {
 }
 
 impl Stage {
-    pub fn new() -> Self { Stage { image: Image::default(), name: String::new(), now: Now::Nothing, tool: "", scene: Scene::Reading, aim: Aim::Put, since: None, soft: false, last: vec![], old: vec![], grab: None, back: None, drop: None, hot: (false, Instant::now(), 0.0), job: None, part: 0.0, away: false, came: None } }
+    pub fn new() -> Self { Stage { image: Image::default(), name: String::new(), now: Now::Nothing, tool: "", scene: Scene::Reading, aim: Aim::Put, since: None, soft: false, last: Drawn::default(), old: Drawn::default(), grab: None, back: None, drop: None, hot: (false, Instant::now(), 0.0), job: None, part: 0.0, away: false, came: None } }
     pub fn is_reading(&self) -> bool { self.scene == Scene::Reading }
+    /// Another scene is there than in the last frame.
+    pub fn is_turning(&self) -> bool { self.soft && self.since.is_none() }
     fn go(&mut self, s: Scene) { let new = std::mem::discriminant(&s) != std::mem::discriminant(&self.scene); self.scene = s; if new { self.old = std::mem::take(&mut self.last); (self.since, self.soft, self.grab, self.back, self.drop, self.hot) = (None, true, None, None, None, (false, Instant::now(), 0.0)); } }
     fn heat(&mut self, on: bool) { if self.hot.0 != on { self.hot = (on, Instant::now(), self.warmth()); } }
     /// How long until the window says that it's installing, if it's doing that and doesn't say so yet.
@@ -287,7 +292,7 @@ impl App {
 
     /// What can be reached with the keys.
     pub fn stage_stops(&self) -> Vec<Act> { (self.stage.as_ref().is_some_and(|s| s.scene == Scene::Ask)).then_some(Act::Carry).into_iter().chain(self.stage_buttons().into_iter().filter(|b| b.3).map(|b| b.2)).collect() }
-    fn stage_buttons(&self) -> Vec<(&'static str, bool, Act, bool)> {
+    pub fn stage_buttons(&self) -> Vec<(&'static str, bool, Act, bool)> {
         let Some(s) = &self.stage else { return vec![] };
         let (leave, close, again) = (("取消", false, Act::Leave, true), ("关闭", false, Act::Leave, true), |t| (t, true, Act::Again, !self.asking));
         match &s.scene {
@@ -391,18 +396,18 @@ impl App {
             }
             put(p, &i, r, seen);
         }
-        if s.soft && since < FADE {
-            let part = ease([0.25, 0.1, 0.25, 1.0], (since + 0.016) / FADE);
-            for q in &mut p.quads[from..] {
-                let a = |o: &Quad| f32::from(o.color[3]);
-                let was = s.old.iter().find(|o| Quad { color: [o.color[0], o.color[1], o.color[2], q.color[3]], ..**o } == *q).map_or(0.0, a);
-                q.color[3] = (was + (a(q) - was) * part).round() as u8;
-            }
+        // Where it was, and whether the letters are still where they were in the painter's memory.
+        let place = (p.epoch, q, origin);
+        if s.soft && s.old.place == place && !turn::is_over(since + 0.016, turn::PACE) {
+            let v = turn::mix(&s.old.quads, &p.quads[from..], since + 0.016, turn::PACE);
+            p.quads.truncate(from);
+            p.quads.extend(v);
+            for i in &s.old.pictures { if !p.apart.iter().any(|a| a.id == i.id) { p.apart.push(i.clone()); } }
             moves = true;
         }
         if let Some(t) = s.busy_in() { w.wake_after(Duration::from_secs_f32(t + 0.01)); }
         if moves { w.redraw_briefly(); }
-        if let Some(s) = &mut self.stage { s.since.get_or_insert(shown); s.last = p.quads[from..].to_vec(); }
+        if let Some(s) = &mut self.stage { s.since.get_or_insert(shown); s.last = Drawn { quads: p.quads[from..].to_vec(), pictures: p.apart.clone(), place }; }
         t
     }
     /// What time alone brings about.
