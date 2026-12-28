@@ -177,7 +177,7 @@ impl Recipe {
         for (n, b) in &self.files { fs::write(d.join("recipe").join(n), b)?; }
         fs::write(d.join("pacman.conf"), "[options]\nArchitecture = auto\n")?;
         // Packed quickly, as it's unpacked again right away.
-        fs::write(d.join("makepkg.conf"), "source /etc/makepkg.conf\nunset SRCPKGDEST LOGDEST GPGKEY\nexport PKGDEST=/build/to SRCDEST=/build/from BUILDDIR=/build/work PACKAGER='simi <simi@localhost>'\nPKGEXT=.pkg.tar.zst\nCOMPRESSZST=(zstd -c -q -T0 -1 -)\nBUILDENV=(!distcc !color !ccache !check !sign)\nOPTIONS+=(!debug)\n")
+        fs::write(d.join("makepkg.conf"), "source /etc/makepkg.conf\nunset SRCPKGDEST LOGDEST GPGKEY\nexport PKGDEST=/build/to SRCDEST=/build/from BUILDDIR=/build/work PACKAGER='simi <simi@localhost>'\nMAKEFLAGS=${MAKEFLAGS:--j$(nproc)}\nPKGEXT=.pkg.tar.zst\nCOMPRESSZST=(zstd -c -q -T0 -1 -)\nBUILDENV=(!distcc !color !ccache !check !sign)\nOPTIONS+=(!debug)\n")
     }
 }
 
