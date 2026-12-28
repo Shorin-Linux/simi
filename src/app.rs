@@ -105,7 +105,7 @@ impl App {
             // By its name it should have been one.
             Msg::Said(Said::Other) if self.stage.is_some() && crate::image::bare(&self.file_name) != self.file_name => self.stage_bad("文件已损坏"),
             Msg::Said(Said::Name(n)) => self.called = Some(n),
-            Msg::Said(Said::Icon(b)) => self.face = keep(&b),
+            Msg::Said(Said::Icon(b)) => self.face = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).and_then(|d| keep(&b, &d)),
             Msg::Said(Said::Whole(more)) => {
                 self.whole = true;
                 if let Some(f) = &mut self.facts && !more.is_empty() { if !f.script.is_empty() { f.script += "\n\n"; } f.script += &more; }
@@ -341,11 +341,10 @@ fn entry(name: &str, version: &str) -> Option<(PathBuf, crate::formats::Entry)> 
 }
 
 /// The package's icon in a file, where the helper that draws it can read it.
-fn keep(b: &[u8]) -> Option<PathBuf> {
+pub fn keep(b: &[u8], d: &std::path::Path) -> Option<PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let end = if b.starts_with(b"\x89PNG") { "png" } else { "svg" };
-    let d = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute())?;
     let f = d.join(format!("simi-{}.{end}", std::process::id()));
     std::fs::remove_file(&f).ok();
     std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&f).and_then(|mut o| o.write_all(b)).ok()?;

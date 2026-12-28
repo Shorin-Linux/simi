@@ -17,6 +17,7 @@ mod read;
 mod squash;
 mod stage;
 mod table;
+mod thumb;
 mod unpack;
 mod versions;
 mod view;
@@ -34,12 +35,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
 /// Pictures from this program in a process of its own. What a stranger's icon wants to have drawn may take for ever, so one that isn't done soon counts as one that can't be drawn.
-fn drawing(done: impl Fn(pictures::Got) + Send + 'static) -> pictures::Pictures {
+fn drawing(how: &'static str, done: impl Fn(pictures::Got) + Send + 'static) -> pictures::Pictures {
     #[cfg(not(test))]
-    let own = || { let mut c = std::process::Command::new("/proc/self/exe"); c.arg("--pictures"); c };
+    let own = move || { let mut c = std::process::Command::new("/proc/self/exe"); c.arg(how); c };
     // The tests' own program can't.
     #[cfg(test)]
-    let own = home::tests::painter;
+    let (own, _) = (home::tests::painter, how);
     pictures::Pictures::with(own, |_| std::time::Duration::from_millis(1500), done)
 }
 
@@ -48,6 +49,9 @@ fn main() {
     match a.to_str() {
         Some("--read") => return read::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
         Some("--pictures") => return pictures::serve(true),
+        // One that can't even start programs, which only the rarest pictures take.
+        Some("--icon") => { shut::shut_in(shut::Needs::Nothing); return pictures::serve(true) }
+        Some("--thumbnail") => std::process::exit(thumb::make(std::env::args_os().skip(2)).map_or(1, |()| 0)),
         Some("--version") => return println!("simi {}", option_env!("BOWU_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))),
         _ => {}
     }
@@ -63,7 +67,7 @@ fn main() {
     let w = waker.clone();
     let wake = move || if let Ok(w) = w.lock() && let Some(w) = &*w { w.wake(); };
     let (t, k) = (to.clone(), wake.clone());
-    let pics = drawing(move |g| { t.send(app::Msg::Picture(g)).ok(); k(); });
+    let pics = drawing("--pictures", move |g| { t.send(app::Msg::Picture(g)).ok(); k(); });
     // It takes longer to start than anything else that's needed.
     pics.prepare();
     let file = app::begin(&path, &to, wake);

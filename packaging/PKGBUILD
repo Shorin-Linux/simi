@@ -54,6 +54,7 @@ package() {
   install -Dm644 simi.desktop -t "$pkgdir/usr/share/applications"
   install -Dm644 simi.xml -t "$pkgdir/usr/share/mime/packages"
   install -Dm644 apps.png -t "$pkgdir/usr/share/simi"
+  install -Dm644 simi.thumbnailer -t "$pkgdir/usr/share/thumbnailers"
   local size
   for size in 16 24 32 48 64 128 256 512; do
     install -Dm644 "icons/$size.png" "$pkgdir/usr/share/icons/hicolor/${size}x$size/apps/simi.png"

@@ -337,7 +337,7 @@ fn bring(n: &New, to: &Path, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<bool> {
 const SIZES: [u32; 13] = [16, 22, 24, 32, 36, 48, 64, 72, 96, 128, 192, 256, 512];
 fn drawn(f: &Path, size: u32) -> Option<Got> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let p = crate::drawing(move |g| { tx.send(g).ok(); });
+    let p = crate::drawing("--pictures", move |g| { tx.send(g).ok(); });
     p.ask(Want { id: 0, file: f.to_owned(), px: size, high: size, mask: false, stop: None });
     rx.recv_timeout(Duration::from_secs(10)).ok().filter(|g| !g.data.is_empty() && g.w.max(g.h) <= size)
 }
