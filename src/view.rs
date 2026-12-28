@@ -264,8 +264,8 @@ fn plain(s: &App) -> Option<Plain> {
 pub fn view(s: &App, l: &Look) -> El {
     let (p, k) = (Pen::new(s, l), grown(s));
     let mut v = col().w_full().h_full();
-    // They're at hand once they're needed.
-    match &s.page { Page::Ask | Page::Match(_) => { s.face(SMALL * k); } Page::Work { .. } => { s.face(LARGE * k); } Page::Search if s.moving.is_some() => { s.face(CARD * k); } _ => {} }
+    // They're at hand once they're needed. Looking for one mustn't hold up the first frame.
+    match &s.page { Page::Ask | Page::Match(_) => { s.face(SMALL * k); } Page::Work { .. } => { s.face(LARGE * k); } Page::Search if s.is_seen() => { s.face(CARD * k); } _ => {} }
     if let Some(m) = plain(s) { return p.middle(v, m).child(p.buttons(buttons(s))); }
     let facts = facts(s);
     v = match (&s.page, &s.facts) {

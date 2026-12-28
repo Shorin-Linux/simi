@@ -383,6 +383,8 @@ impl App {
         None
     }
     pub fn is_good(&self, f: &PathBuf) -> bool { !self.bad.contains(f) }
+    /// Something has been drawn already.
+    pub fn is_seen(&self) -> bool { self.tree.is_some() }
     /// The icon of whatever the window is for.
     pub fn own_face(&self, size: f32) -> Option<Rc<Pixels>> { if self.stage.is_some() { self.stage_icon(size) } else { self.face(size) } }
     pub fn icon(&self, names: &[&str], size: f32) -> Option<Rc<Pixels>> { self.picture(self.icons.find(names, size, (size * self.scale.get()).round() as u32)?, size) }
