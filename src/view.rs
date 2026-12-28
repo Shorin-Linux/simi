@@ -40,7 +40,6 @@ struct Fact { label: &'static str, value: String, warn: bool, /** All of it, if 
 fn facts(s: &App) -> Vec<Fact> {
     let mut v = vec![];
     let mut add = |label, value: String, warn, more| v.push(Fact { label, value, warn, more });
-    let list = |v: &[String]| if v.len() <= 3 { (v.join("、"), None) } else { (format!("{} 等 {} 个", v[..2].join("、"), v.len()), Some(v.join("\n"))) };
     // Also what's only needed for building it.
     if let Page::Match(o) = &s.page && o.but.is_none() {
         let needs = o.brings();
@@ -55,6 +54,12 @@ fn facts(s: &App) -> Vec<Fact> {
     let (value, warn) = match &s.sign { None => (String::new(), false), Some(Sign::Repo(r)) => (r.clone(), false), Some(Sign::By(n)) => (n.clone(), false), Some(Sign::Strange) => ("未知签名".into(), true), Some(Sign::Wrong | Sign::None) => ("没有签名".into(), true) };
     add("来源", value, warn, None);
     v
+}
+/// Names in one line, and all of them if that takes more.
+fn list(v: &[String]) -> (String, Option<String>) {
+    let long = |n: usize| v.iter().take(n).map(|s| s.chars().count() + 1).sum::<usize>() > if n < v.len() { 26 } else { 34 };
+    if v.len() == 1 || v.len() <= 3 && !long(3) { return (v.join("、"), None); }
+    (format!("{} 等 {} 个", v[..if long(2) { 1 } else { 2 }].join("、"), v.len()), Some(v.join("\n")))
 }
 /// What would be installed with it: those it names itself first, then what these need.
 fn needs(s: &App) -> Vec<String> {
@@ -109,7 +114,8 @@ pub fn stops(s: &App) -> Vec<Act> {
 /// Label, whether it's the coloured one, what it does, and whether it can be pressed.
 fn buttons(s: &App) -> Vec<(&'static str, bool, Act, bool)> {
     let leave = |t| (t, false, Act::Leave, true);
-    match &s.page {
+    let old = s.old.is_some() && matches!(s.page, Page::Match(_) | Page::Offline(_));
+    old.then_some(("打开", false, Act::Open, true)).into_iter().chain(match &s.page {
         Page::Ask | Page::Match(_) => if s.but().is_some() { vec![leave("关闭")] } else { vec![leave("取消"), (s.verb(), true, Act::Main, s.ready())] },
         Page::Reading | Page::Search => vec![leave("取消")],
         Page::Nothing | Page::Bad(_) => vec![leave("关闭")],
@@ -121,7 +127,7 @@ fn buttons(s: &App) -> Vec<(&'static str, bool, Act, bool)> {
         Page::Failed(Why::Changed) => vec![leave("关闭")],
         Page::Failed(Why::Pacman(Trouble::Offline | Trouble::Server)) => vec![("查看日志", false, Act::Log, true), leave("关闭"), ("重试", true, Act::Again, true)],
         Page::Failed(_) => vec![("查看日志", false, Act::Log, true), leave("关闭")],
-    }
+    }).collect()
 }
 
 /// How large the window has to be for this page.
@@ -153,8 +159,8 @@ fn head(s: &App, l: &Look) -> El {
             (title.clone(), if name == title { v } else { format!("{name} {v}") }, Cut::End)
         }
         Page::Work { doing, .. } => (join("正在安装", &title), at_work(doing.as_ref()), Cut::End),
-        Page::Done { version, bad, .. } => (join(&title, "已安装"), if *bad { "安装脚本运行失败".into() } else { version.clone() }, Cut::End),
-        Page::Left => (words(&Trouble::Left), format!("{}？", join("是否继续安装", &title)), Cut::End),
+        Page::Done { version, bad, .. } => (join(&title, "已安装"), if *bad { "安装后的脚本运行失败".into() } else { version.clone() }, Cut::End),
+        Page::Left => (words(&Trouble::Left), format!("{}？", join("是否仍要安装", &title)), Cut::End),
         Page::Failed(w) => (failed(&title), why(w), Cut::Wrap(2)),
     };
     let icon = if sign { warn::sign(s.scale.get(), 52.0 * l.k()) } else { s.face(FACE) };
@@ -237,6 +243,13 @@ fn fact(l: &Look, i: usize, f: &Fact, open: bool) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn names_in_a_row() {
+        let l = |s: &str| list(&s.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!([l("gtk3"), l("nss nspr gtk3"), l("libayatana-appindicator-glib-of-some-length")].map(|x| x.1), [None, None, None]);
+        assert_eq!([l("nss nspr gtk3 cups").0, l("libayatana-appindicator ayatana-ido gtk3 cups").0, l("libayatana-appindicator libdbusmenu-gtk3").0], ["nss、nspr 等 4 个", "libayatana-appindicator 等 4 个", "libayatana-appindicator 等 2 个"]);
+        assert_eq!(l("a b c d").1.unwrap(), "a\nb\nc\nd");
+    }
     #[test]
     fn names_and_words() {
         assert_eq!([join("微信", "已安装"), join("Google Chrome", "已安装"), join("正在安装", "QQ"), join("正在安装", "微信")], ["微信已安装", "Google Chrome 已安装", "正在安装 QQ", "正在安装微信"]);

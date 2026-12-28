@@ -40,6 +40,8 @@ pub fn entries(name: &str, version: &str) -> Vec<PathBuf> {
 
 /// Whether an installed package's files are there and as they were packed. It's in the list of what's installed even if pacman was stopped while writing them.
 pub fn is_whole(name: &str) -> bool {
+    // Without its lists, pacman finds nothing wrong.
+    if std::fs::read_dir(LOCAL).into_iter().flatten().flatten().any(|e| check::name_of(&e.path()) == Some(name) && check::is_torn(&e.path())) { return false; }
     let Ok(o) = Command::new(PACMAN).args(["-Qkk", "--", name]).env("LC_ALL", "C").stdin(Stdio::null()).output() else { return true };
     o.status.success() || !lacks(&String::from_utf8_lossy(&o.stderr))
 }

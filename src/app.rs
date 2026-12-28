@@ -23,7 +23,7 @@ use crate::read::{self, Said};
 use crate::versions;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Act { /** The coloured button. */ Main, /** 取消 or 关闭. */ Leave, Again, Log, /** Opens a row, or closes it. */ Row(usize) }
+pub enum Act { /** The coloured button. */ Main, /** 取消 or 关闭. */ Leave, /** What's there already, although it isn't whole. */ Open, Again, Log, /** Opens a row, or closes it. */ Row(usize) }
 
 /// How well the file's signature holds, and whose it is.
 #[derive(Clone, PartialEq, Debug)]
@@ -33,7 +33,7 @@ pub enum Msg {
     Said(Said), Locals(Vec<Local>),
     /** It can't be read at all: why. */ Bad(&'static str),
     /** The file's sum, and when it was read. */ Sum(Option<String>), Plan(Result<Plan, Trouble>), Sign(Sign),
-    Found(Answer), News(News), Picture(Got), Interface,
+    Found(Answer, Option<Local>), News(News), Picture(Got), Interface,
 }
 
 /// What's in the window.
@@ -51,7 +51,7 @@ pub struct App {
     path: PathBuf, pub file_name: String, file: Option<(File, install::Stamp)>,
     pub page: Page, pub facts: Option<Facts>, /** What the menu calls it. */ pub called: Option<String>, face: Option<PathBuf>, /** Its icon's name, once it's installed. */ mark: Option<String>, /** All of the file has been read. */ whole: bool, /** Whether to go on waiting for the package's own icon. */ patient: bool,
     pub locals: Option<Vec<Local>>, sum: Option<Option<String>>, pub plan: Option<Result<Plan, Trouble>>, pub sign: Option<Sign>,
-    /** What was offered, for trying again. */ offer: Option<Box<Offer>>, /** The password is being asked for. */ pub asking: bool, job: Running,
+    /** What was offered, for trying again. */ offer: Option<Box<Offer>>, /** The menu entry of what's installed, but not whole. It may be so on purpose. */ pub old: Option<PathBuf>, /** The password is being asked for. */ pub asking: bool, job: Running,
     tall: f32, /** What that height is for. */ stage: u8, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, down: Option<Act>, tree: crate::view::El, mouse: Option<(f32, f32)>, family: String,
 }
 
@@ -68,7 +68,7 @@ impl App {
         let file_name = crate::formats::clean(&path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
         App {
             icons: Icons::new(&theme.icon_theme), theme, pics, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
-            locals: None, sum: None, plan: None, sign: None, offer: None, asking: false, job, tall: 0.0, stage: 0, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, tree: bowu_ui::el::el(), mouse: None, family: String::new(),
+            locals: None, sum: None, plan: None, sign: None, offer: None, old: None, asking: false, job, tall: 0.0, stage: 0, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, tree: bowu_ui::el::el(), mouse: None, family: String::new(),
         }
     }
     /// Does something on another thread, and has what comes of it sent here.
@@ -106,13 +106,13 @@ impl App {
             Msg::Sum(s) => { if s.is_none() { self.page = Page::Bad("无法读取文件".into()); } self.sum = Some(s); }
             Msg::Plan(p) => { if p == Err(Trouble::Broken) { self.page = Page::Bad("安装包已损坏".into()); } self.plan = Some(p); }
             Msg::Sign(s) => { if s == Sign::Wrong { self.page = Page::Bad("安装包与签名不符，可能已损坏".into()); } self.sign = Some(s); }
-            Msg::Found(a) => match a {
+            Msg::Found(a, old) => { self.old = old.and_then(|l| entry(&l.name, &l.version)).map(|e| e.0); match a {
                 Answer::Offer(o) => self.page = Page::Match(o),
                 Answer::Have { title, name, version } => { if title.is_some() { self.called = title; } self.done(&name, version, false); }
                 Answer::None => self.page = Page::Nothing,
                 Answer::Offline => self.page = Page::Offline(Trouble::Offline),
                 Answer::Server => self.page = Page::Offline(Trouble::Server),
-            },
+            } }
             Msg::News(n) => self.news(n),
             Msg::Picture(g) => { if let Some(k) = self.asked.borrow().get(g.id as usize).cloned() { self.shown.borrow_mut().insert(k, (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), apart: None }))); } }
             Msg::Interface => { let t = theme::load(); if t != self.theme { self.icons = Icons::new(&t.icon_theme); self.theme = t; self.shown.borrow_mut().clear(); } }
@@ -143,7 +143,7 @@ impl App {
     }
     fn search(&mut self) {
         self.page = Page::Search;
-        if let (Some(f), Some(l)) = (self.facts.clone(), self.locals.clone()) { self.spawn(move || Msg::Found(find::find(&f, &l))); }
+        if let (Some(f), Some(l)) = (self.facts.clone(), self.locals.clone()) { self.spawn(move || { let (a, old) = find::find(&f, &l); Msg::Found(a, old) }); }
     }
 
     /// The version that's there already.
@@ -203,10 +203,7 @@ impl App {
     }
     fn ask_again(&mut self) { self.asking = false; self.page = match &self.offer { Some(o) => Page::Match(o.clone()), None => Page::Ask }; }
     fn done(&mut self, name: &str, version: String, bad: bool) {
-        let lang = crate::formats::lang();
-        let near = |p: &PathBuf| p.file_stem().is_some_and(|s| name.starts_with(&*s.to_string_lossy()));
-        let v: Vec<(PathBuf, crate::formats::Entry)> = pacman::entries(name, &version).into_iter().filter_map(|p| { let e = crate::formats::entry(&std::fs::read_to_string(&p).ok()?, &lang).filter(|e| !e.hidden)?; Some((p, e)) }).collect();
-        let open = v.iter().find(|e| near(&e.0)).or(v.first()).cloned();
+        let open = entry(name, &version);
         if self.called.is_none() { self.called = open.as_ref().map(|e| e.1.name.clone()); }
         // By now the icon theme has it.
         if let Some(i) = open.as_ref().map(|e| e.1.icon.clone()).filter(|i| !i.is_empty()) { self.icons = Icons::new(&self.theme.icon_theme); self.mark = Some(i); }
@@ -218,7 +215,8 @@ impl App {
     pub fn act(&mut self, a: Act, w: &mut Window) {
         match a {
             Act::Main if !self.ready() => {}
-            Act::Main => if let Page::Done { open: Some(p), .. } = &self.page { bowu_core::apps::spawn(std::process::Command::new("gio").arg("launch").arg(p)).ok(); w.close(); } else { self.install(false); },
+            Act::Main => if let Page::Done { open: Some(p), .. } = &self.page { launch(p); w.close(); } else { self.install(false); },
+            Act::Open => if let Some(p) = &self.old { launch(p); w.close(); },
             Act::Leave => if let Page::Work { safe, .. } = &self.page { if *safe { self.stop(); } } else { self.stop(); w.close(); },
             Act::Again => match &self.page { Page::Offline(_) => self.search(), p => { let left = matches!(p, Page::Left); self.ask_again(); self.locals = Some(pacman::locals()); self.install(left); } },
             // Its folder, if nothing opens texts.
@@ -279,6 +277,15 @@ impl App {
     }
 }
 impl Drop for App { fn drop(&mut self) { if let Some(f) = &self.face { std::fs::remove_file(f).ok(); } } }
+
+fn launch(entry: &std::path::Path) { bowu_core::apps::spawn(std::process::Command::new("gio").arg("launch").arg(entry)).ok(); }
+/// The menu entry of an installed package that's most likely the program itself.
+fn entry(name: &str, version: &str) -> Option<(PathBuf, crate::formats::Entry)> {
+    let lang = crate::formats::lang();
+    let near = |p: &PathBuf| p.file_stem().is_some_and(|s| name.starts_with(&*s.to_string_lossy()));
+    let v: Vec<(PathBuf, crate::formats::Entry)> = pacman::entries(name, version).into_iter().filter_map(|p| { let e = crate::formats::entry(&std::fs::read_to_string(&p).ok()?, &lang).filter(|e| !e.hidden)?; Some((p, e)) }).collect();
+    v.iter().find(|e| near(&e.0)).or(v.first()).cloned()
+}
 
 /// The package's icon in a file, where the helper that draws it can read it.
 fn keep(b: &[u8]) -> Option<PathBuf> {

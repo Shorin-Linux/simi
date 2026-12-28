@@ -7,7 +7,7 @@
 #[path = "../check.rs"]
 mod check;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -37,7 +37,7 @@ fn main() {
     }
     if std::env::args_os().len() != 1 || std::env::set_current_dir("/").is_err() { std::process::exit(1); }
     apart();
-    let (mut input, mut aside) = (Input { bytes: vec![], over: false }, vec![]);
+    let (mut input, mut aside): (_, Vec<Brought>) = (Input { bytes: vec![], over: false }, vec![]);
     say("ready");
     // After one that failed it's over. The window asks for the password again before it tries anew.
     while let Some(j) = input.job() { match j.and_then(|j| j.run(&mut input, &mut aside)) { Ok(()) => say("done"), Err(No(e)) => { say(&e); break; } } }
@@ -135,7 +135,7 @@ impl Job {
     }
 
     /// Puts into `brought` what's only there for others and wasn't before.
-    fn run(self, input: &mut Input, brought: &mut Vec<String>) -> R<()> {
+    fn run(self, input: &mut Input, brought: &mut Vec<Brought>) -> R<()> {
         let dir = if self.files.is_empty() { None } else { Some(Folder::new()?) };
         let mut paths = vec![];
         if let Some(d) = &dir { for (i, f) in self.files.iter().enumerate() { paths.push(take(input, &d.0.join(format!("{i}.pkg.tar")), f)?); } }
@@ -151,8 +151,8 @@ impl Job {
         }
         Err(No(LOCKED.1.into()))
     }
-    fn go(&self, op: &str, what: &[&str], input: &mut Input, brought: &mut Vec<String>) -> R<()> {
-        let over = mend(&self.plan)?;
+    fn go(&self, op: &str, what: &[&str], input: &mut Input, brought: &mut Vec<Brought>) -> R<()> {
+        let cut = mend(&self.plan)?;
         // What it would do now, which may be something else than a minute ago.
         let o = command("/usr/bin/pacman").args([&format!("{op}p"), "--print-format", "%r %n %v %s %f", "--"]).args(what).output().map_err(|e| No(format!("fail pacman {e}")))?;
         let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
@@ -161,19 +161,28 @@ impl Job {
         if !same(&now, &self.plan) { return no("changed"); }
         if loaded(&stores(), &loads) < loads.iter().map(|l| l.0).sum() { pacman(&[&format!("{op}w")], what, Some(input), &loads)?; }
         if input.wants_out() { return Err(No("stopped".into())); }
+        // The packages' files are all here by now, to see what's in them.
+        let stores = stores();
+        let mut far = loads.iter().map(|l| stores.iter().map(|s| s.join(&l.1)).find(|p| p.exists()));
+        let mut files = vec![];
+        for i in &now { let f = if i.repo == "local" { self.files.iter().position(|f| f.name == i.name).map(|n| PathBuf::from(what[n])) } else { far.next().flatten() }; if cut.contains(&i.name) { files.extend(f); } }
+        let over = overs(&files);
         let mut a = vec![op];
-        if self.aside {
-            a.push("--asdeps");
-            let had = asked("-Qq");
-            brought.extend(self.plan.iter().map(|i| &i.name).filter(|n| !had.contains(*n)).cloned());
-        }
+        let had = if self.aside { asked("-Qq") } else { HashSet::new() };
+        if self.aside { a.push("--asdeps"); }
         for o in &over { a.extend(["--overwrite", o]); }
         say("write");
-        pacman(&a, what, None, &[])?;
+        let r = pacman(&a, what, None, &[]);
+        // Even if it failed half way. Unless it never began, as somebody else is at it then.
+        if self.aside && !matches!(&r, Err(No(e)) if e == LOCKED.1) {
+            let at = dates();
+            brought.extend(self.plan.iter().filter(|i| !had.contains(&i.name)).filter_map(|i| Some(Brought { name: i.name.clone(), at: at.get(&i.name)?.clone() })));
+        }
+        r?;
         for i in &self.plan { fs::remove_dir_all(Path::new(HOME).join("left").join(&i.name)).ok(); }
         fs::remove_dir(Path::new(HOME).join("left")).ok();
         fs::remove_dir(HOME).ok();
-        brought.retain(|b| !self.keep.contains(b));
+        brought.retain(|b| !self.keep.contains(&b.name));
         Ok(())
     }
 }
@@ -196,63 +205,71 @@ fn unlock() {
 }
 /// The names of what's installed, all of it or part.
 fn asked(how: &str) -> HashSet<String> { command("/usr/bin/pacman").arg(how).output().map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_owned).collect()).unwrap_or_default() }
-/// Removes what was only there for building. What something needs stays, and what the user has installed since then.
-fn clear(brought: &[String]) {
+/// What's only there for building, and when it was installed.
+struct Brought { name: String, at: String }
+/// When everything was installed that is, to the second.
+fn dates() -> HashMap<String, String> {
+    let date = |p: &Path| { let s = fs::read_to_string(p.join("desc")).ok()?; let mut l = s.lines().skip_while(|l| *l != "%INSTALLDATE%"); l.nth(1).map(str::to_owned) };
+    entries().filter_map(|p| Some((check::name_of(&p)?.to_owned(), date(&p)?))).collect()
+}
+fn entries() -> impl Iterator<Item = PathBuf> { fs::read_dir(LOCAL).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()) }
+/// Removes what was only there for building. What something needs stays, and what the user has installed since then, also if it's the same again.
+fn clear(brought: &[Brought]) {
     if brought.is_empty() { return; }
     let end = Instant::now() + Duration::from_secs(120);
     while check::lock() != Lock::Free { if Instant::now() > end { return; } std::thread::sleep(Duration::from_millis(300)); }
-    let there = asked("-Qqd");
-    let v: Vec<&str> = brought.iter().filter(|b| there.contains(*b)).map(String::as_str).collect();
+    let (there, at) = (asked("-Qqd"), dates());
+    let v: Vec<&str> = brought.iter().filter(|b| there.contains(&b.name) && at.get(&b.name) == Some(&b.at)).map(|b| b.name.as_str()).collect();
     if !v.is_empty() { pacman(&["-Run"], &v, None, &[]).ok(); }
 }
 
-/// pacman's own lock, for as long as this is there.
-struct Held;
+/// pacman's own lock, for as long as this is there. Open like pacman's, so that nobody takes it for an old one.
+struct Held(#[allow(dead_code)] File);
 impl Held {
     fn new() -> R<Self> {
-        match fs::OpenOptions::new().write(true).create_new(true).mode(0).open(check::LOCK) { Ok(_) => Ok(Held), Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(No(LOCKED.1.into())), Err(e) => Err(disk(&e)) }
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0).open(check::LOCK) { Ok(f) => Ok(Held(f)), Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(No(LOCKED.1.into())), Err(e) => Err(disk(&e)) }
     }
 }
 impl Drop for Held { fn drop(&mut self) { fs::remove_file(check::LOCK).ok(); } }
 
-/// What was cut off leaves its files, and an entry that pacman can't do anything with. The entries of these packages go, and what they say was there may be written over. Its answer is for `--overwrite`.
-fn mend(plan: &[Item]) -> R<Vec<String>> {
-    let ours = |n: &str| plan.iter().any(|i| i.name == n);
-    let entries = || fs::read_dir(LOCAL).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
-    // Name, version and release.
-    let name = |p: &Path| p.file_name().and_then(|n| n.to_str()?.rsplitn(3, '-').nth(2).map(str::to_owned));
-    let half: Vec<(String, PathBuf)> = entries().filter(|p| check::is_half(p)).filter_map(|p| Some((name(&p)?, p))).filter(|x| ours(&x.0)).collect();
+/// What was cut off leaves its files, and an entry that pacman can't do anything with, or one that knows nothing of the files. Which of these packages that's so for. The broken entries go, but it's remembered until the packages are really installed.
+fn mend(plan: &[Item]) -> R<HashSet<String>> {
+    let ours = |p: &Path| check::name_of(p).filter(|n| plan.iter().any(|i| i.name == *n)).map(str::to_owned);
+    let bad = |p: &Path| check::is_half(p) || check::is_empty(p, "files") && check::is_torn(p);
     let kept = Path::new(HOME).join("left");
-    if half.is_empty() && !plan.iter().any(|i| kept.join(&i.name).exists()) { return Ok(vec![]); }
-    home()?;
-    // One that's being installed right now looks the same.
-    let _held = if half.is_empty() { None } else { Some(Held::new()?) };
-    for (n, p) in half.into_iter().filter(|x| check::is_half(&x.1)) {
-        // The list is kept until it's really installed, as it's needed for that.
-        let d = kept.join(&n);
-        fs::create_dir_all(&d).map_err(|e| disk(&e))?;
-        if p.join("mtree").exists() { fs::copy(p.join("mtree"), d.join("mtree")).map_err(|e| disk(&e))?; }
-        fs::remove_dir_all(&p).map_err(|e| disk(&e))?;
-    }
+    let found: Vec<(String, PathBuf)> = entries().filter_map(|p| Some((ours(&p)?, p))).filter(|x| bad(&x.1)).collect();
+    if !found.is_empty() {
+        home()?;
+        // One that's being installed right now looks the same.
+        let _held = Held::new()?;
+        for (n, p) in found.into_iter().filter(|x| bad(&x.1)) {
+            fs::create_dir_all(kept.join(n)).map_err(|e| disk(&e))?;
+            if check::is_half(&p) { fs::remove_dir_all(&p).map_err(|e| disk(&e))?; }
+        }
+    } else if !kept.exists() { return Ok(HashSet::new()); } else { home()?; }
+    // Installed by somebody else since then, and so it's whole.
+    let time = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    for (n, p) in entries().filter_map(|p| Some((ours(&p)?, p))).filter(|x| !bad(&x.1)) { let k = kept.join(n); if k.exists() && time(&p.join("desc")) > time(&k) { fs::remove_dir(&k).ok(); } }
+    Ok(plan.iter().map(|i| i.name.clone()).filter(|n| kept.join(n).exists()).collect())
+}
+/// What of these packages may be written over, for `--overwrite`: everything that's nobody's.
+fn overs(files: &[PathBuf]) -> Vec<String> {
+    if files.is_empty() { return vec![]; }
     let mut owned = HashSet::new();
     for p in entries() { if let Ok(s) = fs::read_to_string(p.join("files")) { owned.extend(s.lines().filter(|l| l.starts_with(|c: char| c != '%')).map(str::to_owned)); } }
     let mut out = BTreeSet::new();
-    for i in plan {
-        let m = kept.join(&i.name).join("mtree");
-        if !m.exists() { continue; }
-        let o = command("/usr/bin/bsdcat").arg(&m).output().map_err(|e| No(format!("fail mtree {e}")))?;
-        out.extend(String::from_utf8_lossy(&o.stdout).lines().filter_map(listed).filter_map(|(f, dir)| pattern(&f, dir, &owned)));
+    for f in files {
+        // If it can't say it, there's an error from the real one soon.
+        let Ok(o) = command("/usr/bin/pacman").args(["-Qlpq", "--"]).arg(f).output() else { continue };
+        out.extend(String::from_utf8_lossy(&o.stdout).lines().filter_map(listed).filter_map(|(f, dir)| pattern(f, dir, &owned)));
     }
-    Ok(out.into_iter().collect())
+    out.into_iter().collect()
 }
-/// A path of an mtree, and whether it's a folder: "./usr/share/a\040b time=1.0 type=dir".
-fn listed(l: &str) -> Option<(String, bool)> {
-    let (p, rest) = l.strip_prefix("./")?.split_once(' ').unwrap_or((l.strip_prefix("./")?, ""));
-    let (mut out, mut b) = (vec![], p.bytes());
-    while let Some(c) = b.next() { out.push(if c == b'\\' { (0..3).try_fold(0u32, |a, _| Some(a * 8 + (b.next()? as char).to_digit(8)?)).and_then(|n| u8::try_from(n).ok())? } else { c }); }
-    let s = String::from_utf8(out).ok()?;
-    let odd = s.is_empty() || s.starts_with(['.', '/']) || s.split('/').any(|p| p == ".." || p.is_empty()) || s.contains([',', '\n']);
-    (!odd).then(|| (s, rest.split(' ').any(|w| w == "type=dir")))
+/// A path as pacman lists it, without the slashes around it, and whether it's a folder. None if `--overwrite` wouldn't take it for what it is.
+fn listed(l: &str) -> Option<(&str, bool)> {
+    let p = l.strip_prefix('/')?;
+    let (p, dir) = p.strip_suffix('/').map_or((p, false), |p| (p, true));
+    (!p.is_empty() && !p.contains([',', '\u{fffd}']) && !p.split('/').any(|p| matches!(p, "" | "." | ".."))).then_some((p, dir))
 }
 /// All of the topmost folder nobody else has anything in, or else the file, unless it's somebody's.
 fn pattern(f: &str, dir: bool, owned: &HashSet<String>) -> Option<String> {
@@ -415,10 +432,8 @@ mod tests {
     }
     #[test]
     fn what_was_cut_off() {
-        assert_eq!(listed(r"./usr/share/a\040b/c time=1.0 size=5 type=file"), Some(("usr/share/a b/c".into(), false)));
-        assert_eq!(listed("./usr/share/a time=1.0 mode=755 type=dir"), Some(("usr/share/a".into(), true)));
-        assert_eq!(listed(r"./opt/\345\276\256 type=dir"), Some(("opt/微".into(), true)));
-        for no in ["#mtree", "/set type=file uid=0", "./.PKGINFO time=1", "./../etc/passwd type=file", "./usr/../etc type=dir", "./a//b", r"./a\4", r"./a\777", "./a,b type=file", "./", "usr/bin/x"] { assert_eq!(listed(no), None, "{no}"); }
+        assert_eq!((listed("/usr/share/a b/c"), listed("/usr/share/a/"), listed("/opt/微/")), (Some(("usr/share/a b/c", false)), Some(("usr/share/a", true)), Some(("opt/微", true))));
+        for no in ["", "/", "usr/bin/x", "error: x", "/../etc/passwd", "/usr/../etc/", "/a//b", "/./a", "/a,b", "/a\u{fffd}b"] { assert_eq!(listed(no), None, "{no}"); }
         let owned: HashSet<String> = ["usr/", "usr/bin/", "usr/bin/other", "usr/share/", "opt/"].iter().map(|s| s.to_string()).collect();
         let p = |f, dir| pattern(f, dir, &owned);
         assert_eq!((p("usr/bin/x", false), p("usr/share/x/a/b", false), p("usr/share/x", true)), (Some("usr/bin/x".into()), Some("usr/share/x/*".into()), Some("usr/share/x/*".into())));

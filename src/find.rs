@@ -35,20 +35,29 @@ impl Offer { pub fn allowed(&self) -> Allowed<'_> { match &self.row { Some(r) =>
 #[derive(Debug)]
 pub enum Answer { Offer(Box<Offer>), /** It's installed. */ Have { title: Option<String>, name: String, version: String }, None, /** Nobody could be asked. */ Offline, /** Nobody who'd know gave an answer. */ Server }
 
-pub fn find(f: &Facts, locals: &[Local]) -> Answer {
-    if let Some(r) = table::find(&f.name) { return by_table(r, locals); }
-    let makers = makers(f);
-    if makers.is_empty() || !crate::check::is_name(&f.name) { return Answer::None; }
-    let names = alike(&f.name);
-    if let Some(l) = names.iter().find_map(|n| locals.iter().find(|l| l.name == *n && is_by(&l.url, &makers))) && pacman::is_whole(&l.name) { return Answer::Have { title: None, name: l.name.clone(), version: l.version.clone() }; }
-    if let Some(t) = same(&names, &makers, &pacman::there(&names)) { return from_repo(None, &[t], locals); }
+/// Also what's installed already, although not all of it is there or as it was.
+pub fn find(f: &Facts, locals: &[Local]) -> (Answer, Option<Local>) {
+    let row = table::find(&f.name);
+    let (makers, names) = if row.is_none() && crate::check::is_name(&f.name) { (makers(f), alike(&f.name)) } else { (vec![], vec![]) };
+    let l = match &row { Some(r) => r.packages.iter().find_map(|p| locals.iter().find(|l| l.name == p[0])), None => names.iter().find_map(|n| locals.iter().find(|l| l.name == *n && is_by(&l.url, &makers))) };
+    let have = |l: &Local| Answer::Have { title: row.as_ref().map(|r| r.title.clone()), name: l.name.clone(), version: l.version.clone() };
+    if let Some(l) = l && pacman::is_whole(&l.name) { return (have(l), None); }
+    let a = match &row { Some(r) => by_table(r.clone(), locals), None => by_name(&names, &makers, locals) };
+    // There's nothing to put it right with.
+    if let (Answer::None, Some(l)) = (&a, l) { return (have(l), None); }
+    (a, l.cloned())
+}
+
+fn by_name(names: &[String], makers: &[String], locals: &[Local]) -> Answer {
+    if makers.is_empty() { return Answer::None; }
+    if let Some(t) = same(names, makers, &pacman::there(names)) { return from_repo(None, &[t], locals); }
     // Whether it's only that one: the AUR would answer then.
     let nobody = |m| if m == Miss::Down && aur::ask(Place::Aur, &names[..1]) == Err(Miss::Down) { Answer::Offline } else { Answer::Server };
-    let l = match aur::ask(Place::Vaur, &names) { Ok(l) => l, Err(m) => return nobody(m) };
-    for n in &names {
-        let Some(l) = l.iter().find(|l| l.name == *n && is_by(&l.url, &makers)) else { continue };
-        match aur::fetch(Place::Vaur, l, vec![n.clone()], &Allowed::Makers(&makers)) {
-            Ok(Some(r)) => if let Some(o) = to_build(None, n, vec![r], vec![], &makers, locals) { return o; },
+    let l = match aur::ask(Place::Vaur, names) { Ok(l) => l, Err(m) => return nobody(m) };
+    for n in names {
+        let Some(l) = l.iter().find(|l| l.name == *n && is_by(&l.url, makers)) else { continue };
+        match aur::fetch(Place::Vaur, l, vec![n.clone()], &Allowed::Makers(makers)) {
+            Ok(Some(r)) => if let Some(o) = to_build(None, n, vec![r], vec![], makers, locals) { return o; },
             Ok(None) => {}
             Err(m) => return nobody(m),
         }
@@ -80,11 +89,8 @@ pub fn alike(name: &str) -> Vec<String> {
 pub fn same<'a>(names: &[String], makers: &[String], there: &'a [There]) -> Option<&'a There> { names.iter().find_map(|n| there.iter().find(|t| t.name == *n && is_by(&t.url, makers))) }
 
 fn by_table(mut r: Row, locals: &[Local]) -> Answer {
-    if let Some(l) = r.packages.iter().find_map(|p| locals.iter().find(|l| l.name == p[0])) {
-        if pacman::is_whole(&l.name) { return Answer::Have { title: Some(r.title), name: l.name.clone(), version: l.version.clone() }; }
-        // The same one again, not another it can't be together with.
-        r.packages.retain(|p| p[0] == l.name);
-    }
+    // If one is there, that one again and not another it can't be together with.
+    if let Some(l) = r.packages.iter().find_map(|p| locals.iter().find(|l| l.name == p[0])) { r.packages.retain(|p| p[0] == l.name); }
     let names: Vec<String> = r.packages.iter().flatten().cloned().collect();
     let there = pacman::there(&names);
     let at = |n: &String| there.iter().find(|t| t.name == *n);
