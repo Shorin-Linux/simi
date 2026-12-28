@@ -1,5 +1,9 @@
 # 内置表：下载了 deb 或 rpm 时，改为安装哪个 Arch 软件包。
 #
+# 收录标准：程序自己的下载页（或 GitHub 发布页）提供 deb 或 rpm，不提供 Arch 软件包（.pkg.tar.zst、.pacman 等），而且容易误下。
+# 不收录加了第三方补丁的软件包：配方不能带别人写的补丁、预加载库或改过的源码。启动脚本、桌面文件、图标、换用系统的 Electron 不算。
+# 下载的 deb 本来就出自改版项目的（哔哩哔哩），可以收录。
+#
 # 每行一个程序，用 | 分开。只从软件源安装的写前三栏就够了：
 #   显示名称 | deb、rpm 的包名 | Arch 软件包 | AUR 下载来源 | AUR 维护者 | 安装脚本的校验
 #
@@ -19,24 +23,17 @@
 ## 国内常用
 微信 | wechat | wechat-bin, wechat-appimage | dldir1v6.qq.com | Kimiblock
 QQ | linuxqq | linuxqq | qqdl.gtimg.cn | Integral
-腾讯会议 | wemeet | wemeet-bin | github.com/ziheng5/wemeet-wayland-cursor-fix, updatecdn.meeting.qq.com | sukanka
 WPS Office | wps-office | wps-office-cn + wps-office-mui-zh-cn + wps-office-mime-cn | wps-linux-personal.wpscdn.cn | Clover_Yan | 2aefabb3641e1a317a30373a1e797abc
 飞书 | bytedance-feishu-stable | feishu-bin | sf3-cn.feishucdn.com | alampy | b60a821c45fa40ac67028d975bf7eb3c
 钉钉 | com.alibabainc.dingtalk | dingtalk-bin | terms.alicdn.com, dtapp-pub.dingtalk.com | zhullyb
 百度网盘 | baidunetdisk | baidunetdisk-bin + gtkmm | pkg-ant.baidu.com, ftp.gnome.org | Universebenzene, polr
 坚果云 | nautilus-nutstore-public | nutstore | pkg-cdn.jianguoyun.com | jeffguorg
 腾讯文档 | tdappdesktop | tencent-docs-bin | docs.qq.com | cheeseounce
-SPlayer | splayer | splayer-bin | github.com/imsyy/SPlayer | zxp19821005
-洛雪音乐 | lx-music-desktop | lx-music-desktop
 哔哩哔哩 | io.github.msojocs.bilibili, bilibili | bilibili-bin + electron45-bin | github.com/msojocs/bilibili-linux, github.com/electron/electron | bilibili_xiaok, zxp19821005
-Motrix | motrix | motrix-bin, motrix | github.com/agalwood/Motrix | zoorat
-ToDesk | todesk | todesk-bin | dl.todesk.com | witt.9099 | 1dfb53321bd3eb063e64e04eb5f040a8
 向日葵 | awesun | sunloginclient | service.oray.com, dw.oray.com | TimWcx | ef79c17183a70025a8f14dc323ab1673
 Clash Verge Rev | clash-verge | clash-verge-rev-bin, clash-verge-rev | github.com/clash-verge-rev/clash-verge-rev | AzureZeng | 3f98965a5b37459a8fbbb6d5e8d0067d
-Clash Party | mihomo-party | mihomo-party-bin | github.com/mihomo-party-org/mihomo-party | pompurin404 | baa3ee2a177c8d3e4cffb72e3180b509
 FlClash | flclash | flclash-bin, flclash | github.com/chen08209/FlClash | zxp19821005
 v2rayN | v2rayn | v2rayn-bin, v2rayn | github.com/2dust/v2rayN | xihale
-v2rayA | v2raya | v2raya-bin, v2raya | github.com/v2rayA/v2rayA | mzz2017
 Throne | throne | throne-bin, throne | github.com/throneproj/Throne | lufog
 EasyConnect | easyconnect | easyconnect | download.sangfor.com.cn, github.com/GNOME/pango | zxp19821005 | fd2bb7f13eb4d4dd68151d5ffdb5b6c4
 Typora | typora | typora | download.typora.io | irgendwr
@@ -55,22 +52,16 @@ Brave | brave-browser | brave-bin | github.com/brave/brave-browser | brave
 Vivaldi | vivaldi-stable | vivaldi
 
 ## 聊天、会议和邮件
-Discord | discord | discord
 Slack | slack-desktop, slack | slack-desktop | downloads.slack-edge.com | ogarcia
-Zoom | zoom | zoom | zoom.us | edh
 Teams for Linux | teams-for-linux | teams-for-linux-bin | github.com/IsmaelMartinez/teams-for-linux | AlphaJack
-Signal | signal-desktop | signal-desktop
-Element | element-desktop | element-desktop
 Viber | viber | viber | download.cdn.viber.com | jasongodev
 Mattermost | mattermost-desktop | mattermost-desktop
 Proton Mail | proton-mail | proton-mail-bin | proton.me | AlphaLynx
 
 ## 游戏和影音
 Steam | steam-launcher | steam
-Heroic | heroic | heroic-games-launcher-bin | github.com/Heroic-Games-Launcher/HeroicGamesLauncher | flaviofearn
 Lutris | lutris | lutris
 Minecraft | minecraft-launcher | minecraft-launcher | launcher.mojang.com, piston-data.mojang.com | pschichtel
-Spotify | spotify-client | spotify-launcher, spotify | repository.spotify.com | gromit
 
 ## 办公和笔记
 ONLYOFFICE | onlyoffice-desktopeditors | onlyoffice-bin | github.com/ONLYOFFICE/DesktopEditors | dbermond
@@ -80,32 +71,22 @@ Joplin | joplin | joplin-bin, joplin-desktop | github.com/laurent22/joplin | bac
 ## 编程
 Visual Studio Code | code | visual-studio-code-bin | update.code.visualstudio.com | dcelasun | c910a24270895767939b23194673d766
 Cursor | cursor | cursor-bin | downloads.cursor.com, gitlab.archlinux.org/archlinux/packaging | g.schulz
-Sublime Text | sublime-text | sublime-text-4 | download.sublimetext.com | SunRed
-Claude | claude-desktop | claude-desktop | downloads.claude.ai | diazkev314
 LM Studio | lm-studio | lmstudio-bin | installers.lmstudio.ai | noureddinex | 0d8d75c719aaab575240f6039055ace7
-Docker Desktop | docker-desktop | docker-desktop | desktop.docker.com | leandrocunha | 5d69c2c469a2d16c43fc0231ea5a683e
 GitHub Desktop | github-desktop | github-desktop-bin | github.com/shiftkey/desktop | fanninpm
 GitKraken | gitkraken | gitkraken | api.gitkraken.dev | Azd325
 DBeaver | dbeaver-ce | dbeaver
-MySQL Workbench | mysql-workbench-community | mysql-workbench
+MySQL Workbench | mysql-workbench-community, mysql-workbench | mysql-workbench
 MongoDB Compass | mongodb-compass | mongodb-compass-bin | downloads.mongodb.com, github.com/mongodb-js/compass | dpeukert
 Bruno | bruno | bruno-bin | github.com/usebruno/bruno | vianney
 Insomnia | insomnia | insomnia-bin | github.com/Kong/insomnia | ali.molaei
-Tabby | tabby-terminal | tabby-bin | github.com/Eugeny/tabby | Dominiquini
 WezTerm | wezterm | wezterm
 
 ## 远程、网络和网盘
 TeamViewer | teamviewer | teamviewer | dl.teamviewer.com | swiftgeek | 0f7415e50d4a5ec5172027a7897678f6
 AnyDesk | anydesk | anydesk-bin | download.anydesk.com | D3SOX | b6d0ba1ac44cf6e6774bb3a163ed200a
-RustDesk | rustdesk | rustdesk
 Dropbox | dropbox, nautilus-dropbox | dropbox | edge.dropboxstatic.com | mtorromeo
-MEGAsync | megasync | megasync-bin | mega.nz | rpanerai
-Tailscale | tailscale | tailscale
-ZeroTier | zerotier-one | zerotier-one
 Cloudflare WARP | cloudflare-warp | cloudflare-warp-bin | pkg.cloudflareclient.com | solatis | cc18936debff9395a73305e572b2621c
 Mullvad VPN | mullvad-vpn | mullvad-vpn
-Proton VPN | protonvpn-stable-release | proton-vpn-gtk-app
-NordVPN | nordvpn, nordvpn-release | nordvpn-bin | repo.nordvpn.com | Mxzcabel | e5e804228d7d3a436330bffee96adf05
 
 ## 工具
 1Password | 1password | 1password | downloads.1password.com | 1Password | 2234d8b356049eb029ceb184faf0aa8c

@@ -207,7 +207,7 @@ mod tests {
     }
     #[test]
     fn traps_are_in_the_table() {
-        for (deb, first) in [("code", "visual-studio-code-bin"), ("wechat", "wechat-bin"), ("wemeet", "wemeet-bin"), ("google-chrome-stable", "google-chrome"), ("bytedance-feishu-stable", "feishu-bin"), ("steam-launcher", "steam"), ("com.alibabainc.dingtalk", "dingtalk-bin")] { assert_eq!(table::find(deb).unwrap().packages[0][0], first, "{deb}"); }
+        for (deb, first) in [("code", "visual-studio-code-bin"), ("wechat", "wechat-bin"), ("google-chrome-stable", "google-chrome"), ("bytedance-feishu-stable", "feishu-bin"), ("steam-launcher", "steam"), ("com.alibabainc.dingtalk", "dingtalk-bin")] { assert_eq!(table::find(deb).unwrap().packages[0][0], first, "{deb}"); }
     }
     #[test]
     fn names_alike() {
