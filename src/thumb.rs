@@ -144,5 +144,8 @@ mod tests {
         for n in ["text", "none", "pipe", ".", "missing"] { of(n, "to.png", "256"); }
         of("text", "to.png", "large");
         assert!(make([OsString::from("a")].into_iter()).is_none());
+        // The other tests go on after this.
+        // SAFETY: only tells the kernel.
+        unsafe { libc::alarm(0); }
     }
 }
