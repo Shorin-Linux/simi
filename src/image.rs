@@ -6,7 +6,7 @@ use std::os::unix::fs::FileExt;
 
 use crate::formats::clean;
 use crate::pictures::Lib;
-use crate::squash::{self, Squash, Tree};
+use crate::squash::{self, Limit, Squash, Tree};
 use crate::unpack::{Archive, Broken};
 
 /// What it takes to open its folder while it runs.
@@ -92,26 +92,28 @@ fn folder(f: &File, end: u64, len: u64) -> Option<(Kind, u64)> {
 }
 
 /// A CD. Everything there is, with where it leads, and then whatever is asked for.
-struct Disc<'a> { lib: &'a Lib, file: &'a File, len: u64, all: Vec<(String, Option<String>)> }
+struct Disc<'a> { limit: Limit, lib: &'a Lib, file: &'a File, len: u64, all: Vec<(String, Option<String>)> }
 impl<'a> Disc<'a> {
     fn open(lib: &'a Lib, file: &'a File, len: u64) -> Option<Self> {
         let (mut a, mut all) = (Archive::disc(lib, file, len)?, vec![]);
         while let Ok(Some((path, _))) = a.next() && all.len() < 200_000 { all.push((path.trim_end_matches('/').to_owned(), a.link())); }
-        (!all.is_empty()).then_some(Disc { lib, file, len, all })
+        (!all.is_empty()).then_some(Disc { limit: Limit::new(), lib, file, len, all })
     }
 }
 impl Tree for Disc<'_> {
     fn names(&mut self, path: &str) -> Option<Vec<String>> {
+        if self.is_over() { return None; }
         let own = |p: &str| { let p = if path.is_empty() { p } else { p.strip_prefix(path)?.strip_prefix('/')? }; (!p.is_empty() && !p.contains('/')).then(|| p.to_owned()) };
         Some(self.all.iter().filter_map(|a| own(&a.0)).collect())
     }
-    fn link(&mut self, path: &str) -> Option<String> { self.all.iter().find(|a| a.0 == path)?.1.clone() }
+    fn link(&mut self, path: &str) -> Option<String> { if self.is_over() { return None; } self.all.iter().find(|a| a.0 == path)?.1.clone() }
     fn file(&mut self, path: &str, most: usize) -> Option<Vec<u8>> {
-        self.all.iter().find(|a| a.0 == path && a.1.is_none())?;
+        self.all.iter().find(|a| a.0 == path && a.1.is_none()).filter(|_| !self.is_over())?;
         let mut a = Archive::disc(self.lib, self.file, self.len)?;
         while let Ok(Some((p, _))) = a.next() { if p == path { return a.read(most).ok(); } }
         None
     }
+    fn is_over(&self) -> bool { self.limit.is_over() }
 }
 
 /// The place a path leads to in the end. It can't leave the folder.
@@ -230,7 +232,7 @@ pub fn tell(f: &File, name: &str, lib: &Lib, mut say: impl FnMut(Result<&Image, 
     let fuse = if kind == Kind::Dwarf { Fuse::No } else if h.loader.is_some() && has(run, b"libfuse.so.2") { Fuse::Two } else if has(run, b"please check your FUSE setup") { Fuse::Three } else { Fuse::No };
     let mut i = Image { fuse, foreign: is_foreign(&h), ..Default::default() };
     let mut tree: Option<Box<dyn Tree>> = match kind { Kind::Disc => Disc::open(lib, f, len).map(|d| Box::new(d) as _), Kind::Squash => Squash::open(f, at).map(|s| Box::new(s) as _), Kind::Dwarf => None };
-    if let Some(t) = &mut tree && let Some((stem, s)) = entry(&mut **t, name) { (i.stem, i.entry) = (stem, s); }
+    if let Some(t) = &mut tree { if let Some((stem, s)) = entry(&mut **t, name) { (i.stem, i.entry) = (stem, s); } else if t.is_over() { return Err(Broken); } }
     let of = |k: &str| i.entry.lines().find_map(|l| l.strip_prefix(k)?.trim_start().strip_prefix('=')).map(clean).unwrap_or_default();
     let (own, icon_name) = (of("X-AppImage-Version"), of("Icon"));
     // Some only have a number nobody knows.
@@ -320,6 +322,27 @@ mod tests {
         for (to, at) in [("/etc/passwd", "one.desktop"), ("../../../../../../etc/passwd", "two.desktop"), ("round.desktop", "round.desktop"), ("b/x", "a/b"), ("../a/b/c", "b"), ("/proc/self/environ", ".DirIcon"), ("/", "foo.png")] { std::os::unix::fs::symlink(to, d.join(at)).unwrap(); }
         let Some(b) = packed(&d, &["gzip"]) else { return };
         assert_eq!(told(&b, "Foo-1.2.AppImage"), Ok(Some((Image { version: "1.2".into(), ..Default::default() }, vec![]))));
+    }
+    /// Links that go through each other, each after thousands of steps up and down.
+    #[test]
+    fn a_maze_comes_to_an_end() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("AppDir");
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        for i in 0..60 { std::fs::write(d.join(format!("a/{}{i}", "x".repeat(200))), "").unwrap(); }
+        let link = |to: &str, at: &str| std::os::unix::fs::symlink("a/../".repeat(780) + to, d.join(at)).unwrap();
+        for k in 0..33 { for i in 0..15 { link(&if i < 14 { format!("{k}-{}", i + 1) } else { "end".into() }, &format!("{k}-{i}")); } link(&format!("{k}-0"), &format!("{k}.desktop")); }
+        for i in 0..2 {
+            let Some(b) = packed(&d, &["gzip"]) else { return };
+            let t = std::time::Instant::now();
+            let r = told(&b, "x.AppImage");
+            assert!(t.elapsed() < std::time::Duration::from_secs(6), "{:?}", t.elapsed());
+            if i == 0 { assert_eq!(r, Err(Broken)); } else { assert_eq!(r.unwrap().map(|r| (r.0.stem, r.1)), Some(("0".into(), vec![]))); }
+            // Only the icon is behind them.
+            for k in 0..33 { std::fs::remove_file(d.join(format!("{k}.desktop"))).ok(); }
+            std::fs::write(d.join("0.desktop"), "[Desktop Entry]\nName=Foo\nIcon=foo\n").unwrap();
+            for (k, n) in ["foo.png", "foo.svg", ".DirIcon"].into_iter().enumerate() { if i == 0 { link(&format!("{k}-0"), n); } }
+        }
     }
     #[test]
     fn the_right_one_of_many() {

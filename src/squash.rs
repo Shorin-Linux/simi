@@ -5,6 +5,7 @@
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::time::Duration;
 
 use crate::pictures::{Lib, P, call};
 
@@ -42,7 +43,20 @@ fn u64_at(b: &[u8], i: usize) -> Option<u64> { Some(u64::from_le_bytes(*b.get(i.
 type Place = (u64, usize);
 enum Node { Folder { block: u64, at: usize, size: usize }, File { start: u64, size: u64, part: Option<(u32, usize)>, blocks: Vec<u32> }, Link(String) }
 
-pub struct Squash<'a> { file: &'a File, at: u64, packing: Packing, block: usize, root: Place, nodes: u64, folders: u64, parts: u64, count: u32 }
+/// Links can lead through each other in more ways than anybody could follow, so after this much work nothing more is found. A slow disk doesn't count.
+pub struct Limit(Duration);
+impl Limit {
+    pub fn new() -> Self { Limit(Self::spent() + Duration::from_millis(1500)) }
+    fn spent() -> Duration {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: it's filled in, or stays 0.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t); }
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+    pub fn is_over(&self) -> bool { Self::spent() >= self.0 }
+}
+
+pub struct Squash<'a> { file: &'a File, limit: Limit, at: u64, packing: Packing, block: usize, root: Place, nodes: u64, folders: u64, parts: u64, count: u32 }
 
 /// The most names in a folder that are looked at, and the most blocks of a file.
 const NAMES: usize = 4096;
@@ -55,9 +69,9 @@ impl<'a> Squash<'a> {
         file.read_exact_at(&mut b, at).ok()?;
         head(&b)?;
         let root = u64_at(&b, 32)?;
-        Some(Squash { file, at, packing: Packing::new(u16_at(&b, 20)? as u16)?, block: u32_at(&b, 12)? as usize, root: (root >> 16, (root & 0xffff) as usize), nodes: u64_at(&b, 64)?, folders: u64_at(&b, 72)?, parts: u64_at(&b, 80)?, count: u32_at(&b, 16)? })
+        Some(Squash { file, limit: Limit::new(), at, packing: Packing::new(u16_at(&b, 20)? as u16)?, block: u32_at(&b, 12)? as usize, root: (root >> 16, (root & 0xffff) as usize), nodes: u64_at(&b, 64)?, folders: u64_at(&b, 72)?, parts: u64_at(&b, 80)?, count: u32_at(&b, 16)? })
     }
-    fn raw(&self, at: u64, n: usize) -> Option<Vec<u8>> { let mut b = vec![0; n]; self.file.read_exact_at(&mut b, self.at.checked_add(at)?).ok()?; Some(b) }
+    fn raw(&self, at: u64, n: usize) -> Option<Vec<u8>> { if self.limit.is_over() { return None; } let mut b = vec![0; n]; self.file.read_exact_at(&mut b, self.at.checked_add(at)?).ok()?; Some(b) }
     /// `n` bytes from what's known about the files, which may go on in the next block.
     fn meta(&self, table: u64, block: u64, skip: usize, n: usize) -> Option<Vec<u8>> {
         let (mut at, mut skip, mut out) = (table.checked_add(block)?, skip, vec![]);
@@ -146,6 +160,8 @@ pub trait Tree {
     fn link(&mut self, path: &str) -> Option<String>;
     /// The first `most` bytes of a file.
     fn file(&mut self, path: &str, most: usize) -> Option<Vec<u8>>;
+    /// Whether it gave up looking.
+    fn is_over(&self) -> bool;
 }
 impl Squash<'_> {
     fn walk(&self, path: &str) -> Option<Node> {
@@ -158,4 +174,5 @@ impl Tree for Squash<'_> {
     fn names(&mut self, path: &str) -> Option<Vec<String>> { Some(self.list(&self.walk(path)?)?.into_iter().map(|e| e.0).collect()) }
     fn link(&mut self, path: &str) -> Option<String> { if let Node::Link(t) = self.walk(path)? { Some(t) } else { None } }
     fn file(&mut self, path: &str, most: usize) -> Option<Vec<u8>> { self.read(&self.walk(path)?, most) }
+    fn is_over(&self) -> bool { self.limit.is_over() }
 }
