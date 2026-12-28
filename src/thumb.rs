@@ -3,7 +3,7 @@
 use std::ffi::{OsString, c_int, c_void};
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::mpsc;
@@ -23,9 +23,9 @@ pub fn make(mut a: impl Iterator<Item = OsString>) -> Option<()> {
     let (tx, rx) = mpsc::channel();
     let icon = icon(&file)?;
     // In a folder of its own, where it finds nothing else.
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).into_iter().chain([std::env::temp_dir()]).find_map(|d| bowu_core::process::TempDir::new(&d).ok())?;
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).into_iter().chain([std::env::temp_dir()]).find_map(|d| Room::new(&d))?;
     let pics = crate::drawing("--icon", move |g| { tx.send(g).ok(); });
-    pics.ask(Want { id: 0, file: crate::app::keep(&icon, dir.path())?, px: size, high: size, mask: false, stop: None });
+    pics.ask(Want { id: 0, file: crate::app::keep(&icon, &dir.0)?, px: size, high: size, mask: false, stop: None });
     let g = rx.recv().ok()?;
     drop(dir);
     let b = png(&g)?;
@@ -36,6 +36,30 @@ pub fn make(mut a: impl Iterator<Item = OsString>) -> Option<()> {
     if f.metadata().is_ok_and(|m| m.is_file()) { std::fs::remove_file(&to).ok(); }
     None
 }
+
+/// A folder that goes away again. It's locked for as long as we're there, which we needn't be for long: one that isn't was left behind. Process numbers wouldn't tell, as some run us where those are others.
+struct Room(PathBuf, #[allow(dead_code)] File);
+impl Room {
+    const NAME: &str = ".simi-thumbnail-";
+    fn new(d: &Path) -> Option<Self> {
+        for p in std::fs::read_dir(d).ok()?.flatten().filter(|e| e.file_name().as_encoded_bytes().starts_with(Self::NAME.as_bytes())).map(|e| e.path()) { if Self::lock(&p).is_some() { std::fs::remove_dir_all(p).ok(); } }
+        (0..100).find_map(|i| {
+            let p = d.join(format!("{}{}-{i}", Self::NAME, std::process::id()));
+            std::fs::DirBuilder::new().mode(0o700).create(&p).ok()?;
+            // Another one may have taken it for left behind just then.
+            let f = Self::lock(&p)?;
+            Some(Room(p, f))
+        })
+    }
+    /// If it's one of this user's that nobody has, and still there.
+    fn lock(p: &Path) -> Option<File> {
+        let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(p).ok()?;
+        let of = |m: std::fs::Metadata| (m.dev(), m.ino());
+        // SAFETY: only asks.
+        (f.metadata().ok()?.uid() == unsafe { libc::geteuid() } && f.try_lock().is_ok() && of(f.metadata().ok()?) == of(p.symlink_metadata().ok()?)).then_some(f)
+    }
+}
+impl Drop for Room { fn drop(&mut self) { std::fs::remove_dir_all(&self.0).ok(); } }
 
 fn icon(file: &Path) -> Option<Vec<u8>> {
     // Something else than a file may never answer.
@@ -89,6 +113,27 @@ mod tests {
         assert!(of(9, 9, vec![0; 324]).is_none() && of(0, 0, vec![]).is_none());
     }
 
+    #[test]
+    fn whats_left_behind_goes() {
+        let d = tempfile::tempdir().unwrap();
+        let names = || { let mut v: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect(); v.sort(); v };
+        let a = Room::new(d.path()).unwrap();
+        std::fs::write(a.0.join("x"), "").unwrap();
+        // One that's gone without a word, others' things, and names that only look like it.
+        let left = d.path().join(".simi-thumbnail-1-0");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(left.join("x"), "").unwrap();
+        for n in [".bowu-1-0", "simi-thumbnail-1"] { std::fs::create_dir(d.path().join(n)).unwrap(); }
+        std::fs::write(d.path().join(".simi-thumbnail-file"), "").unwrap();
+        std::os::unix::fs::symlink(d.path().join(".bowu-1-0"), d.path().join(".simi-thumbnail-link")).unwrap();
+        let b = Room::new(d.path()).unwrap();
+        assert!(!left.exists() && a.0.join("x").exists() && a.0 != b.0 && names().len() == 6, "{:?}", names());
+        drop((a, b));
+        assert_eq!(names(), [".bowu-1-0", ".simi-thumbnail-file", ".simi-thumbnail-link", "simi-thumbnail-1"]);
+        // Many at once never take each other's.
+        std::thread::scope(|s| for _ in 0..8 { s.spawn(|| for _ in 0..50 { let r = Room::new(d.path()).unwrap(); std::fs::write(r.0.join("x"), "").unwrap(); std::thread::yield_now(); assert!(r.0.join("x").exists()); }); });
+        assert_eq!(names().len(), 4);
+    }
     #[test]
     fn only_files_are_read() {
         let d = tempfile::tempdir().unwrap();
