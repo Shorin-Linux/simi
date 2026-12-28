@@ -56,8 +56,17 @@ impl Case {
     }
 }
 
+/// Packages with the right name and address, but years older than what's downloaded.
+const AGED: [&str; 1] = ["utools"];
+/// Arch's own, which are as their makers want them, or changed by people who are trusted with everything else as well. What somebody else's was built from doesn't show.
+const OFFICIAL: [&str; 6] = ["core", "extra", "multilib", "core-testing", "extra-testing", "multilib-testing"];
+
 fn by_name(names: &[String], makers: &[String], locals: &[Local]) -> Answer {
-    if let Some(t) = same(names, makers, &pacman::there(names)) { return from_repo(None, &[t], locals); }
+    let names: Vec<String> = names.iter().filter(|n| !AGED.contains(&n.as_str())).cloned().collect();
+    let names = names.as_slice();
+    if names.is_empty() { return Answer::None; }
+    let there: Vec<There> = pacman::there(names).into_iter().filter(|t| OFFICIAL.contains(&t.repo.as_str())).collect();
+    if let Some(t) = same(names, makers, &there) { return from_repo(None, &[t], locals); }
     // Whether it's only that one: the AUR would answer then.
     let nobody = |m| if m == Miss::Down && aur::ask(Place::Aur, &names[..1]) == Err(Miss::Down) { Answer::Offline } else { Answer::Server };
     let l = match aur::ask(Place::Vaur, names) { Ok(l) => l, Err(m) => return nobody(m) };
@@ -206,6 +215,11 @@ mod tests {
         assert_eq!(matched(["obsidian-server", "https://obsidian.md", ""], &[["obsidian", "https://obsidian.md"]]), None);
     }
     #[test]
+    fn whose_packages() {
+        assert!(!OFFICIAL.contains(&"archlinuxcn"));
+        assert!(matches!(by_name(&["utools".into()], &["u-tools.cn".into()], &[]), Answer::None));
+    }
+    #[test]
     fn traps_are_in_the_table() {
         for (deb, first) in [("code", "visual-studio-code-bin"), ("wechat", "wechat-bin"), ("google-chrome-stable", "google-chrome"), ("bytedance-feishu-stable", "feishu-bin"), ("steam-launcher", "steam"), ("com.alibabainc.dingtalk", "dingtalk-bin")] { assert_eq!(table::find(deb).unwrap().packages[0][0], first, "{deb}"); }
     }
@@ -241,6 +255,17 @@ mod tests {
             println!("{} {} | {said} | 直接从 AUR：{aur} | {t:.1} 秒", if ok { "好" } else { "坏" }, r.title);
         }); });
         println!("{} 行，{} 行有问题", rows.len(), bad.into_inner());
+    }
+    /// What's found for a deb without a row, `SIMI_NAMES` being its name and homepage: `foo=https://foo.com,bar=…`.
+    #[test]
+    #[ignore = "asks the servers and pacman"]
+    fn names() {
+        for (n, url) in std::env::var("SIMI_NAMES").expect("SIMI_NAMES").split(',').filter_map(|p| p.split_once('=')) {
+            assert!(table::find(n).is_none(), "{n} 在表里");
+            let f = Facts { kind: Kind::Deb, name: n.into(), url: url.into(), ..Default::default() };
+            let a = by_name(&alike(n), &makers(&f), &[]);
+            println!("{n}: {}", match &a { Answer::Offer(o) => format!("{} {} {}{}", o.from, o.name, o.version, o.but.as_ref().map_or(String::new(), |b| format!("  但是 {b:?}"))), a => format!("{a:?}") });
+        }
     }
     /// Builds what isn't in a repository, for the rows with `SIMI_ROWS` in them, and installs nothing. What it takes to build has to be there.
     #[test]

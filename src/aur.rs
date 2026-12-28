@@ -162,6 +162,8 @@ pub fn fetch(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed) ->
     let need = match sources(&i, allowed) { Ok(s) => s.1, Err(u) => return no(&format!("下载来源不在表里：{u}")) };
     if i.base != l.base || !r.names.iter().all(|n| i.fits_here(n)) || need.iter().any(|n| !r.files.iter().any(|f| f.0 == *n)) { return no("配方和说明不一致"); }
     if let Some(t) = i.tools().iter().find(|d| FETCHERS.contains(&crate::versions::wish(d).0)) { return no(&format!("{t} 构建时要联网")); }
+    // The table's were read by somebody.
+    if matches!(allowed, Allowed::Makers(_)) && let Some(w) = crate::plain::changes(&r.files) { return no(&format!("不只是打包：{w}")); }
     if place == Place::Aur && let Some((n, b)) = r.files.iter().find(|f| i.scripts().contains(&f.0) && !is_known(&f.1, allowed)) { return no(&format!("安装脚本 {n} 变了：{}", sum(b).unwrap_or_default().get(..32).unwrap_or(""))); }
     r.info = i;
     Ok(Some(r))

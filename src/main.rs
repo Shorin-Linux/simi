@@ -8,6 +8,7 @@ mod formats;
 mod install;
 mod makers;
 mod pacman;
+mod plain;
 mod read;
 mod table;
 mod unpack;
