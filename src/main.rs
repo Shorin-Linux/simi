@@ -2,14 +2,20 @@
 
 mod app;
 mod aur;
+mod brush;
 mod check;
+mod entry;
 mod find;
 mod formats;
+mod home;
+mod image;
 mod install;
 mod makers;
 mod pacman;
 mod plain;
 mod read;
+mod squash;
+mod stage;
 mod table;
 mod unpack;
 mod versions;
@@ -30,7 +36,7 @@ use std::sync::{Arc, Mutex, mpsc};
 fn main() {
     let Some(a) = std::env::args_os().nth(1) else { eprintln!("用法：simi 文件"); std::process::exit(2) };
     match a.to_str() {
-        Some("--read") => return read::serve(),
+        Some("--read") => return read::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
         Some("--pictures") => return pictures::serve(true),
         Some("--version") => return println!("simi {}", option_env!("BOWU_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))),
         _ => {}

@@ -275,7 +275,7 @@ pub fn build(r: &Recipe, allowed: &Allowed, p: &Progress, tell: &(dyn Fn(Step) +
     for f in fs::read_dir(d.join("to")).map_err(|e| other(&e))?.flatten().map(|e| e.path()) {
         let file = fs::File::open(&f).map_err(|e| other(&e))?;
         let (mut facts, mut hooks) = (None, None);
-        crate::read::read(&file, |s| match s { crate::read::Said::Facts(f) => facts = Some(f), crate::read::Said::Whole(h) => hooks = Some(h), _ => {} });
+        crate::read::read(&file, "", |s| match s { crate::read::Said::Facts(f) => facts = Some(f), crate::read::Said::Whole(h) => hooks = Some(h), _ => {} });
         let (Some(facts), Some(hooks)) = (facts, hooks) else { return Err(Trouble::Other(String::new())) };
         if !r.names.contains(&facts.name) { continue; }
         // The script could have been made while building, instead of being the one that was looked at.

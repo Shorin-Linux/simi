@@ -10,12 +10,13 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::formats::{self, Entry, Facts, Kind, SMALL};
+use crate::image::{self, Fuse, Image};
 use crate::pictures::{Lib, Timed};
 use crate::unpack::{self, Archive, Broken};
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Said {
-    Facts(Box<Facts>),
+    Facts(Box<Facts>), /** An AppImage. */ Image(Box<Image>),
     /** What the menu will call it. */ Name(String),
     /** A PNG or an SVG. */ Icon(Vec<u8>),
     /** Read to its end, and all of it is there. With what more runs as root. */ Whole(String),
@@ -29,16 +30,19 @@ const REST: Duration = Duration::from_secs(1800);
 const MOST: usize = 8 << 20;
 
 /// Reads `file` in a helper, and says what it found as it comes. To be called on a thread of its own.
-pub fn read(file: &File, mut say: impl FnMut(Said)) {
+pub fn read(file: &File, name: &str, mut say: impl FnMut(Said)) {
     let Ok(f) = file.try_clone() else { return say(Said::Broken) };
-    let Ok(mut c) = Command::new(if cfg!(test) { "/usr/bin/simi" } else { "/proc/self/exe" }).arg("--read").stdin(f).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return say(Said::Broken) };
+    let Ok(mut c) = Command::new(if cfg!(test) { "/usr/bin/simi" } else { "/proc/self/exe" }).args(["--read", name]).stdin(f).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return say(Said::Broken) };
     let mut from = BufReader::new(Timed::new(c.stdout.take().unwrap()));
     from.get_mut().start(FIRST, None);
-    let (mut facts, mut ended) = (Facts::default(), false);
+    let (mut facts, mut image, mut ended) = (Facts::default(), Image::default(), false);
     while let Some((tag, b)) = piece(&mut from) {
         let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
         match tag {
             b'.' => { from.get_mut().start(REST, None); say(Said::Facts(Box::new(std::mem::take(&mut facts)))); }
+            b'E' => image.entry = text(b), b'S' => image.stem = text(b), b'V' => image.version = text(b), b'X' => image.foreign = true,
+            b'F' => image.fuse = if b == b"2" { Fuse::Two } else { Fuse::Three },
+            b'@' => say(Said::Image(Box::new(std::mem::take(&mut image)))),
             b'N' => say(Said::Name(text(b))), b'I' => say(Said::Icon(b)),
             b'=' => { ended = true; say(Said::Whole(text(b))); }
             b'!' => break, b'-' => { ended = true; say(Said::Other); }
@@ -80,27 +84,34 @@ impl Out {
         for (t, v) in [(b'b', &f.by), (b'd', &f.depends), (b'c', &f.conflicts), (b'p', &f.provides)] { for s in v { self.put(t, s.as_bytes()); } }
         self.put(b'.', b"");
     }
+    fn image(&mut self, i: &Image) {
+        for (t, v) in [(b'E', &i.entry), (b'S', &i.stem), (b'V', &i.version)] { self.put(t, v.as_bytes()); }
+        if i.foreign { self.put(b'X', b""); }
+        match i.fuse { Fuse::No => {} Fuse::Two => self.put(b'F', b"2"), Fuse::Three => self.put(b'F', b"3") }
+        self.put(b'@', b"");
+    }
 }
 
 /// The helper's side.
-pub fn serve() {
+pub fn serve(name: &str) {
     crate::pictures::confine();
     let most = libc::rlimit { rlim_cur: 1200, rlim_max: 1200 };
     // SAFETY: only tells the kernel.
     unsafe { libc::setrlimit(libc::RLIMIT_CPU, &most); }
     crate::shut::shut_in(crate::shut::Needs::Nothing);
     let mut out = Out(std::io::stdout());
-    match tell(&mut out) { Ok(Some(more)) => out.put(b'=', more.as_bytes()), Ok(None) => out.put(b'-', b""), Err(Broken) => out.put(b'!', b"") }
+    match tell(name, &mut out) { Ok(Some(more)) => out.put(b'=', more.as_bytes()), Ok(None) => out.put(b'-', b""), Err(Broken) => out.put(b'!', b"") }
 }
 
 /// The scripts it has besides its own, or None if it isn't a package.
-fn tell(out: &mut Out) -> Result<Option<String>, Broken> {
+fn tell(name: &str, out: &mut Out) -> Result<Option<String>, Broken> {
     let file = File::from(std::io::stdin().as_fd().try_clone_to_owned().map_err(|_| Broken)?);
     let len = file.metadata().map_err(|_| Broken)?.len();
     let mut head = [0u8; 8];
     let n = file.read_at(&mut head, 0).map_err(|_| Broken)?;
     if n == 0 { return Err(Broken); }
     let lib = unpack::lib().ok_or(Broken)?;
+    if image::is_program(&head) { return Ok(image::tell(&file, name, &lib, |s| match s { Ok(i) => out.image(i), Err(b) => out.put(b'I', b) })?.then(String::new)); }
     if head == *b"!<arch>\n" {
         let Some(parts) = formats::ar(&file, len) else { return Ok(None) };
         let of = |what: &str| parts.iter().find(|p| p.0.split_once(".tar").is_some_and(|(n, _)| n == what));

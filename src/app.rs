@@ -11,19 +11,21 @@ use std::time::{Duration, Instant};
 use bowu_core::icons::Icons;
 use bowu_core::theme::{self, Theme};
 use bowu_ui::keys::Key;
-use bowu_ui::paint::{Painter, Pixels, Quad};
+use bowu_ui::paint::{Apart, Painter, Pixels, Quad};
 use bowu_ui::window::{Button, Cursor, Event, Program, Waker, Window};
 
 use crate::find::{self, Answer, Case, Offer};
 use crate::formats::{Facts, Kind};
+use crate::home::{Kept, No};
 use crate::install::{self, Doing, Job, News, Shown, Stop, Why};
 use crate::pacman::{self, Local, Plan, Trouble};
 use crate::pictures::{Got, Pictures, Want};
 use crate::read::{self, Said};
+use crate::stage::{self, Now, Stage};
 use crate::versions;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Act { /** The coloured button. */ Main, /** 取消 or 关闭. */ Leave, /** What's there already, although it isn't whole. */ Open, Again, Log, /** Opens a row, or closes it. */ Row(usize) }
+pub enum Act { /** The coloured button. */ Main, /** 取消 or 关闭. */ Leave, /** What's there already, although it isn't whole. */ Open, Again, Log, /** Takes an AppImage's icon to the folder. */ Carry, /** Starts it where it is. */ Run, Remove, /** Opens a row, or closes it. */ Row(usize) }
 
 /// How well the file's signature holds, and whose it is.
 #[derive(Clone, PartialEq, Debug)]
@@ -34,6 +36,7 @@ pub enum Msg {
     /** It can't be read at all: why. */ Bad(&'static str),
     /** The file's sum, and when it was read. */ Sum(Option<String>), Plan(Result<Plan, Trouble>), Sign(Sign),
     /** What's known without asking anybody, and the answer if that's enough. */ Case(Case, Option<Answer>), Found(Answer), News(News), Picture(Got), Interface,
+    /** What's installed of an AppImage already. */ Now(Now), /** How much of it is copied. */ Part(f32), Put(Result<Kept, No>), /** What it needs to run. */ Tool(Answer),
 }
 
 /// What's in the window.
@@ -46,13 +49,14 @@ pub enum Page {
 }
 
 pub struct App {
-    pub theme: Theme, icons: Icons, pics: Pictures, shown: RefCell<HashMap<(PathBuf, u32), Option<Rc<Pixels>>>>, asked: RefCell<Vec<(PathBuf, u32)>>, pub scale: Cell<f32>,
-    /** Pictures that have come. */ came: usize, began: Instant, waker: Waker, to: mpsc::Sender<Msg>, from: mpsc::Receiver<Msg>,
-    path: PathBuf, pub file_name: String, file: Option<(File, install::Stamp)>,
-    pub page: Page, pub facts: Option<Facts>, /** What the menu calls it. */ pub called: Option<String>, face: Option<PathBuf>, /** Its icon's name, once it's installed. */ mark: Option<String>, /** All of the file has been read. */ whole: bool, /** Whether to go on waiting for the package's own icon. */ patient: bool,
+    pub theme: Theme, pub icons: Icons, pics: Pictures, shown: RefCell<HashMap<(PathBuf, u32), Option<Rc<Pixels>>>>, asked: RefCell<Vec<(PathBuf, u32)>>, pub scale: Cell<f32>,
+    /** Pictures that have come. */ came: usize, began: Instant, pub waker: Waker, pub to: mpsc::Sender<Msg>, from: mpsc::Receiver<Msg>,
+    pub path: PathBuf, pub file_name: String, pub file: Option<(File, install::Stamp)>,
+    /** For an AppImage, instead of a page. */ pub stage: Option<Stage>, /** Where that begins in the window. */ pub origin: [f32; 2], /** To go on although the last time was cut off. */ pub left: bool,
+    pub page: Page, pub facts: Option<Facts>, /** What the menu calls it. */ pub called: Option<String>, pub face: Option<PathBuf>, /** Its icon's name, once it's installed. */ mark: Option<String>, /** All of the file has been read. */ pub whole: bool, /** Whether to go on waiting for the package's own icon. */ patient: bool,
     pub locals: Option<Vec<Local>>, sum: Option<Option<String>>, pub plan: Option<Result<Plan, Trouble>>, pub sign: Option<Sign>,
     case: Option<Arc<Case>>, /** What was offered, for trying again. */ offer: Option<Box<Offer>>, /** The menu entry of what's installed, but not whole. It may be so on purpose. */ pub old: Option<PathBuf>, /** Why the package itself can't be installed. */ hurdle: Option<Trouble>, /** What comes with it. */ pub needs: Vec<String>, /** The password is being asked for. */ pub asking: bool, job: Running,
-    /** How high the window is by itself. */ pub tall: f32, /** The text under the head, and how many lines it takes. */ pub measured: Option<(String, f32)>, /** Something else is there than before. */ turn: bool, /** What was, and since when it's giving way. */ last: Option<(crate::view::El, Instant)>, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, down: Option<Act>, tree: Option<crate::view::El>, mouse: Option<(f32, f32)>, family: String,
+    /** How high the window is by itself. */ pub tall: f32, /** The text under the head, and how many lines it takes. */ pub measured: Option<(String, f32)>, /** Something else is there than before. */ turn: bool, /** What was, and since when it's giving way. */ last: Option<(crate::view::El, Instant)>, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, pub down: Option<Act>, tree: Option<crate::view::El>, mouse: Option<(f32, f32)>, family: String,
 }
 
 /// What's being installed, and what people call it. It goes on when the window doesn't.
@@ -73,13 +77,14 @@ impl App {
         // What was sent before there was one.
         waker.wake();
         let file_name = crate::formats::clean(&path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
+        let stage = stage::is_for(&file_name, file.as_ref().map(|f| &f.0)).then(Stage::new);
         App {
-            icons: Icons::new(&theme.icon_theme), theme, pics, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, began, waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
+            stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, began, waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
             locals: None, sum: None, plan: None, sign: None, case: None, offer: None, old: None, hurdle: None, needs: vec![], asking: false, job, tall: 0.0, measured: None, turn: false, last: None, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, tree: None, mouse: None, family: String::new(),
         }
     }
     /// Does something on another thread, and has what comes of it sent here.
-    fn spawn(&self, f: impl FnOnce() -> Msg + Send + 'static) { let (t, w) = (self.to.clone(), self.waker.clone()); std::thread::spawn(move || { t.send(f()).ok(); w.wake(); }); }
+    pub fn spawn(&self, f: impl FnOnce() -> Msg + Send + 'static) { let (t, w) = (self.to.clone(), self.waker.clone()); std::thread::spawn(move || { t.send(f()).ok(); w.wake(); }); }
 
     fn take(&mut self, m: Msg, w: &mut Window) {
         let new = matches!(m, Msg::Locals(_) | Msg::Plan(_) | Msg::Said(Said::Facts(_)));
@@ -87,9 +92,17 @@ impl App {
         // How far something is changes all the time.
         self.turn |= !matches!((&m, &self.page), (Msg::News(News::Now(d, ..)), Page::Work { doing: Some(o), .. }) if kind(d) == kind(o));
         match m {
+            Msg::Bad(s) if self.stage.is_some() => self.stage_bad(s),
             Msg::Bad(s) => self.page = Page::Bad(s.into()),
             Msg::Locals(l) => { self.locals = Some(l); self.go_on(); }
+            Msg::Said(Said::Facts(f)) if self.stage.is_some() => { self.stage = None; self.spawn(|| Msg::Locals(pacman::locals())); self.facts = Some(*f); }
             Msg::Said(Said::Facts(f)) => { self.facts = Some(*f); self.go_on(); }
+            Msg::Said(Said::Image(i)) => if self.stage.is_some() { self.stage_image(*i); },
+            Msg::Now(n) => self.stage_now(n), Msg::Part(p) => self.stage_part(p), Msg::Put(r) => self.stage_put(r), Msg::Tool(a) => self.stage_tool(a),
+            Msg::News(n) if self.stage.is_some() => { let over = is_last(&n); self.stage_news(n, w); if over { self.joined(); } }
+            Msg::Said(Said::Broken) if self.stage.is_some() => self.stage_broken(),
+            // By its name it should have been one.
+            Msg::Said(Said::Other) if self.stage.is_some() && crate::image::bare(&self.file_name) != self.file_name => self.stage_bad("文件已损坏"),
             Msg::Said(Said::Name(n)) => self.called = Some(n),
             Msg::Said(Said::Icon(b)) => self.face = keep(&b),
             Msg::Said(Said::Whole(more)) => {
@@ -101,7 +114,7 @@ impl App {
                 if self.facts.as_ref().is_none_or(|f| f.kind == Kind::Arch) { self.stop(); self.page = Page::Bad("安装包已损坏".into()); }
             }
             Msg::Said(Said::Other) if [".deb", ".rpm"].iter().any(|e| self.file_name.to_ascii_lowercase().ends_with(e)) => self.page = Page::Bad("安装包已损坏".into()),
-            Msg::Said(Said::Other) => if pass_on(&self.path) { w.close(); } else { self.page = Page::Bad("不是安装包".into()); },
+            Msg::Said(Said::Other) => { self.stage = None; if pass_on(&self.path) { w.close(); } else { self.page = Page::Bad("不是安装包".into()); } }
             Msg::Sum(s) => { if s.is_none() { self.page = Page::Bad("无法读取文件".into()); } self.sum = Some(s); }
             Msg::Plan(p) => { if p == Err(Trouble::Broken) { self.page = Page::Bad("安装包已损坏".into()); } self.plan = Some(p); }
             Msg::Sign(s) => { if s == Sign::Wrong { self.page = Page::Bad("安装包与签名不符，可能已损坏".into()); } self.sign = Some(s); }
@@ -113,8 +126,8 @@ impl App {
             Msg::Found(a) => self.found(a),
             Msg::News(n) => self.news(n),
             // One is only the helper saying it's ready.
-            Msg::Picture(g) => if let Some(k) = self.asked.borrow().get(g.id as usize).cloned() { self.came += 1; self.shown.borrow_mut().insert(k, (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), apart: None }))); },
-            Msg::Interface => { let t = theme::load(); if t != self.theme { self.icons = Icons::new(&t.icon_theme); self.theme = t; self.measured = None; self.shown.borrow_mut().clear(); } }
+            Msg::Picture(g) => if let Some(k) = self.asked.borrow().get(g.id as usize).cloned() { self.came += 1; self.shown.borrow_mut().insert(k, (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), /* It moves, and changes its size. */ apart: (self.stage.is_some() && !g.mask).then_some(Apart { row: g.w, solid: false }) }))); },
+            Msg::Interface => { let t = theme::load(); if t != self.theme { self.icons = Icons::new(&t.icon_theme); self.theme = t; self.measured = None; self.shown.borrow_mut().clear(); if let Some(s) = &mut self.stage { s.forget(); } } }
         }
         if new { self.learn(); }
         self.at = self.at.filter(|a| crate::view::stops(self).contains(a));
@@ -201,13 +214,19 @@ impl App {
                 Job::File(Shown { file, stamp: *stamp, sum: sum.clone(), name: facts.name.clone(), version: facts.version.clone() }, plan.clone())
             }
         };
+        self.begin_job(job, left, self.title());
+    }
+    pub fn begin_job(&mut self, job: Job, left: bool, title: String) {
         let (stop, t, w) = (Arc::new(Stop::default()), self.to.clone(), self.waker.clone());
         self.asking = true;
         let h = install::start(job, left, stop.clone(), move |n| { t.send(Msg::News(n)).ok(); w.wake(); });
-        *self.job.lock().unwrap() = Some((stop, h, self.title()));
+        *self.job.lock().unwrap() = Some((stop, h, title));
     }
+    pub fn has_job(&self) -> bool { self.job.lock().unwrap().is_some() }
+    /// The job is over, so its thread is.
+    fn joined(&self) { if let Some((_, h, _)) = self.job.lock().unwrap().take() { h.join().ok(); } }
     fn news(&mut self, n: News) {
-        let over = matches!(n, News::Done(..) | News::Back | News::Failed(_));
+        let over = is_last(&n);
         match n {
             News::Begun => { self.asking = false; self.open = None; self.page = Page::Work { doing: None, part: 0.0, safe: true }; }
             News::Now(d, p, s) => if let Page::Work { doing, part, safe } = &mut self.page { *doing = Some(d); *part = part.max(p); *safe = s; },
@@ -215,7 +234,7 @@ impl App {
             News::Back => self.ask_again(),
             News::Failed(y) => { self.asking = false; self.page = if y == Why::Pacman(Trouble::Left) { Page::Left } else { Page::Failed(y) }; }
         }
-        if over && let Some((_, h, _)) = self.job.lock().unwrap().take() { h.join().ok(); }
+        if over { self.joined(); }
     }
     fn ask_again(&mut self) { self.asking = false; self.page = match &self.offer { Some(o) => Page::Match(o.clone()), None => Page::Ask }; }
     fn done(&mut self, name: &str, version: String, bad: bool) {
@@ -226,9 +245,10 @@ impl App {
         self.asking = false;
         self.page = Page::Done { version, open: open.map(|e| e.0), bad };
     }
-    fn stop(&self) { if let Some((s, ..)) = &*self.job.lock().unwrap() { s.stop(); } }
+    pub fn stop(&self) { if let Some((s, ..)) = &*self.job.lock().unwrap() { s.stop(); } }
 
     pub fn act(&mut self, a: Act, w: &mut Window) {
+        if self.stage.is_some() { return self.stage_act(a, w); }
         self.turn = true;
         match a {
             Act::Main if !self.ready() => {}
@@ -239,11 +259,14 @@ impl App {
             // Its folder, if nothing opens texts.
             Act::Log => { std::thread::spawn(|| { let l = install::log_file(); if !std::process::Command::new("gio").arg("open").arg(&l).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) && let Some(d) = l.parent() { bowu_core::apps::open(&[d.to_owned()]).ok(); } }); }
             Act::Row(i) => { self.open = if self.open == Some(i) { None } else { Some(i) }; self.scroll = 0.0; }
+            Act::Carry | Act::Run | Act::Remove => {}
         }
     }
     fn key(&mut self, k: Key, w: &mut Window) {
         let stops = crate::view::stops(self);
         match k {
+            // Nothing else while it's in somebody's hand.
+            _ if self.stage_is_held() => if k == Key::Escape { self.stage_up(w, false); },
             Key::Tab => {
                 let (n, back) = (stops.len(), w.mods().shift);
                 let i = self.at.and_then(|a| stops.iter().position(|s| *s == a));
@@ -251,6 +274,7 @@ impl App {
                 self.at = if n == 0 { None } else { Some(stops[match i { None => if back { n - 1 } else { 0 }, Some(i) => (i + if back { n - 1 } else { 1 }) % n }]) };
             }
             Key::Enter | Key::Text(_) if w.is_repeat() => {}
+            Key::Enter if self.stage.is_some() => self.act(self.at.unwrap_or(self.stage_main()), w),
             Key::Enter => self.act(self.at.unwrap_or(if self.ready() || matches!(self.page, Page::Reading | Page::Search | Page::Ask | Page::Match(_) | Page::Work { .. }) { Act::Main } else if stops.contains(&Act::Again) { Act::Again } else { Act::Leave }), w),
             Key::Text(t) if t == " " => if let Some(a) = self.at { self.act(a, w); },
             Key::Escape if w.is_repeat() => {}
@@ -272,7 +296,7 @@ impl App {
     }
 
     /// An icon `size` points wide, once it's there.
-    fn picture(&self, f: PathBuf, size: f32) -> Option<Rc<Pixels>> {
+    pub fn picture(&self, f: PathBuf, size: f32) -> Option<Rc<Pixels>> {
         let k = (f, (size * self.scale.get()).round() as u32);
         if let Some(p) = self.shown.borrow().get(&k) { return p.clone(); }
         self.shown.borrow_mut().insert(k.clone(), None);
@@ -294,9 +318,10 @@ impl App {
         self.icon(&["package-x-generic", "application-x-executable"], size)
     }
 }
-impl Drop for App { fn drop(&mut self) { if let Some(f) = &self.face { std::fs::remove_file(f).ok(); } } }
+// Whoever still installs the icon needs its file.
+impl Drop for App { fn drop(&mut self) { self.stage = None; if let Some(f) = &self.face { std::fs::remove_file(f).ok(); } } }
 
-fn launch(entry: &std::path::Path) { bowu_core::apps::spawn(std::process::Command::new("gio").arg("launch").arg(entry)).ok(); }
+pub fn launch(entry: &std::path::Path) { bowu_core::apps::spawn(std::process::Command::new("gio").arg("launch").arg(entry)).ok(); }
 /// The menu entry of an installed package that's most likely the program itself.
 fn entry(name: &str, version: &str) -> Option<(PathBuf, crate::formats::Entry)> {
     let lang = crate::formats::lang();
@@ -354,10 +379,12 @@ pub fn begin(path: &std::path::Path, to: &mpsc::Sender<Msg>, wake: impl Fn() + S
     };
     if !f.metadata().is_ok_and(|m| m.is_file()) { return bad("不是安装包"); }
     let stamp = install::stamp(&f)?;
-    let (g, t, w) = (f.try_clone().ok()?, to.clone(), wake.clone());
-    std::thread::spawn(move || read::read(&g, |s| { t.send(Msg::Said(s)).ok(); w(); }));
+    let single = stage::is_for(&path.file_name().unwrap_or_default().to_string_lossy(), Some(&f));
+    let (g, t, w, name) = (f.try_clone().ok()?, to.clone(), wake.clone(), path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    std::thread::spawn(move || read::read(&g, &name, |s| { t.send(Msg::Said(s)).ok(); w(); }));
     let t = to.clone();
-    std::thread::spawn(move || { t.send(Msg::Locals(pacman::locals())).ok(); wake(); });
+    // Those don't matter to one that brings everything.
+    if !single { std::thread::spawn(move || { t.send(Msg::Locals(pacman::locals())).ok(); wake(); }); }
     Some((f, stamp))
 }
 
@@ -370,13 +397,17 @@ impl Program for App {
             Event::Key(k) => self.key(k, w),
             Event::Motion(x, y) => {
                 self.mouse = Some((x, y));
+                if self.stage_is_held() { self.stage_move((x, y)); return w.redraw_briefly(); }
+                if self.stage_holds((x, y)) { w.set_cursor(Cursor::Grab); if self.hot.is_empty() { return; } self.hot.clear(); return w.redraw(); }
                 let hot = self.tree.as_ref().and_then(|t| t.hit(x, y, &|e| e.action.is_some()));
                 let (key, on) = (hot.map_or(String::new(), |e| e.key.clone()), hot.is_some());
                 w.set_cursor(if on { Cursor::Pointer } else { Cursor::Default });
                 if key == self.hot { return; }
                 self.hot = key;
             }
-            Event::Leave => { self.mouse = None; self.hot.clear(); self.down = None; }
+            Event::Leave => { if self.stage_is_held() { self.stage_up(w, false); } self.mouse = None; self.hot.clear(); self.down = None; }
+            Event::Down { button: Button::Left, x, y, .. } if self.stage.is_some() && self.stage_down((x, y)) => { self.at = None; w.set_cursor(Cursor::Grabbing); }
+            Event::Up { button: Button::Left, .. } if self.stage_is_held() => { self.stage_up(w, true); w.set_cursor(Cursor::Default); }
             Event::Down { button: Button::Left, x, y, .. } => { self.down = self.under(x, y); self.at = None; }
             Event::Up { button: Button::Left, x, y } => if let Some(a) = self.down.take() && self.under(x, y) == Some(a) { self.act(a, w); },
             Event::Scroll { dy, .. } if self.open.is_some() => self.scroll += dy,
@@ -385,13 +416,13 @@ impl Program for App {
         w.redraw();
     }
     fn opens(&mut self, p: &mut Painter, w: &mut Window) -> bool {
-        let (t, unknown) = (self.began.elapsed(), matches!(self.page, Page::Reading));
+        let (t, unknown) = (self.began.elapsed(), self.stage.as_ref().map_or(matches!(self.page, Page::Reading), Stage::is_reading));
         if unknown && t < LATEST { return false; }
         self.scale.set(w.scale());
         self.fit(p, w);
         // Asks for the pictures.
-        crate::view::view(self);
-        let bare = self.came < self.asked.borrow().len() || matches!(self.page, Page::Ask | Page::Done { .. }) && !self.whole && self.face(crate::view::FACE).is_none();
+        if self.stage.is_some() { self.stage_ask(); } else { crate::view::view(self); }
+        let bare = self.came < self.asked.borrow().len() || self.stage.is_some() && !self.stage_has_icon() || matches!(self.page, Page::Ask | Page::Done { .. }) && !self.whole && self.face(crate::view::FACE).is_none();
         if bare && t < ICONS { w.wake_after(ICONS - t); return false; }
         w.wake_after(PATIENCE.saturating_sub(t));
         self.spawn(|| { theme::refresh_interface(); Msg::Interface });
@@ -401,6 +432,12 @@ impl Program for App {
         self.scale.set(k);
         if self.family != self.theme.font { if !self.family.is_empty() { p.fonts = bowu_ui::font::Fonts::new(&self.theme.font); p.forget(); } self.family = self.theme.font.clone(); }
         self.fit(p, w);
+        if self.stage.is_some() {
+            let t = self.stage_draw(p, w, size, k);
+            if let Some((x, y)) = self.mouse && !self.stage_is_held() { self.hot = t.hit(x, y, &|e| e.action.is_some()).map_or(String::new(), |e| e.key.clone()); }
+            self.tree = Some(t);
+            return;
+        }
         let mut t = crate::view::view(self);
         t.layout(p, k, [0.0, 0.0, size.0 / k, size.1 / k]);
         if let Some(e) = t.find(&|e| e.key == "open") { self.scroll = e.scroll.unwrap_or(0.0); }
@@ -419,6 +456,8 @@ impl Program for App {
         self.tree = Some(t);
     }
 }
+
+fn is_last(n: &News) -> bool { matches!(n, News::Done(..) | News::Back | News::Failed(_)) }
 
 /// Between two pages: what only one of them has fades, and what both have stays as it is.
 fn mix(old: &[Quad], new: &[Quad], part: f32) -> Vec<Quad> {

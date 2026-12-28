@@ -151,6 +151,11 @@ fn from_repo(r: Option<&Row>, t: &[&There], locals: &[Local]) -> Answer {
     match pacman::plan(&o.targets, locals) { Ok(p) => { o.but = but(&p, &asked, locals); o.plan = p; } Err(e) => o.but = Some(e) }
     Answer::Offer(Box::new(o))
 }
+/// One of Arch's own packages.
+pub fn tool(name: &str) -> Answer {
+    let there = pacman::there(&[name.to_owned()]);
+    there.iter().find(|t| t.name == name && OFFICIAL.contains(&t.repo.as_str())).map_or(Answer::None, |t| from_repo(None, &[t], &pacman::locals()))
+}
 /// What stands in the way of a plan.
 pub fn but(p: &Plan, asked: &[&str], locals: &[Local]) -> Option<Trouble> {
     if !p.conflicts.is_empty() { return Some(Trouble::Conflict(p.conflicts.clone())); }

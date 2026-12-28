@@ -92,7 +92,7 @@ pub fn why(w: &Why) -> String {
 }
 pub fn failed(title: &str) -> String { join(title, "安装失败") }
 /// A Latin name keeps a little distance.
-fn join(a: &str, b: &str) -> String { let latin = |c: Option<char>| c.is_some_and(|c| c.is_ascii_graphic()); format!("{a}{}{b}", if latin(a.chars().last()) || latin(b.chars().next()) && !a.is_empty() { " " } else { "" }) }
+pub fn join(a: &str, b: &str) -> String { let latin = |c: Option<char>| c.is_some_and(|c| c.is_ascii_graphic()); format!("{a}{}{b}", if latin(a.chars().last()) || latin(b.chars().next()) && !a.is_empty() { " " } else { "" }) }
 
 /// The text between the head and the card.
 fn note(s: &App) -> Option<String> {
@@ -109,6 +109,7 @@ fn note(s: &App) -> Option<String> {
 fn lines(s: &App, t: &str) -> f32 { s.measured.as_ref().filter(|m| m.0 == t).map_or(1.0, |m| m.1) }
 
 pub fn measure(s: &App, p: &mut Painter, k: f32) -> Option<(String, f32)> {
+    if s.stage.is_some() { return None; }
     let (l, t) = (look(s), note(s)?);
     if s.measured.as_ref().is_some_and(|m| m.0 == t) { return s.measured.clone(); }
     let mut e: El = col().child(l.t(t.clone()).w_full().cut(Cut::Wrap(2)));
@@ -119,6 +120,7 @@ pub fn measure(s: &App, p: &mut Painter, k: f32) -> Option<(String, f32)> {
 
 /// Everything that takes keys, in order.
 pub fn stops(s: &App) -> Vec<Act> {
+    if s.stage.is_some() { return s.stage_stops(); }
     let mut v: Vec<Act> = facts(s).iter().enumerate().filter(|f| f.1.more.is_some()).map(|f| Act::Row(f.0)).filter(|r| s.open.is_none_or(|o| *r == Act::Row(o))).collect();
     v.extend(buttons(s).iter().filter(|b| b.3).map(|b| b.2));
     v
@@ -144,6 +146,7 @@ fn buttons(s: &App) -> Vec<(&'static str, bool, Act, bool)> {
 
 /// How large the window has to be for this page.
 pub fn size(s: &App) -> (f32, f32) {
+    if s.stage.is_some() { return s.stage_size(); }
     let l = look(s);
     let mut h = PAD * 2.0 + FACE + GAP + BUTTON;
     if let Some(t) = note(s) { h += GAP + lines(s, &t) * l.line(); }
@@ -183,7 +186,7 @@ fn head(s: &App, l: &Look) -> El {
     if !small.is_empty() { t = t.child(l.s(small).w_full().cut(cut)); }
     row().w_full().h(FACE).gap(GAP).center_y().child(icon).child(t)
 }
-fn at_work(d: Option<&Doing>) -> String {
+pub fn at_work(d: Option<&Doing>) -> String {
     match d {
         None | Some(Doing::Prepare) => "准备中".into(),
         Some(Doing::Wait) => "等待其他安装完成".into(),

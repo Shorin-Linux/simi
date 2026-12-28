@@ -2,11 +2,11 @@
 pkgname=simi
 pkgver=0.1.0.r63.gbbdf402
 pkgrel=1
-pkgdesc='Installs package files with a double click, and finds what fits in place of a deb or rpm'
+pkgdesc='Installs package files and AppImages with a double click, and finds what fits in place of a deb or rpm'
 arch=('x86_64')
 license=('MIT')
 depends=('glibc' 'libgcc' 'wayland' 'fontconfig' 'freetype2' 'harfbuzz' 'libxkbcommon' 'librsvg' 'cairo' 'gdk-pixbuf2'
-         'glib2' 'hicolor-icon-theme' 'coreutils' 'libarchive' 'pacman' 'polkit' 'curl' 'bubblewrap' 'systemd')
+         'glib2' 'hicolor-icon-theme' 'coreutils' 'libarchive' 'pacman' 'polkit' 'curl' 'bubblewrap' 'systemd' 'desktop-file-utils')
 # The smallest build also needs a nightly Rust with its source: rustup component add rust-src
 makedepends=('cargo' 'git' 'lld')
 # The last commit of the checkout this file is in.
@@ -53,6 +53,7 @@ package() {
   install -Dm644 org.simi.install.policy -t "$pkgdir/usr/share/polkit-1/actions"
   install -Dm644 simi.desktop -t "$pkgdir/usr/share/applications"
   install -Dm644 simi.xml -t "$pkgdir/usr/share/mime/packages"
+  install -Dm644 apps.png -t "$pkgdir/usr/share/simi"
   local size
   for size in 16 24 32 48 64 128 256 512; do
     install -Dm644 "icons/$size.png" "$pkgdir/usr/share/icons/hicolor/${size}x$size/apps/simi.png"
