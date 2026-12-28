@@ -42,7 +42,8 @@ struct Room(PathBuf, #[allow(dead_code)] File);
 impl Room {
     const NAME: &str = ".simi-thumbnail-";
     fn new(d: &Path) -> Option<Self> {
-        for p in std::fs::read_dir(d).ok()?.flatten().filter(|e| e.file_name().as_encoded_bytes().starts_with(Self::NAME.as_bytes())).map(|e| e.path()) { if Self::lock(&p).is_some() { std::fs::remove_dir_all(p).ok(); } }
+        // It's kept locked until it's gone, or whoever has just made it would think it's theirs.
+        for p in std::fs::read_dir(d).ok()?.flatten().filter(|e| e.file_name().as_encoded_bytes().starts_with(Self::NAME.as_bytes())).map(|e| e.path()) { if let Some(_ours) = Self::lock(&p) { std::fs::remove_dir_all(p).ok(); } }
         (0..100).find_map(|i| {
             let p = d.join(format!("{}{}-{i}", Self::NAME, std::process::id()));
             std::fs::DirBuilder::new().mode(0o700).create(&p).ok()?;
