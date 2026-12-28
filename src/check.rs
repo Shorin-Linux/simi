@@ -67,11 +67,19 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (p, q) = (d.path().join("db.lck"), d.path().join("other/db.lck"));
         std::fs::create_dir(d.path().join("other")).unwrap();
-        let (f, _g) = (std::fs::File::create(&p).unwrap(), std::fs::File::create(&q).unwrap());
+        // Only another program has it open. What this one has open, any child that another test starts has too for a moment.
+        let hold = |f: &Path| {
+            let mut c = std::process::Command::new("/usr/bin/sh").args(["-c", "exec 3> \"$1\"; echo; read -r x", "sh"]).arg(f).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+            std::io::Read::read_exact(c.stdout.as_mut().unwrap(), &mut [0]).unwrap();
+            c
+        };
+        let (mut one, mut other) = (hold(&p), hold(&q));
         let m = std::fs::symlink_metadata(&p).unwrap();
         assert!(is_open(&p, &m));
-        drop(f);
+        // It ends once there's nothing more to read, which `wait` sees to.
+        one.wait().unwrap();
         assert!(!is_open(&p, &m));
+        other.wait().unwrap();
     }
     #[test]
     fn what_the_power_took() {

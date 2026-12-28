@@ -47,7 +47,8 @@ enum Node { Folder { block: u64, at: usize, size: usize }, File { start: u64, si
 pub struct Limit(Duration);
 impl Limit {
     pub fn new() -> Self { Limit(Self::spent() + Duration::from_millis(1500)) }
-    fn spent() -> Duration {
+    /// The work this thread has done so far, however busy the computer is.
+    pub fn spent() -> Duration {
         let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: it's filled in, or stays 0.
         unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t); }

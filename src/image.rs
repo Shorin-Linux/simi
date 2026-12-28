@@ -334,9 +334,10 @@ mod tests {
         for k in 0..33 { for i in 0..15 { link(&if i < 14 { format!("{k}-{}", i + 1) } else { "end".into() }, &format!("{k}-{i}")); } link(&format!("{k}-0"), &format!("{k}.desktop")); }
         for i in 0..2 {
             let Some(b) = packed(&d, &["gzip"]) else { return };
-            let t = std::time::Instant::now();
+            let t = crate::squash::Limit::spent();
             let r = told(&b, "x.AppImage");
-            assert!(t.elapsed() < std::time::Duration::from_secs(6), "{:?}", t.elapsed());
+            let t = crate::squash::Limit::spent() - t;
+            assert!(t < std::time::Duration::from_secs(6), "{t:?}");
             if i == 0 { assert_eq!(r, Err(Broken)); } else { assert_eq!(r.unwrap().map(|r| (r.0.stem, r.1)), Some(("0".into(), vec![]))); }
             // Only the icon is behind them.
             for k in 0..33 { std::fs::remove_file(d.join(format!("{k}.desktop"))).ok(); }

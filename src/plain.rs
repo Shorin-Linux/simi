@@ -651,9 +651,10 @@ package() { cp -r usr "$pkgdir"; }
     }
     #[test]
     fn deep_ones_come_to_an_end() { for s in ["$(", "${", "(", "a() {", "a=(", "<(", "\"$(", "case a in a) ", "if ", "a | ", "xargs ", "x=xargs; $x ", "a=$b; b=$a; $a ", "cd a; ", "sed ", "sed 's/a/", "a=${a%-*}${b%-*}; b=${a%-*}${b%-*}; ", "find . -exec "] {
-        let t = std::time::Instant::now();
+        let t = crate::squash::Limit::spent();
         of(&s.repeat(20_000), &[]);
         with(&format!("  {}", s.repeat(20_000)));
-        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{s} {:?}", t.elapsed());
+        let t = crate::squash::Limit::spent() - t;
+        assert!(t < std::time::Duration::from_secs(5), "{s} {t:?}");
     } }
 }
