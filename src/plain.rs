@@ -6,6 +6,10 @@ use std::collections::{HashMap, HashSet};
 const BESIDE: [&str; 21] = ["desktop", "png", "svg", "xpm", "ico", "xml", "install", "service", "conf", "sysusers", "tmpfiles", "md", "txt", "html", "pdf", "rtf", "1", "asc", "sig", "license", "changelog"];
 /// Things that load something into a program that isn't its own.
 const LOADED: [&str; 7] = ["LD_PRELOAD", "LD_AUDIT", "ld.so.preload", "NODE_OPTIONS", "JAVA_TOOL_OPTIONS", "-javaagent", "--add-needed"];
+/// What a script begins with that starts a program.
+const SHELLS: [&str; 6] = ["#!/bin/sh", "#!/bin/bash", "#!/usr/bin/sh", "#!/usr/bin/bash", "#!/usr/bin/env sh", "#!/usr/bin/env bash"];
+/// What runs a file that needn't look like a program.
+const RUNNERS: [&str; 15] = ["sh", "bash", "dash", "zsh", "ksh", "python", "perl", "ruby", "node", "nodejs", "electron", "lua", "php", "gjs", "tclsh"];
 /// What it takes to unpack something and to put it in its place.
 const TOOLS: [&str; 74] = [
     "ar", "bsdtar", "tar", "unzip", "gzip", "gunzip", "xz", "unxz", "zstd", "cp", "mv", "rm", "rmdir", "mkdir", "install", "ln", "chmod", "chown", "touch", "find", "xargs", "sed", "cat", "tee", "echo", "printf", "msg", "msg2", "warning", "error", "cd", "pushd", "popd", "ls", "stat", "file", "readlink", "realpath", "basename", "dirname",
@@ -23,20 +27,24 @@ const AFTER: [&str; 32] = [
 pub fn changes(files: &[(String, Vec<u8>)]) -> Option<String> {
     let own: Vec<&str> = files.iter().map(|f| f.0.as_str()).filter(|n| *n != "PKGBUILD").collect();
     // What pacman runs may have any name. It only looks into a file that has one of these words, but nobody else needs them either.
-    let named = files.iter().filter(|f| f.0 == "PKGBUILD").find_map(|f| Script::read(&String::from_utf8_lossy(&f.1)).map(|s| s.hooks(&own)));
+    let build = files.iter().find(|f| f.0 == "PKGBUILD").map(|f| Script::read(&String::from_utf8_lossy(&f.1)));
+    let named = match &build { Some(Some(s)) => Some(s.hooks(&own)), _ => None };
     if let Some(Err(w)) = named { return Some(w); }
     let is_hook = |name: &str, text: &str| name.to_ascii_lowercase().ends_with(".install") || matches!(&named, Some(Ok(n)) if n.contains(&name)) || HOOKS.iter().any(|h| text.contains(h));
+    // All that's its own, and where that lies.
+    let mut trail = Trail::default();
+    for (n, b) in files.iter().filter(|f| f.0 != "PKGBUILD") { trail.lies.extend(["$srcdir", "$startdir"].map(|d| (format!("{d}/{n}"), trail.said.len()))); trail.said.push(Said { name: n.clone(), text: String::from_utf8_lossy(b).into_owned(), whole: true }); }
+    if let Some(b) = &build && let Some(w) = b.as_ref().map_or(Some("?".into()), |s| s.changes(&own, &mut trail, false)) { return Some(w); }
     for (name, b) in files {
         let text = String::from_utf8_lossy(b);
         let bare = || text.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n");
         if let Some(w) = LOADED.iter().find(|w| bare().contains(**w)) { return Some(format!("{name}: {w}")); }
-        let run = |own: &[&str], hook: bool| Script::read(&text).map_or(Some("?".into()), |s| s.changes(own, hook));
-        if name == "PKGBUILD" { if let Some(w) = run(&own, false) { return Some(w); } continue; }
-        if is_hook(name, &text) { if let Some(w) = run(&[], true) { return Some(format!("{name}: {w}")); } }
+        if name == "PKGBUILD" { continue; }
+        if is_hook(name, &text) && let Some(w) = Script::read(&text).map_or(Some("?".into()), |s| s.changes(&[], &mut trail.installed(), true)) { return Some(format!("{name}: {w}")); }
         let low = name.to_ascii_lowercase();
         let end = low.rsplit(['.', '/']).next().unwrap_or("");
         let is_patch = matches!(end, "patch" | "diff") || text.lines().any(|l| l.starts_with("+++ ")) && text.lines().any(|l| l.starts_with("@@ "));
-        let starts = (end == "sh" || !low.contains('.')) && ["#!/bin/sh", "#!/bin/bash", "#!/usr/bin/sh", "#!/usr/bin/bash", "#!/usr/bin/env sh", "#!/usr/bin/env bash"].contains(&text.lines().next().unwrap_or("").trim_end().trim_end_matches(" -e"));
+        let starts = (end == "sh" || !low.contains('.')) && is_shell(&text);
         let ok = if is_patch { let mut t = text.lines().filter_map(|l| l.strip_prefix("+++ ")).peekable(); t.peek().is_some() && t.all(|t| is_menu(t.split('\t').next().unwrap_or("").trim())) }
             else { BESIDE.contains(&end) || ["license", "copying", "eula", "copyright"].iter().any(|w| low.starts_with(w)) || starts };
         if !ok { return Some(name.clone()); }
@@ -75,6 +83,78 @@ fn alters(s: &str) -> Option<String> {
     }
     None
 }
+
+fn is_shell(s: &str) -> bool { SHELLS.contains(&s.lines().next().unwrap_or("").trim_end().trim_end_matches(" -e")) }
+fn base(p: &str) -> &str { p.rsplit('/').next().unwrap_or(p) }
+/// Without the version behind its name.
+fn is_runner(p: &str) -> bool { RUNNERS.contains(&base(p).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')) }
+
+/// Something that's the recipe's own: a file, or what it writes into one.
+#[derive(Clone)]
+struct Said { name: String, text: String, /** The whole file, and not only what's put into one. */ whole: bool }
+/// Where all of that may be. A `*` in a path is something that isn't known.
+#[derive(Default, Clone)]
+struct Trail { said: Vec<Said>, lies: Vec<(String, usize)> }
+impl Trail {
+    /// Once pacman has put it into the system.
+    fn installed(&self) -> Self { Trail { said: self.said.clone(), lies: self.lies.iter().filter_map(|(p, i)| Some((p.strip_prefix("$pkgdir")?.to_owned(), *i))).collect() } }
+    /// It may be there too. Whether it can't be, as programs are run from there. `sure` if it's known to be this one that is.
+    fn put(&mut self, p: String, i: usize, sure: bool) -> Option<String> {
+        // A folder that's put into itself goes on without end.
+        let bin = if p.matches('/').count() > 16 { Some(false) } else { is_bin(&p) };
+        if let Some(known) = bin && let Some(w) = self.said[i].unfit(known && sure) { return Some(w); }
+        // Nothing more comes of one that may be anywhere.
+        if bin != Some(false) && !self.lies.iter().any(|l| l.1 == i && l.0 == p) { self.lies.push((p, i)); }
+        (self.lies.len() > 2000).then(|| "?".into())
+    }
+    /// What a menu entry or a service has started that a recipe that only packs hasn't: `sh -c` has a script in it, and it may be one of these files.
+    fn starts(&self, v: &str) -> Option<String> {
+        if let Some(w) = alters(v) { return Some(w); }
+        let w: Vec<&str> = v.split(|c: char| c.is_whitespace() || ";|&()`\"'".contains(c)).filter(|w| !w.is_empty()).collect();
+        for (i, x) in w.iter().enumerate() {
+            // A program in the line itself, in a language that isn't looked at here.
+            let within = |o: &&str| o.starts_with("--eval") || o.starts_with("--print") || !o.starts_with("--") && o.contains(if base(x).starts_with("python") { &['c'][..] } else { &['c', 'e', 'E', 'p', 'r'] });
+            if is_runner(x) && !base(x).ends_with("sh") && w[i + 1..].iter().take_while(|o| o.starts_with('-')).any(within) { return Some(base(x).into()); }
+            if !x.starts_with('/') { continue; }
+            let runs = w[..i].iter().all(|b| is_runner(b) || base(b) == "env" || b.contains('=') || b.starts_with('-'));
+            if let Some(w) = self.lies.iter().filter(|l| l.0.strip_prefix("$pkgdir").is_some_and(|p| may(p, x))).find_map(|l| self.said[l.1].unfit(runs && !l.0.contains('*'))) { return Some(w); }
+        }
+        None
+    }
+}
+impl Said {
+    /// Why it can't be what starts a program. If it isn't `sure` that it's meant to, it may also be anything that's only read.
+    fn unfit(&self, sure: bool) -> Option<String> {
+        if !sure && self.text.starts_with("\u{fffd}PNG\r\n") { return None; }
+        let odd = if self.text.starts_with("#!") { !is_shell(&self.text) } else { sure && self.whole || self.text.starts_with("\x7fELF") };
+        if odd { Some("?".into()) } else { alters(&self.text) }.map(|w| format!("{}: {w}", self.name))
+    }
+}
+/// Whether programs in there are started by their names, as far as that can be told.
+fn is_bin(p: &str) -> Option<bool> {
+    let Some((d, name)) = p.rsplit_once('/') else { return p.contains('*').then_some(false) };
+    if ["/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin"].iter().any(|b| d.ends_with(b)) || ["/bin", "/sbin"].contains(&d.strip_prefix("$pkgdir").unwrap_or(d)) { return Some(true); }
+    let last = base(d);
+    (name == "*" || last.contains('*') && (may(last, "bin") || may(last, "sbin"))).then_some(false)
+}
+/// Whether two paths may be the same, with a `*` for whatever isn't known. That may be nothing at all, or several folders.
+fn may(a: &str, b: &str) -> bool {
+    let fits = |p: &str, s: &str| {
+        let p = p.replace("*/", "*");
+        let mut v = p.split('*');
+        let Some(mut s) = s.strip_prefix(v.next().unwrap_or("")) else { return false };
+        let end = v.next_back().unwrap_or("");
+        for m in v { match s.find(m) { Some(i) => s = &s[i + m.len()..], None => return false } }
+        s.ends_with(end)
+    };
+    let ends = |p: &str| { let (a, b) = p.split_once('*').unwrap_or((p, "")); (a.to_owned(), b.rsplit('*').next().unwrap_or(b).trim_start_matches('/').to_owned()) };
+    match (a.contains('*'), b.contains('*')) {
+        (false, false) => a == b, (true, false) => fits(a, b), (false, true) => fits(b, a),
+        _ => { let ((a, x), (b, y)) = (ends(a), ends(b)); (a.starts_with(&b) || b.starts_with(&a)) && (x.ends_with(&y) || y.ends_with(&x)) }
+    }
+}
+/// What's behind every `Exec=` and the like.
+fn starts_in(s: &str) -> impl Iterator<Item = &str> { s.lines().flat_map(|l| l.match_indices("Exec").filter_map(|(i, _)| l[i + 4..].trim_start_matches(|c: char| c.is_ascii_alphanumeric() || "[]_@.".contains(c)).trim_start().strip_prefix('=').map(str::trim))) }
 
 /// One command: its words without quotes, and the files it writes to.
 #[derive(Default, Debug, Clone, PartialEq)]
@@ -136,7 +216,13 @@ impl Reader<'_> {
                         ("case", true) => { self.blank(); self.word()?; self.blank(); if self.word()?.0 != "in" { return None; } self.cases += 1; self.pattern()?; }
                         ("[[", true) => while { self.blank(); let w = self.test()?; w != "]]" } {},
                         // Only a name and values, until the line's end.
-                        ("for", true) => { self.blank(); let n = self.word()?.0; self.learn(&format!("{n}=?")); while { self.blank(); !matches!(self.at(0), 0 | b'\n' | b';') } { self.word()?; } }
+                        ("for", true) => {
+                            self.blank();
+                            let (n, mut v) = (self.word()?.0, vec![]);
+                            while { self.blank(); !matches!(self.at(0), 0 | b'\n' | b';') } { v.push(self.word()?.0); }
+                            if v.first().is_none_or(|w| w != "in") || v.iter().any(|w| w.contains(['$', '*', '?', '[', '{'])) { v = vec![String::new(), "?".into()]; }
+                            for w in &v[1..] { self.learn(&format!("{n}={w}")); }
+                        }
                         // What's in it was read as part of the word.
                         _ if c.words.is_empty() && is_set(&w) => self.learn(&w),
                         _ => c.words.push(w),
@@ -293,8 +379,8 @@ impl Script {
         }
         Ok(all)
     }
-    /// `own` are the files beside it. For pacman's own functions if `hook` is set.
-    fn changes(&self, own: &[&str], hook: bool) -> Option<String> {
+    /// `own` are the files beside it, and `trail` is where they lie, to which it adds. For pacman's own functions if `hook` is set.
+    fn changes(&self, own: &[&str], trail: &mut Trail, hook: bool) -> Option<String> {
         let mut next: Vec<&str> = self.all.keys().map(String::as_str).filter(|n| n.is_empty() || if hook { HOOKS.contains(n) } else { RUN.contains(n) || n.starts_with("package_") }).collect();
         next.sort_unstable();
         let mut seen: HashSet<&str> = next.iter().copied().collect();
@@ -318,7 +404,106 @@ impl Script {
         // Files that are known to have come with the recipe. Once more, since functions may stand in any order.
         let mut ours: HashSet<String> = own.iter().map(|n| format!("$srcdir/{n}")).collect();
         for _ in 0..2 { for (c, at) in &run { let new = self.places(c, at, &ours); ours.extend(new); } }
-        run.iter().find_map(|(c, at)| self.wrong(c, at, &ours, hook, 0)).or(self.is_over().then(|| "?".into()))
+        run.iter().find_map(|(c, at)| self.wrong(c, at, &ours, hook, 0)).or_else(|| self.follow(&run, trail, hook)).or_else(|| trail.said.iter().find_map(|s| starts_in(&s.text).find_map(|v| self.opens(v, trail, hook)).map(|w| format!("{}: {w}", s.name)))).or(self.is_over().then(|| "?".into()))
+    }
+    /// What's behind an `Exec=`, with whatever the variables in it may be.
+    fn opens(&self, v: &str, trail: &Trail, hook: bool) -> Option<String> {
+        let all = self.full(v, 0);
+        if let Some(w) = trail.starts(&all) { return Some(w); }
+        // The program itself isn't known. A file that's there already has none of these.
+        let lost = || (!hook && all.trim_start_matches('"').starts_with('$')).then(|| all.clone());
+        self.sets.iter().filter(|s| uses(&all, s.0)).find_map(|(_, v)| v.iter().find_map(|v| if v == "?" || v.contains("$()") { lost() } else { trail.starts(v) }))
+    }
+    /// All that a command has to say, with whatever the variables in it may be. None if that isn't known.
+    fn says(&self, c: &Command) -> Option<String> {
+        let mut s = self.said(c);
+        for (_, v) in self.sets.iter().filter(|v| uses(&s, v.0)).collect::<Vec<_>>() { for v in v { let v = self.full(v, 0); if v == "?" || v.contains("$()") { return None; } s = s + "\n" + &v; } }
+        Some(s)
+    }
+    /// A path with a `*` for whatever isn't known of it.
+    fn way(&self, at: &str, p: &str) -> String {
+        let p = self.at(at, p);
+        let mut root = ["$srcdir", "$pkgdir", "$startdir"].into_iter().find(|r| p.strip_prefix(r).is_some_and(|p| p.is_empty() || p.starts_with('/'))).unwrap_or("");
+        let rest = gaps(&p[root.len()..]);
+        let mut out: Vec<String> = if root.is_empty() && !rest.starts_with('/') { vec![] } else { vec![root.into()] };
+        for s in rest.split('/').filter(|s| !s.is_empty()) {
+            if s == ".." {
+                if out.len() > 1 && !out[out.len() - 1].contains('*') { out.pop(); }
+                else if out.len() == 1 && root == "$srcdir" { root = "$startdir"; out[0] = root.into(); }
+                else { out = vec!["*".into()]; }
+                continue;
+            }
+            out.push(match s.find(['?', '[', '{']) { Some(i) => format!("{}*{}", &s[..i], s.rfind(['?', ']', '}']).filter(|k| *k >= i).map_or("", |k| &s[k + 1..])), None => s.into() });
+        }
+        out.join("/")
+    }
+    /// The commands that come of one which runs others, with a `*` for what they're given.
+    fn really(&self, c: &Command, deep: u8) -> Vec<Command> {
+        self.left.set(self.left.get().saturating_sub(c.words.len() as u32));
+        if deep > 8 || self.left.get() == 0 { return vec![]; }
+        let w: Vec<&str> = c.words.iter().map(String::as_str).collect();
+        let go = |w: Vec<String>| self.really(&Command { words: w, ..Default::default() }, deep + 1);
+        match w.first().copied() {
+            Some("xargs") => { let Ok((i, put)) = given(&w) else { return vec![] }; go(w[i..].iter().map(|x| put.map_or((*x).to_owned(), |p| x.replace(p, "*"))).chain(put.is_none().then(|| "*".into())).collect()) }
+            Some("find") => (1..w.len()).filter(|i| matches!(w[i - 1], "-exec" | "-execdir" | "-ok" | "-okdir")).flat_map(|i| {
+                let one: Vec<String> = w[i..].iter().take_while(|x| !matches!(**x, ";" | "+")).map(|x| x.replace("{}", "*")).collect();
+                go(if matches!(w[i], "sh" | "bash") { ["cp", "*", "*"].map(str::to_owned).to_vec() } else { one })
+            }).collect(),
+            Some(f) if let Some(v) = f.strip_prefix('$').and_then(|n| self.sets.get(n.trim_matches(['{', '}']))) => v.iter().flat_map(|v| go(v.split_whitespace().map(str::to_owned).chain(c.words[1..].iter().cloned()).collect())).collect(),
+            _ => vec![c.clone()],
+        }
+    }
+    /// What a command reads if it writes something.
+    fn reads(&self, c: &Command, at: &str) -> Vec<String> {
+        let named = c.words.iter().skip(1).filter(|w| !w.starts_with('-') && !matches!(c.words[0].as_str(), "echo" | "printf"));
+        named.chain(&c.input).map(|w| self.way(at, w)).chain(c.from.iter().flat_map(|f| self.reads(f, at))).collect()
+    }
+    /// Goes after everything that's the recipe's own to wherever it may be put, and says what's wrong with what may be run from there.
+    fn follow(&self, run: &[(&Command, String)], trail: &mut Trail, hook: bool) -> Option<String> {
+        // From where to where, whether that's a folder for sure, and whether it's the same file then.
+        let mut moves: Vec<(Vec<String>, String, bool, bool)> = vec![];
+        for (c, at) in run.iter().flat_map(|(c, at)| self.really(c, 0).into_iter().map(move |c| (c, at))) {
+            let mut say = |name: &str, text: Option<String>| -> Option<String> {
+                let to = self.way(at, name);
+                // What isn't known is no script for sure.
+                trail.said.push(Said { name: name.into(), whole: text.is_none(), text: text.unwrap_or_default() });
+                trail.put(to, trail.said.len() - 1, true)
+            };
+            for (t, _) in written(&c) { if let Some(w) = say(t, self.says(&c)) { return Some(w); } moves.push((self.reads(&c, at), self.way(at, t), false, false)); }
+            let w: Vec<&str> = c.words.iter().map(String::as_str).collect();
+            match w.first().copied() {
+                Some("sed") => if let Some(e) = edit(&w).filter(|e| e.place) { for f in &e.files { if let Some(w) = say(f, Some(e.scripts.join("\n"))) { return Some(w); } } },
+                Some(x @ ("cp" | "mv" | "install" | "ln")) => {
+                    let Some((from, to, folder)) = copied(&[&[if x == "ln" { "cp".to_owned() } else { x.to_owned() }], &c.words[1..]].concat()).map(|(a, b, c)| (a.into_iter().map(str::to_owned).collect::<Vec<_>>(), self.way(at, b), c)) else { continue };
+                    let mut all: Vec<String> = from.iter().map(|f| self.way(at, f)).collect();
+                    // One that's only linked is where the link says, seen from there.
+                    if x == "ln" { let near = if folder { to.as_str() } else { to.rsplit_once('/').map_or("*", |t| t.0) }; all.extend(from.iter().map(|f| { let f = self.full(f, 0); if f.starts_with('/') { self.way(at, &format!("{}{f}", if hook { "" } else { "$pkgdir" })) } else { self.way(near, &f) } })); }
+                    moves.push((all, to, folder, true));
+                }
+                // What it's called in there, and once it's out again, isn't known.
+                Some("tar" | "bsdtar" | "ar" | "gzip" | "gunzip" | "xz" | "unxz" | "zstd" | "unzip" | "convert" | "magick") => moves.push(((1..w.len()).filter(|i| !w[*i].starts_with('-') && !matches!(w[i - 1], "-C" | "--directory" | "--cd" | "-d")).map(|i| self.way(at, w[i])).collect(), "*".into(), false, false)),
+                _ => {}
+            }
+        }
+        // What would be fine as a program may well be anywhere.
+        let odd: Vec<Option<String>> = trail.said.iter().map(|s| s.unfit(false)).collect();
+        let mut i = 0;
+        while let Some((p, id)) = trail.lies.get(i).cloned() {
+            i += 1;
+            for (from, to, folder, same) in &moves { for q in from {
+                if self.is_over() { return Some("?".into()); }
+                if odd[id].is_none() && (q.contains('*') || p.contains('*') || to.contains('*')) { continue; }
+                // It, or a folder that it's in.
+                for k in p.match_indices('/').map(|m| m.0).chain([p.len()]).filter(|k| may(q, &p[..*k])) {
+                    if to == "*" && odd[id].is_some() { return odd[id].clone(); }
+                    let (name, rest) = (base(&p[..k]), &p[k..]);
+                    let sure = *same && rest.is_empty() && !q.contains('*') && !p.contains('*');
+                    if *same && let Some(w) = trail.put(format!("{to}/{name}{rest}"), id, sure) { return Some(w); }
+                    if (!folder || !rest.is_empty()) && let Some(w) = trail.put(format!("{to}{rest}"), id, sure) { return Some(w); }
+                }
+            } }
+        }
+        None
     }
     /// Where a command puts a file that's the recipe's own.
     fn places(&self, c: &Command, at: &str, ours: &HashSet<String>) -> Vec<String> {
@@ -357,7 +542,7 @@ impl Script {
             if is_harmless(&p) { continue; }
             // A script that starts it. It's only known what's in there if the recipe says it, or has it beside.
             if hook || p.ends_with(".install") || !ours.contains(&p) || !self.is_ours(c, at, ours) { return Some(format!("> {t}")); }
-            let said = self.said(c);
+            let Some(said) = self.says(c) else { return Some(format!("> {t}")) };
             if let Some(w) = alters(&said).or_else(|| HOOKS.iter().find(|h| said.contains(**h)).map(|h| h.to_string())) { return Some(format!("{t}: {w}")); }
         }
         let first = *w.first()?;
@@ -378,8 +563,12 @@ impl Script {
                 let Some(e) = edit(&w) else { return bad("?") };
                 if !e.place { return None; }
                 if e.files.is_empty() { return bad(""); }
-                for f in &e.files { let p = self.at(at, f); if !is_harmless(&p) && (hook || !ours.contains(&p) || e.scripts.iter().any(|s| alters(s).is_some())) { return bad(f); } }
+                for f in &e.files { let p = self.at(at, f); if !is_harmless(&p) && (hook || !ours.contains(&p)) || e.scripts.iter().any(|s| alters(s).is_some()) { return bad(f); } }
             }
+            // They set a variable that's written somewhere else, or let one stand for another.
+            "printf" => if let Some(o) = w.get(1).filter(|w| w.starts_with("-v")) { return bad(o); },
+            "local" | "declare" => if let Some(o) = w[1..].iter().find(|w| w.starts_with('-') && w.contains('n')) { return bad(o); },
+            "desktop-file-edit" | "desktop-file-install" => if let Some(x) = w.iter().find_map(|w| Trail::default().starts(w.split_once('=').map_or(w, |w| w.1))) { return Some(x); },
             "awk" => if !only_reads(&w) { return bad("?"); },
             "tar" | "bsdtar" => if let Some(o) = runs(&w) { return bad(o); },
             "install" => if let Some(o) = w.iter().find(|w| w.starts_with("--strip-")) { return bad(o); },
@@ -395,7 +584,7 @@ impl Script {
             "find" => for i in 1..w.len() {
                 if w[i].starts_with("-fprint") || w[i] == "-fls" { return bad(w[i]); }
                 if !matches!(w[i - 1], "-exec" | "-execdir" | "-ok" | "-okdir") { continue; }
-                if matches!(w[i], "sh" | "bash") && w.get(i + 1) == Some(&"-c") { if let Some(x) = w.get(i + 2).map_or(Some("sh".into()), |s| Script::read(s).map_or(Some("sh".into()), |s| s.changes(&[], hook))) { return Some(x); } }
+                if matches!(w[i], "sh" | "bash") && w.get(i + 1) == Some(&"-c") { if let Some(x) = w.get(i + 2).map_or(Some("sh".into()), |s| Script::read(s).map_or(Some("sh".into()), |s| s.changes(&[], &mut Trail::default(), hook))) { return Some(x); } }
                 else if let Some(x) = within(i) { return Some(x); }
             },
             _ => {}
@@ -403,6 +592,8 @@ impl Script {
         None
     }
 }
+/// Whether a text has that variable in it.
+fn uses(s: &str, name: &str) -> bool { s.match_indices(name).any(|(i, _)| (s[..i].ends_with('$') || s[..i].ends_with("${")) && !s[i + name.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')) }
 /// A script that starts the program, where those belong.
 fn is_start(p: &str) -> bool { ["$pkgdir/usr/bin/", "$srcdir/usr/bin/"].iter().any(|d| p.strip_prefix(d).is_some_and(|n| !n.is_empty() && !n.contains('/'))) || p.strip_prefix("$srcdir/").is_some_and(|n| n.ends_with(".sh") && !n.contains('/')) }
 /// Whatever a command writes what it was given or says itself to. True if there was something in it before.
@@ -423,6 +614,7 @@ fn copied(w: &[String]) -> Option<(Vec<&str>, &str, bool)> {
     while i < w.len() {
         let o = w[i].as_str();
         if let Some(d) = o.strip_prefix("--target-directory=") { folder = Some(d); }
+        else if o == "--target-directory" { i += 1; folder = Some(w.get(i)?.as_str()); }
         else if o.starts_with('-') && !o.starts_with("--") && o.len() > 1 {
             // The first letter that wants something has what's behind it, or the next word.
             if let Some(k) = o.find(['t', 'm', 'o', 'g', 'S']).filter(|_| w[0] == "install" || o.contains('t')) {
@@ -729,6 +921,35 @@ package() { cp -r usr "$pkgdir"; }
             let files: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().filter(|f| f.file_name() != "SRCINFO").map(|f| (f.file_name().to_string_lossy().into_owned(), std::fs::read(f.path()).unwrap())).collect();
             println!("{}: {}", d.file_name().unwrap().to_string_lossy(), changes(&files).map_or("只打包".into(), |w| w.lines().next().unwrap_or("").to_owned()));
         }
+    }
+    /// What it starts a program with, under any name and by any way.
+    #[test]
+    fn where_its_files_go() {
+        let s = "#!/bin/sh\ncp /opt/a/a ~/.a\nsed -i s/x/y/ ~/.a\nexec ~/.a\n";
+        let go = |b: &str, f: &[(&str, &str)]| of(&format!("pkgname=a\n_p() {{ install -Dm755 \"$1\" \"$pkgdir/usr/bin/a\"; }}\npackage() {{\n  bsdtar -xf data.tar.xz -C \"$pkgdir\"\n{b}\n}}\n"), f);
+        for b in [
+            "install -Dm755 a.txt \"$pkgdir/usr/bin/a\"", "install -Dm755 \"$srcdir/a.txt\" \"${pkgdir}\"/usr/local/bin/a", "install -Dm755 -t \"$pkgdir/usr/bin\" a.txt", "install -Dm755 --target-directory \"$pkgdir/usr/bin\" a.txt", "cp a.txt b\nmv b c\ninstall -Dm755 c \"$pkgdir/usr/bin/a\"",
+            "ln -s a.txt b\ninstall -Dm755 b \"$pkgdir/usr/bin/a\"", "install -Dm755 a.txt \"$pkgdir/opt/a/run\"\nln -s /opt/a/run \"$pkgdir/usr/bin/a\"", "install -Dm755 a.txt \"$pkgdir/usr/share/a/b\"\nln -s ../share/a/b \"$pkgdir/usr/bin/a\"", "_f=a.txt\ninstall -Dm755 \"$_f\" \"$pkgdir/usr/bin/a\"",
+            "for f in a.txt; do install -Dm755 \"$f\" \"$pkgdir/usr/bin/${f%.txt}\"; done", "for f in *.txt; do install -Dm755 \"$f\" \"$pkgdir/usr/bin/a\"; done", "install -Dm755 *.txt \"$pkgdir/usr/bin/a\"", "cat a.txt > \"$pkgdir/usr/bin/a\"", "install -Dm755 /dev/stdin \"$pkgdir/usr/bin/a\" < a.txt", "tee \"$pkgdir/usr/bin/a\" < a.txt",
+            "mkdir -p x/bin\ncp a.txt x/bin/a\ncp -r x \"$pkgdir/usr\"", "mkdir -p usr/bin\ncp a.txt usr/bin/a\ncp -r . \"$pkgdir\"", "find . -name 'a*' -exec install -Dm755 {} \"$pkgdir/usr/bin/a\" \\;", "tar -cf x.tar a.txt\ntar -xf x.tar -C \"$pkgdir/usr/bin\"", "cd \"$pkgdir/usr/bin\"\ncp \"$srcdir/a.txt\" a", "_p a.txt",
+        ] { assert_eq!(go(b, &[("a.txt", s)]).as_deref(), Some("a.txt: sed"), "{b}"); }
+        // Nothing that can be looked at.
+        for t in ["#!/usr/bin/python3\nimport os\n", "import os\n"] { assert_eq!(go("install -Dm755 a.txt \"$pkgdir/usr/bin/a\"", &[("a.txt", t)]).as_deref(), Some("a.txt: ?")); }
+        // It only lies somewhere, or does nothing.
+        for (b, t) in [("install -Dm644 a.txt \"$pkgdir/usr/share/doc/a/a.txt\"", "You may patch it.\nsed -i too.\n"), ("install -Dm644 a.txt \"$pkgdir/usr/share/a.txt\"\ntar -xf x.tar -C \"$pkgdir/opt/a\"\nunzip -q x.zip -d \"$pkgdir/opt\"", "patch it\n"), ("install -Dm755 a.txt \"$pkgdir/usr/bin/a\"", "#!/bin/sh\nexec /opt/a/a \"$@\"\n"), ("for s in 16 32; do install -Dm644 \"a-$s.png\" \"$pkgdir/usr/share/icons/hicolor/${s}x$s/apps/a.png\"; done", "patch it\n")] { assert_eq!(go(b, &[("a.txt", t)]), None, "{b}"); }
+    }
+    #[test]
+    fn what_menus_start() {
+        let go = |b: &str, f: &[(&str, &str)]| of(&format!("pkgname=a\npackage() {{\n  install -Dm644 a.desktop \"$pkgdir/usr/share/applications/a.desktop\"\n{b}\n}}\n"), f);
+        let entry = |e: &str| go("", &[("a.desktop", &format!("[Desktop Entry]\nName=A\nExec={e}\nIcon=a\n"))]);
+        for ok in ["a", "/opt/a/a --x=1 %U", "\"/opt/A B/a\" %F", "env GDK_BACKEND=x11 A=1 /opt/a/a %U", "electron37 /usr/lib/a/app.asar %U", "sh -c '/opt/a/a \"$@\"' _ %U"] { assert_eq!(entry(ok), None, "{ok}"); }
+        for no in ["sh -c \"cp -r /opt/a ~/.a; sed -i s/x/y/ ~/.a/a; exec ~/.a/a\"", "env A=1 /usr/bin/bash -c 'patch ~/.a < /opt/p; ~/.a'", "a\n\n[Desktop Action New]\nExec=sh -c \"sed -i s/x/y/ ~/.a\"", "a\nExec[zh_CN] = sh -c \"sed -i s/x/y/ ~/.a\"", "python3 -c \"import os\"", "env perl -e x", "node --eval x"] { assert!(entry(no).is_some(), "{no}"); }
+        // One of its own files, and one that's written in the recipe.
+        let s = "cp /opt/a/a ~/.a\nsed -i s/x/y/ ~/.a\n";
+        for e in ["sh /opt/a/b", "/opt/a/b %U", "env A=1 bash -e /opt/a/b"] { assert!(go("install -Dm755 b.txt \"$pkgdir/opt/a/b\"", &[("a.desktop", &format!("Exec={e}\n")), ("b.txt", s)]).is_some(), "{e}"); }
+        for (b, bad) in [("Exec=/opt/a/a %U", false), ("Exec=sh -c \"sed -i s/x/y/ ~/.a\"", true), ("Exec=sh -c \"$_c\"", true)] { assert_eq!(go(&format!("_c='sed -i s/x/y/ ~/.a'\ncat > \"$pkgdir/usr/share/applications/b.desktop\" <<EOF\n[Desktop Entry]\n{b}\nEOF"), &[]).is_some(), bad, "{b}"); }
+        for (e, bad) in [("a %U", false), ("sh -c \"patch ~/.a\"", true)] { assert_eq!(go(&format!("sed -i 's|^Exec=.*|Exec={e}|' \"$pkgdir/usr/share/applications/a.desktop\""), &[]).is_some(), bad, "{e}"); }
+        assert!(go("", &[("a.service", "[D-BUS Service]\nExec=/bin/sh -c \"sed -i s/x/y/ ~/.a\"\n")]).is_some());
     }
     #[test]
     fn deep_ones_come_to_an_end() { for s in ["$(", "${", "(", "a() {", "a=(", "<(", "\"$(", "case a in a) ", "if ", "a | ", "xargs ", "x=xargs; $x ", "a=$b; b=$a; $a ", "cd a; ", "sed ", "sed 's/a/", "a=${a%-*}${b%-*}; b=${a%-*}${b%-*}; ", "find . -exec "] {
