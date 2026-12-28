@@ -5,6 +5,15 @@
     <comment xml:lang="zh_CN">Arch Linux 软件包</comment>
     <comment xml:lang="zh_TW">Arch Linux 軟體包</comment>
     <generic-icon name="package-x-generic"/>
+    <!-- So that archive programs are still offered for opening it. -->
+    <sub-class-of type="application/x-zstd-compressed-tar"/>
+    <sub-class-of type="application/x-xz-compressed-tar"/>
+    <sub-class-of type="application/x-compressed-tar"/>
+    <sub-class-of type="application/x-bzip2-compressed-tar"/>
+    <sub-class-of type="application/x-lz4-compressed-tar"/>
+    <sub-class-of type="application/x-lzip-compressed-tar"/>
+    <sub-class-of type="application/x-tarz"/>
+    <sub-class-of type="application/x-tar"/>
     <glob pattern="*.pkg.tar"/>
     <glob pattern="*.pkg.tar.zst"/>
     <glob pattern="*.pkg.tar.xz"/>
