@@ -20,10 +20,11 @@ pub fn get(url: &str, most: usize, seconds: u32) -> Result<Vec<u8>, Miss> {
     let e = String::from_utf8_lossy(&o.stderr);
     Err(if e.ends_with("\n404") || e.ends_with("\n410") { Miss::Gone } else { Miss::Down })
 }
-/// A large one, into `to`, with what the servers say about it in `head`. Vendors turn away what doesn't look like a browser.
-pub fn load(url: &str, to: &Path, head: &Path) -> Command {
+/// A large one, into `to`, with what the servers say about it in `head`. Recipes are tried with plain curl, so that comes first: some servers send a browser something else. Others only serve one.
+pub fn load(url: &str, to: &Path, head: &Path, browser: bool) -> Command {
     let mut c = curl(url.starts_with("https:"));
-    c.args(["-A", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36", "--speed-limit", "1024", "--speed-time", "45", "--retry", "2", "-D"]).arg(head).arg("-o").arg(to).args(["--url", url]);
+    if browser { c.args(["-A", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"]); }
+    c.args(["--speed-limit", "1024", "--speed-time", "45", "--retry", "2", "-D"]).arg(head).arg("-o").arg(to).args(["--url", url]);
     c
 }
 /// How large it will be, by the last answer in `head`.

@@ -10,7 +10,11 @@
 # 维护者       直接用 AUR 时核对。换了人就不提供，看过新配方再改这里。
 # 校验         直接用 AUR 时核对，sha256sum x.install 的前 32 位。没有安装脚本就不写。脚本变了就不提供，看过再改。
 #
-# AUR 软件包只有写在这里才会提供。改完运行 cargo test -p simi。加上 -- --ignored table 会联网核对每一行。
+# AUR 软件包只有写在这里才会提供。构建时要联网的不提供（npm、cargo 之类），改用 -bin 的。
+#
+# 改完运行 cargo test -p simi，再联网核对，最后真的构建一次（要先装好 simi，只构建不安装）：
+#   SIMI_ROWS=微信 cargo test -p simi -- --ignored --nocapture table
+#   SIMI_ROWS=微信 cargo test -p simi -- --ignored --nocapture builds
 
 ## 国内常用
 微信 | wechat | wechat-bin, wechat-appimage | dldir1v6.qq.com | Kimiblock
@@ -38,7 +42,6 @@ EasyConnect | easyconnect | easyconnect | download.sangfor.com.cn, github.com/GN
 Typora | typora | typora | download.typora.io | irgendwr
 XMind | xmind-vana | xmind | dl3.xmind.app | bacteriostat
 TickTick | ticktick | ticktick | download.ticktick.app | Aerz | e5eccd51f0f19d86f203fcef7c47336b
-Apifox | apifox | apifox | file-assets-cdn.oss-cn-hangzhou.aliyuncs.com | duanluan
 Cherry Studio | cherrystudio | cherry-studio-bin | github.com/cherryHQ/cherry-studio | EggBorn
 Chatbox | xyz.chatboxapp.app | chatbox-bin | download.chatboxai.app | richin13
 FinalShell | finalshell | finalshell | dl.hostbuf.com | lucas007

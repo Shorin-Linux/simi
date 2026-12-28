@@ -170,6 +170,8 @@ pub fn fetch(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed) ->
 fn is_known(script: &[u8], allowed: &Allowed) -> bool { matches!(allowed, Allowed::Row(r) if sum(script).is_some_and(|s| r.sums.iter().any(|k| s.starts_with(k.as_str())))) }
 
 impl Recipe {
+    /// Whether it says itself that what it needs is only there for browsers.
+    fn wants_browser(&self) -> bool { self.files.iter().find(|f| f.0 == "PKGBUILD").is_some_and(|f| String::from_utf8_lossy(&f.1).lines().any(|l| l.trim_start().starts_with("DLAGENTS") && l.contains("Mozilla"))) }
     fn write(&self, d: &Path) -> std::io::Result<()> {
         for n in ["recipe", "from", "to", "home", "work"] { fs::create_dir(d.join(n))?; }
         for (n, b) in &self.files { fs::write(d.join("recipe").join(n), b)?; }
@@ -234,6 +236,7 @@ pub fn build(r: &Recipe, allowed: &Allowed, p: &Progress, tell: &(dyn Fn(Step) +
     // Once more, as some addresses only last for a while.
     let (far, _) = read(d).and_then(|i| sources(&i, allowed).ok()).ok_or_else(|| other(&"PKGBUILD"))?;
     let stopped = || p.cancel.load(Relaxed);
+    let asks = r.wants_browser();
     let whole: Mutex<(u64, Vec<Option<u64>>)> = Mutex::new((0, vec![None; far.len()]));
     for (n, (name, url)) in far.iter().enumerate() {
         log(&format!("==> {url}"));
@@ -252,7 +255,10 @@ pub fn build(r: &Recipe, allowed: &Allowed, p: &Progress, tell: &(dyn Fn(Step) +
             // The last one is by far the largest or the only one, mostly. Those before it are over in no time.
             tell(Step::Load(w.0 + have, w.1[n].map(|v| v.max(have) + w.0), speed));
         };
-        let (ok, out) = process::run(&mut web::load(url, &to, &head), "", p, tick, |_| {}).map_err(|e| other(&e))?;
+        let get = |browser| process::run(&mut web::load(url, &to, &head, browser), "", p, tick, |_| {}).map_err(|e| other(&e));
+        let (mut ok, mut out) = get(asks)?;
+        // The server's own no.
+        if !ok && !stopped() && out.contains("(22)") { (ok, out) = get(!asks)?; }
         if stopped() { return Err(other(&"")); }
         if !ok { log(&out); return Err(if out.contains("(23)") || out.contains("No space") { Trouble::Space } else { Trouble::Offline }); }
         whole.lock().unwrap().0 += to.metadata().map_or(0, |m| m.len());
@@ -309,6 +315,12 @@ mod tests {
         for no in ["source = https://evil.com/x", "source = https://a.com/x\nsource = https://evil.com/y", "source_x86_64 = https://evil.com/x", "source = http://a.com/x.deb\nsha256sums = SKIP", "source = http://a.com/x.deb", "source = http://a.com/x.deb\nmd5sums = 00", "source = git+https://github.com/a/b", "source = git+https://github.com/a/b.git#tag=1", "source = ../../etc/x::https://a.com/x", "source = .bashrc::https://a.com/x", "source = ../x", "source = /etc/passwd", "source = x::y", "source = lark://x", "source = https://github.com/a/bb/x", "install = ../x.install", "changelog = /etc/passwd", "source = -o::https://a.com/x"] { assert!(!with(no), "{no}"); }
         let i = Info::read("pkgbase = a\npkgver = 1\npkgrel = 1\narch = any\nsource = https://cdn.a.com/x\npkgname = a\n").unwrap();
         assert!(sources(&i, &Allowed::Makers(&["a.com".into()])).is_ok() && sources(&i, &Allowed::Makers(&["b.com".into()])).is_err());
+    }
+    #[test]
+    fn as_a_browser() {
+        let r = |s: &str| Recipe { place: Place::Aur, names: vec![], info: Info::default(), files: vec![("PKGBUILD".into(), s.into())] }.wants_browser();
+        assert!(r("pkgname=a\nDLAGENTS=(\"https::/usr/bin/wget -U 'Mozilla' -O %o %u\")\n"));
+        assert!(!r("pkgname=a\n# Mozilla\nDLAGENTS=(\"https::/usr/bin/curl -e https://a.com -o %o %u\")\n") && !r(""));
     }
     #[test]
     fn files_beside() {
