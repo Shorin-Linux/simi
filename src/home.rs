@@ -364,8 +364,26 @@ fn bring(n: &New, to: &Path, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<bool> {
         }
     }
     out.sync_all()?;
+    drop(out);
+    settled(&File::open(to)?);
     if stamp(n.file) != Some(n.stamp) { return Err(No::Changed); }
     Ok(false)
+}
+/// Waits until nobody has it open for writing, as it can't be started before. Whatever was being started here meanwhile had ours too for a moment.
+fn settled(f: &File) {
+    const F_SETSIG: i32 = 10;
+    let fd = f.as_raw_fd();
+    // The kernel only promises to tell about writers when there are none. It would do so with a signal that ends us, so that's one nobody minds.
+    // SAFETY: only asks, about a file that's open.
+    unsafe {
+        libc::fcntl(fd, F_SETSIG, libc::SIGURG);
+        for _ in 0..200 {
+            if libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) == 0 { libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK); return; }
+            // Not every file system can say.
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN) { return; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 /// Sizes that icons for everybody come in.
@@ -622,6 +640,21 @@ pub mod tests {
         for (f, n, want) in [("Foo", "Foo", true), ("Foo-2", "Foo", true), ("mine", "Foo", true), ("Foo-2.0", "Foo", false), ("MuseScore-4", "MuseScore", true), ("Foo2", "Foo", false)] { assert_eq!(fits(Path::new(&format!("/x/{f}.AppImage")), n), want, "{f}"); }
     }
 
+    /// It can't be started as long as somebody could still write to it.
+    #[test]
+    fn waits_for_the_last_writer() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a");
+        assert!(std::process::Command::new("cp").arg("/usr/bin/true").arg(&p).status().unwrap().success());
+        // Another process, as it would be.
+        let mut c = std::process::Command::new("sh").args(["-c", "exec 3>>\"$1\"; echo; sleep 0.3", "sh"]).arg(&p).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        std::io::Read::read_exact(&mut c.stdout.take().unwrap(), &mut [0]).unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(std::process::Command::new(&p).status().unwrap_err().kind(), std::io::ErrorKind::ExecutableFileBusy);
+        settled(&File::open(&p).unwrap());
+        assert!(std::process::Command::new(&p).status().unwrap().success() && t.elapsed() > Duration::from_millis(150));
+        c.wait().unwrap();
+    }
     /// However little the file system can do. That a second name isn't given over another file is up to the kernel, at whatever moment that comes.
     #[test]
     fn never_over_anothers() {
@@ -741,7 +774,8 @@ pub mod tests {
         // While it runs, it's neither replaced nor removed.
         let k = Down::new("1.0").put().unwrap();
         let (mut i, t) = (k.clone(), fs::read_to_string(k.file()).unwrap());
-        fs::copy("/usr/bin/sleep", k.file()).unwrap();
+        // By another program: ours would still be open for writing in whatever another test is just starting.
+        assert!(std::process::Command::new("cp").arg("/usr/bin/sleep").arg(k.file()).status().unwrap().success());
         i.stamp = marked(&k.file()).unwrap();
         set(&i.id, i.text("").as_bytes()).unwrap();
         let mut c = std::process::Command::new(k.file()).arg("60").spawn().unwrap();

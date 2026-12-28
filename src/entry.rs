@@ -210,13 +210,12 @@ mod tests {
     /// Really started, by all three.
     #[test]
     fn a_path_with_a_sign_in_it() {
-        use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
         for n in ["a=b", "A=b c", "plain"] {
             let f = d.path().join(n).join("X.AppImage");
             std::fs::create_dir(f.parent().unwrap()).unwrap();
-            std::fs::write(&f, "#!/bin/sh\necho \"$0|$A|$DESKTOPINTEGRATION|$*\"\n").unwrap();
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Written by another program: ours would still be open in whatever another test is just starting, and it can't be started then.
+            assert!(Command::new("sh").args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"]).arg(&f).arg("#!/bin/sh\necho \"$0|$A|$DESKTOPINTEGRATION|$*\"\n").status().unwrap().success());
             let s = start("env A=1=2 foo --x=y");
             let e = make("[Desktop Entry]\nName=a\nExec=env A=1=2 foo --x=y %U\n", &w(f.to_str().unwrap()));
             assert!(is_for(&e, f.to_str().unwrap()), "{e}");
