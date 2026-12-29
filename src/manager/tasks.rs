@@ -198,8 +198,9 @@ impl Manager {
         let Some(t) = self.task_mut(id) else { return };
         (t.quit, t.at, t.after) = (Some(quit), At::Look, None);
         let names = if t.what == What::Renew { std::iter::once(t.name.1.clone()).chain(t.more.iter().cloned()).collect() } else { super::front::together(&t.name.1) };
+        let renew = t.what == What::Renew;
         let w = self.wish(names);
-        self.look(move || Looked::Make(id, { let _turn = LOOKS.enter(); made(&w, skip, &p) }));
+        self.look(move || Looked::Make(id, { let _turn = LOOKS.enter(); made(&w, skip, renew, &p) }));
     }
     fn get(&mut self, i: u32, anyway: bool) {
         let (name, title, kind) = (self.name_of(i), self.stock.title(i).to_owned(), self.stock.kind(i));
@@ -538,11 +539,12 @@ fn takes_whole(cache: PathBuf) -> Result<(Work, Vec<Item>), Why> {
     let w = super::fresh::whole(&cache, &pacman::locals())?;
     Ok((Work::Renew { cache, gone: vec![] }, w.gone.into_iter().map(|g| g.0).collect()))
 }
-/// What installing one from the AUR takes, and what would have to go for it. None of its files has done anything by then. `skip`: if it's there in that version by then nothing is left to do.
-fn made(w: &Wish, skip: bool, p: &Progress) -> Result<(Arc<Make>, Vec<Item>), Why> {
+/// What installing one from the AUR takes, and what would have to go for it. None of its files has done anything by then. `skip`: if it's there in that version by then nothing is left to do. `renew`: it's installed, and only a newer one will do.
+fn made(w: &Wish, skip: bool, renew: bool, p: &Progress) -> Result<(Arc<Make>, Vec<Item>), Why> {
     if p.cancel.load(Relaxed) { return Err(Why::Say(String::new())); }
-    let m = Make { skip, ..recipe::resolve(w, p)? };
+    let m = Make { skip, renew, ..recipe::resolve(w, p)? };
     let l = pacman::locals();
+    if renew && m.is_behind(&l) { return Err(Why::Say("AUR 中没有新版本".into())); }
     let new = m.as_locals();
     let go = may_go(&pacman::Plan { conflicts: pacman::conflicts(&new, &l), new, ..Default::default() }, &[&m.name], &l)?;
     if !m.near.is_empty() { let p = pacman::plan(&m.near, &l).map_err(Why::Pacman)?; if let Some(t) = crate::find::but(&p, &jobs::names(&m.near), &l) { return Err(Why::Pacman(t)); } }
@@ -653,7 +655,7 @@ mod tests {
     fn over(s: &mut Manager, id: u64, r: Result<Option<String>, End>) { s.job_news(id, News::Over(r)); }
     fn make(name: &str, parts: &[(&str, Known)]) -> Arc<Make> {
         let of = |n: &str, k: &Known| recipe::Part { recipe: recipe::tests::recipe(&format!("pkgbase = {n}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = {n}\n"), k.clone()), names: vec![n.into()], stays: vec![n.into()] };
-        Arc::new(Make { name: name.into(), own: vec![name.into()], skip: false, parts: parts.iter().map(|(n, k)| of(n, k)).collect(), near: vec![], keep: vec![], built: Default::default() })
+        Arc::new(Make { name: name.into(), own: vec![name.into()], skip: false, renew: false, parts: parts.iter().map(|(n, k)| of(n, k)).collect(), near: vec![], keep: vec![], built: Default::default() })
     }
     fn verdict(level: Level) -> Verdict { Verdict { level, says: "x".into(), found: vec![] } }
     fn list(s: &mut Manager) { s.take(Msg::News(work::News::Stock(Box::new(stock()), true))); s.settle(); }

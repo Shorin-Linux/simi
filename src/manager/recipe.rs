@@ -22,7 +22,7 @@ use crate::install::Why;
 use crate::jail;
 use crate::pacman::{self, Local, Trouble};
 use crate::table;
-use crate::versions::{fits, wish};
+use crate::versions::{compare, fits, wish};
 use crate::web::{self, Json, Miss};
 
 /// More than any recipe has: how many files, how large one is and all of them together, and how deep they are in folders.
@@ -93,7 +93,7 @@ pub struct Part { pub recipe: Arc<Recipe>, pub names: Vec<String>, pub stays: Ve
 /// All it takes to install a program from the AUR.
 #[derive(Debug)]
 pub struct Make {
-    pub name: String, /** All that was asked for. */ pub own: Vec<String>, /** It needn't be built if it's there in this version by then. */ pub skip: bool, /** Each before those that need it. */ pub parts: Vec<Part>,
+    pub name: String, /** All that was asked for. */ pub own: Vec<String>, /** It needn't be built if it's there in this version by then. */ pub skip: bool, /** It comes in the place of an older one, and never of a newer one. */ pub renew: bool, /** Each before those that need it. */ pub parts: Vec<Part>,
     /** What else has to be there for building, each as `repo/name`, and what of that stays because it belongs to the program. */ pub near: Vec<String>, pub keep: Vec<String>,
     /** What's built already, for when it couldn't be installed. */ pub built: Mutex<Vec<Room>>,
 }
@@ -104,6 +104,12 @@ impl Make {
     pub fn as_locals(&self) -> Vec<Local> { self.parts.iter().flat_map(|p| p.stays.iter().map(|n| p.recipe.info.as_local(n))).collect() }
     /// What was only installed because the program needs it.
     pub fn deps(&self) -> Vec<String> { self.parts.iter().flat_map(|p| &p.stays).filter(|n| !self.own.contains(n)).cloned().collect() }
+    /// Whether what's installed is newer already than what its source has, or just as new if that's nothing to build again. Some only find out their version while they're built.
+    pub fn is_behind(&self, l: &[Local]) -> bool {
+        let new = self.parts.iter().filter(|p| !finds_version(&p.recipe.text("PKGBUILD"))).flat_map(|p| p.stays.iter().map(|n| p.recipe.info.as_local(n)));
+        let than: Vec<_> = new.filter_map(|n| Some(compare(&n.version, &l.iter().find(|l| l.name == n.name)?.version))).collect();
+        than.iter().any(|c| c.is_lt()) || self.skip && !than.is_empty() && than.iter().all(|c| c.is_eq())
+    }
     /// Something else has brought it already.
     pub fn is_there(&self, l: &[Local]) -> bool { let new = self.as_locals(); self.skip && self.own.iter().all(|n| l.iter().any(|l| l.name == *n && new.iter().any(|w| w.name == l.name && w.version == l.version))) }
 }
@@ -123,7 +129,7 @@ pub fn resolve(w: &Wish, p: &Progress) -> Result<Make, Why> {
     let l = pacman::locals();
     let there = pacman::there(&w.names[1..]);
     let near: Vec<String> = there.iter().map(|t| format!("{}/{}", t.repo, t.name)).collect();
-    let mut make = Make { name: w.names[0].clone(), own: w.names.clone(), skip: false, parts: vec![], keep: there.into_iter().map(|t| t.name).collect(), near, built: Mutex::default() };
+    let mut make = Make { name: w.names[0].clone(), own: w.names.clone(), skip: false, renew: false, parts: vec![], keep: there.into_iter().map(|t| t.name).collect(), near, built: Mutex::default() };
     let mut want: Vec<String> = w.names.iter().filter(|n| !make.keep.contains(n)).cloned().collect();
     let mut served = HashSet::new();
     while !want.is_empty() {
@@ -190,6 +196,7 @@ fn lacks(m: &mut Make, l: &[Local], served: &mut HashSet<String>) -> Result<Vec<
         return Ok(rest);
     }
 }
+fn finds_version(pkgbuild: &str) -> bool { pkgbuild.match_indices("pkgver").any(|(i, w)| pkgbuild[i + w.len()..].trim_start_matches([' ', '\t']).starts_with('(') || pkgbuild[..i].trim_end_matches([' ', '\t']).ends_with("function")) }
 /// Whether it compiles something, or gets its sources with a program of its own. Recipes don't name what base-devel has.
 fn makes(r: &Recipe) -> bool { aur::Recipe::has_tools(&r.text("PKGBUILD")) || r.info.sources().iter().any(|s| s.0.contains("+")) || r.info.tools().iter().any(|t| aur::FETCHERS.contains(&wish(t).0)) }
 fn in_order(mut v: Vec<Part>) -> Option<Vec<Part>> {
@@ -413,6 +420,22 @@ pub mod tests {
         stay(&mut v, &["app".into()], &[Local { name: "lib".into(), version: "2".into(), ..Default::default() }]);
         assert_eq!(v.iter().map(|p| p.stays.len()).collect::<Vec<_>>(), [0, 0, 0, 1]);
         assert!(in_order(vec![part(one("a", "\tdepends = b")), part(one("b", "\tdepends = a"))]).is_none());
+    }
+    #[test]
+    fn an_update_never_goes_back() {
+        let l = |v: &str| vec![Local { name: "a".into(), version: v.into(), ..Default::default() }];
+        let make = |version: &str, pkgbuild: &str, skip: bool| {
+            let (v, r) = version.split_once('-').unwrap();
+            let mut p = part(recipe(&format!("pkgbase = a\n\tpkgver = {v}\n\tpkgrel = {r}\n\tarch = any\n\npkgname = a\n"), Known::Fine));
+            Arc::get_mut(&mut p.recipe).unwrap().files[1].bytes = pkgbuild.into();
+            p.stays = p.names.clone();
+            Make { name: "a".into(), own: vec!["a".into()], skip, renew: true, parts: vec![p], near: vec![], keep: vec![], built: Mutex::default() }
+        };
+        let of = |version: &str, skip| make(version, "pkgver=1\necho \"$pkgver\"\n", skip).is_behind(&l("1.2-1"));
+        assert_eq!([of("1.1-9", true), of("1.1-9", false), of("1.2-1", true), of("1.2-1", false), of("1.2-2", true), of("1.10-1", true)], [true, true, true, false, false, false]);
+        // What its recipe says is only what it was the last time somebody changed that.
+        for s in ["pkgver() {\n", "  pkgver ()\n{", "function pkgver {"] { assert!(!make("1.1-1", s, true).is_behind(&l("1.2-1")), "{s}"); }
+        assert!(!make("1.1-1", "", true).is_behind(&[]));
     }
     #[test]
     fn who_provides_it() {

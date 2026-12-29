@@ -18,6 +18,7 @@ use crate::flat;
 use crate::home::{self, New};
 use crate::install::{self, Doing, End, Log, Put, R, Root, Sent, Shown, Stop, Way, Why};
 use crate::pacman::{self, Stays, Trouble};
+use crate::versions;
 
 /// How often it's looked whether somebody else is done.
 const AGAIN: Duration = Duration::from_millis(500);
@@ -268,6 +269,8 @@ fn made(root: &mut Root, m: &Make, gone: &[Item], odd: &[Odd], w: &Way) -> R<boo
     let stays: Vec<&Built> = m.parts.iter().zip(built.iter()).flat_map(|(p, b)| b.1.iter().filter(|b| p.stays.contains(&b.name))).collect();
     let new: Vec<Odd> = stays.iter().flat_map(|b| b.odd.iter().cloned()).collect();
     let l = pacman::locals();
+    // Its recipe may only have found out now which version it is.
+    if m.renew && let Some(v) = stays.iter().find(|b| l.iter().any(|l| l.name == b.name && versions::compare(&b.version, &l.version).is_lt())).map(|b| b.version.clone()) { drop(stays); built.clear(); return Err(End::Why(Why::Say(format!("构建的版本 {v} 低于已安装的版本")))); }
     let p = pacman::plan_files(&stays.iter().map(|b| &b.file).collect::<Vec<_>>(), &l)?;
     let names: Vec<&str> = stays.iter().map(|b| b.name.as_str()).collect();
     // What it can't be together with may only show now as well.
@@ -354,7 +357,7 @@ mod tests {
             let mut r = Arc::into_inner(r).unwrap();
             r.files[1].bytes = format!("pkgname={name}\npkgver=1\npkgrel=1\narch=(any)\nmakedepends=({TOOL})\npackage() {{\n  {body}\n  {TOOL} x\n}}\n").into();
             let names = vec![name.to_owned()];
-            Work::Make { make: Arc::new(Make { name: name.into(), own: vec![name.into()], skip: false, parts: vec![super::super::recipe::Part { recipe: Arc::new(r), names: names.clone(), stays: names }], near: near.iter().map(|n| (*n).to_owned()).collect(), keep: vec![], built: Mutex::default() }), gone: vec![], odd: vec![] }
+            Work::Make { make: Arc::new(Make { name: name.into(), own: vec![name.into()], skip: false, renew: false, parts: vec![super::super::recipe::Part { recipe: Arc::new(r), names: names.clone(), stays: names }], near: near.iter().map(|n| (*n).to_owned()).collect(), keep: vec![], built: Mutex::default() }), gone: vec![], odd: vec![] }
         };
         let (over, builds) = (Arc::new((Mutex::new(vec![]), Condvar::new())), Arc::new(Mutex::new(std::collections::HashSet::new())));
         let window = |name: &str, w: Work| {
@@ -410,11 +413,11 @@ mod tests {
     fn it_asks_about_what_only_shows_then() {
         let _turn = crate::install::turn();
         let there = |n: &str| pacman::locals().iter().any(|l| l.name == n);
-        let make = |name: &str, more: &str| {
+        let make = |name: &str, more: &str, renew: bool| {
             let mut r = Arc::into_inner(super::super::recipe::tests::recipe(&format!("pkgbase = {name}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = {name}\n"), super::super::recipe::Known::Fine)).unwrap();
-            r.files[1].bytes = format!("pkgname={name}\npkgver=1\npkgrel=1\narch=(any)\npackage() {{\n  {more}\n  install -Dm644 /dev/null \"$pkgdir/usr/share/{name}\"\n}}\n").into();
+            r.files[1].bytes = format!("pkgname={name}\npkgver=1\npkgrel=1\narch=(any)\n{}package() {{\n  {more}\n  install -Dm644 /dev/null \"$pkgdir/usr/share/{name}\"\n}}\n", if renew { "pkgver() { echo 0.9; }\n" } else { "" }).into();
             let names = vec![name.to_owned()];
-            Arc::new(Make { name: name.into(), own: names.clone(), skip: false, parts: vec![super::super::recipe::Part { recipe: Arc::new(r), names: names.clone(), stays: names }], near: vec![], keep: vec![], built: Mutex::default() })
+            Arc::new(Make { name: name.into(), own: names.clone(), skip: false, renew, parts: vec![super::super::recipe::Part { recipe: Arc::new(r), names: names.clone(), stays: names }], near: vec![], keep: vec![], built: Mutex::default() })
         };
         let run = |make: &Arc<Make>, gone: Vec<Item>, odd: Vec<Odd>| {
             let (to, from) = std::sync::mpsc::channel();
@@ -425,8 +428,8 @@ mod tests {
             l.finish();
             r
         };
-        assert!(run(&make("old", ""), vec![], vec![]).is_ok());
-        let m = make("new", "conflicts=(old); replaces=(old); provides=(sudo)");
+        assert!(run(&make("old", "", false), vec![], vec![]).is_ok());
+        let m = make("new", "conflicts=(old); replaces=(old); provides=(sudo)", false);
         let (odd, go) = (vec![Odd::Replaces("old".into()), Odd::Provides("sudo".into())], vec![item("old")]);
         for (gone, some) in [(vec![], vec![]), (go.clone(), vec![]), (vec![], odd.clone()), (go.clone(), odd[..1].to_vec()), (vec![Item { version: "2-1".into(), ..item("old") }], odd.clone())] {
             let r = run(&m, gone, some);
@@ -435,6 +438,11 @@ mod tests {
         }
         assert!(run(&m, go, odd).is_ok());
         assert!(!there("old") && there("new"));
+        // Nor does an update go back to an older version.
+        let (m, before) = (make("new", "", true), pacman::locals());
+        let r = run(&m, vec![], vec![]);
+        assert!(matches!(&r, Err(End::Why(Why::Say(s))) if s == "构建的版本 0.9-1 低于已安装的版本"), "{r:?}");
+        assert!(pacman::locals().iter().any(|l| l.name == "new" && l.version == "1-1") && before.len() == pacman::locals().len() && m.built.lock().unwrap().is_empty());
     }
     #[test]
     fn what_is_taken_back_does_not_go_along() {
