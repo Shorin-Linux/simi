@@ -41,12 +41,13 @@ pub enum Answer { Offer(Box<Offer>), /** It's installed. */ Have { title: Option
 /// What's known about a file without asking anybody.
 pub struct Case { row: Option<Row>, makers: Vec<String>, names: Vec<String>, /** Installed already. */ pub local: Option<Local>, /** From Flathub instead: its name there, and the version. */ flat: Option<(String, String)> }
 /// Quickly. The answer as well, if that's all it takes.
-pub fn begin(f: &Facts, locals: &[Local]) -> (Case, Option<Answer>) {
+pub fn begin(f: &Facts, locals: &[Local]) -> (Case, Option<Answer>) { begin_with(f, locals, flat::have) }
+fn begin_with(f: &Facts, locals: &[Local], have: impl Fn(&str) -> Option<String>) -> (Case, Option<Answer>) {
     let row = table::find(&f.name, &f.marks);
     let (makers, names) = if row.as_ref().is_none_or(|r| r.packages.is_empty()) && crate::check::is_name(&f.name) { (makers(f), alike(&f.name)) } else { (vec![], vec![]) };
     let named = || names.iter().find_map(|n| locals.iter().find(|l| l.name == *n && is_by(&l.url, &makers)));
     let local = match &row { Some(r) => own(r, locals).or_else(named).or_else(|| another(f, locals)), None => named() }.cloned();
-    let flat = row.as_ref().filter(|_| local.is_none()).and_then(|r| r.flat.clone()).and_then(|n| flat::have(&n).map(|v| (n, v)));
+    let flat = row.as_ref().filter(|_| local.is_none()).and_then(|r| r.flat.clone()).and_then(|n| have(&n).map(|v| (n, v)));
     let c = Case { row, makers, names, local, flat };
     let a = match (&c.local, &c.flat) { (Some(l), _) => pacman::is_whole(&l.name).then(|| c.have(l)), (None, Some((name, version))) => Some(Answer::Have { title: c.row.as_ref().map(|r| r.title.clone()), name: name.clone(), version: version.clone() }), _ => (c.row.is_none() && c.makers.is_empty()).then_some(Answer::None) };
     (c, a)
@@ -64,10 +65,14 @@ impl Case {
     /// Asks the repositories, then the servers. What's installed isn't whole then.
     pub fn find(&self, locals: &[Local]) -> Answer {
         let a = match &self.row { Some(r) if !r.packages.is_empty() => by_table(r.clone(), locals), _ => by_name(&self.names, &self.makers, locals) };
+        self.or_else(a, flat::instead)
+    }
+    /// Flathub only if nobody else has it. If one couldn't be asked, that's not known.
+    fn or_else(&self, a: Answer, instead: impl FnOnce(&str, &str) -> Option<Answer>) -> Answer {
         match (&a, &self.local, &self.row) {
             // There's nothing to put it right with.
             (Answer::None, Some(l), _) => self.have(l),
-            (Answer::None, None, Some(Row { title, flat: Some(f), .. })) => flat::instead(f, title).unwrap_or(a),
+            (Answer::None, None, Some(Row { title, flat: Some(f), .. })) => instead(f, title).unwrap_or(a),
             _ => a,
         }
     }
@@ -271,6 +276,23 @@ mod tests {
         // What came with it has to go as well.
         assert_eq!(against(vec!["wps-office-cn".into()], &have), Trouble::Conflict(vec!["wps-office-cn".into(), "wps-office-mime-cn".into()]));
         assert_eq!(against(vec!["other".into()], &have), Trouble::Conflict(vec!["other".into()]));
+    }
+    #[test]
+    fn from_flathub() {
+        let f = |name: &str| Facts { kind: Kind::Deb, name: name.into(), ..Default::default() };
+        let on = |name: &str| Local { name: name.into(), version: "1-1".into(), ..Default::default() };
+        let have = |id: &str| (id == "com.stremio.Stremio").then(|| "1.3".to_owned());
+        // Installed already, and what pacman has comes first.
+        assert!(matches!(begin_with(&f("stremio"), &[], have).1, Some(Answer::Have { name, version, title: Some(t) }) if name == "com.stremio.Stremio" && version == "1.3" && t == "Stremio"));
+        assert_eq!(begin_with(&f("localsend"), &[on("localsend-bin")], |_| panic!("asked")).0.local.unwrap().name, "localsend-bin");
+        // Then only if nobody has it.
+        let found = |id: &str, title: &str| Some(Answer::Have { title: Some(title.into()), name: id.into(), version: "2".into() });
+        let c = begin_with(&f("stremio"), &[], |_| None);
+        assert!(c.1.is_none() && matches!(c.0.or_else(Answer::None, found), Answer::Have { name, .. } if name == "com.stremio.Stremio"));
+        assert!(matches!(c.0.or_else(Answer::None, |_, _| None), Answer::None));
+        for a in [Answer::Server, Answer::Offline] { let same = std::mem::discriminant(&a); assert_eq!(std::mem::discriminant(&c.0.or_else(a, |_, _| panic!("asked"))), same); }
+        let c = begin_with(&f("wechat"), &[], |_| panic!("asked"));
+        assert!(matches!(c.0.or_else(Answer::None, |_, _| panic!("asked")), Answer::None));
     }
     #[test]
     fn too_old() {

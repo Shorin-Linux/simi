@@ -332,7 +332,7 @@ pub mod tests {
         let offer = |but: Option<Trouble>, needs: usize| Page::Match(Box::new(Offer { title: Some("很长的名字".repeat(12)), name: "a-very-long-name-".repeat(6), version: "1.2.3-4".into(), from: "extra".into(), targets: vec![], plan: crate::pacman::Plan { items: (0..needs).map(|i| crate::check::Item { repo: "extra".into(), name: format!("lib-number-{i}"), version: "1".into() }).collect(), ..Default::default() }, recipes: vec![], makers: vec![], near: vec![], but, again: false, built: Arc::new(Mutex::new(vec![])), flat: None }));
         let work = |doing, safe| Page::Work { doing: Some(doing), part: 0.5, safe };
         vec![
-            ("reading", Page::Reading, None), ("ask", Page::Ask, None), ("a script", Page::Ask, Some(2)), ("needs", Page::Ask, Some(1)), ("search", Page::Search, None), ("match", offer(None, 0), None), ("match with more", offer(None, 30), None), ("but", offer(Some(Trouble::Breaks((0..9).map(|i| format!("program-{i}")).collect())), 0), None),
+            ("reading", Page::Reading, None), ("ask", Page::Ask, None), ("from Flathub", Page::Ask, None), ("from Flathub, not known yet", Page::Ask, None), ("a script", Page::Ask, Some(2)), ("needs", Page::Ask, Some(1)), ("search", Page::Search, None), ("match", offer(None, 0), None), ("match with more", offer(None, 30), None), ("but", offer(Some(Trouble::Breaks((0..9).map(|i| format!("program-{i}")).collect())), 0), None),
             ("nothing", Page::Nothing, None), ("offline", Page::Offline(Trouble::Offline), None), ("server", Page::Offline(Trouble::Server), None), ("bad", Page::Bad("安装包与签名不符，可能已损坏".into()), None), ("left", Page::Left, None),
             ("load", work(Doing::Load(1, Some(9 << 40), 1 << 20), true), None), ("build", work(Doing::Build, true), None), ("write", work(Doing::Install, false), None), ("done", Page::Done { version: "1.2.3-4".into(), open: Some("/x".into()), bad: false }, None), ("done, but", Page::Done { version: "1".into(), open: None, bad: true }, None),
             ("failed", Page::Failed(Why::Pacman(Trouble::Files(Some(format!("/usr/{}", "share/".repeat(40)))))), None), ("no agent", Page::Failed(Why::NoAgent), None),
@@ -351,6 +351,9 @@ pub mod tests {
                 (s.open, s.lines) = (open, (0..log).map(|i| format!("  -> 第 {i} 行 {}", "long ".repeat(60))).collect());
                 s.page = match &page { Page::Work { doing, part, safe } => Page::Work { doing: doing.clone(), part: *part, safe: *safe }, Page::Match(o) => Page::Match(o.clone()), Page::Done { version, open, bad } => Page::Done { version: version.clone(), open: open.clone(), bad: *bad }, Page::Failed(w) => Page::Failed(w.clone()), Page::Offline(t) => Page::Offline(t.clone()), Page::Bad(t) => Page::Bad(t.clone()), Page::Reading => Page::Reading, Page::Ask => Page::Ask, Page::Search => Page::Search, Page::Nothing => Page::Nothing, Page::Left => Page::Left };
                 s.moving = Some(dot.clone());
+                let flat = name.starts_with("from Flathub");
+                s.facts.as_mut().unwrap().kind = if flat { Kind::Flat } else { Kind::Arch };
+                s.flat = (name == "from Flathub").then(|| if let Page::Match(mut o) = pages().into_iter().find(|p| p.0 == "match").unwrap().1 { o.flat = Some(crate::flat::tests::take()); o } else { unreachable!() });
                 assert_eq!(size(&s), (500.0 * k, 340.0 * k), "{name}");
                 p.begin(900.0, 900.0);
                 s.measured = measure(&s, &mut p, scale);
