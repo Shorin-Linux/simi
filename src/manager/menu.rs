@@ -9,7 +9,7 @@ use super::state::Manager;
 use super::stock::{Sort, View};
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Cmd { File, Refresh, View(View), Side, Sort(Sort), Down, Settings, Open, Renew, Get, Why, Mark, Copy, Site, Remove, /** Another source of the program that's shown. */ Source(u32), Aur(Aur), Review(Review) }
+pub enum Cmd { File, Refresh, View(View), Side, Sort(Sort), Down, Settings, Open, Renew, Get, Why, /** How far its job is. */ Look, Mark, Copy, Site, Remove, /** Another source of the program that's shown. */ Source(u32), Aur(Aur), Review(Review) }
 #[derive(Clone, PartialEq, Debug)]
 pub enum Item { Do { label: String, sign: Option<Sign>, /** The key that does the same. */ key: &'static str, /** What there is to say about it. */ about: &'static str, cmd: Cmd }, Sub { label: &'static str, sign: Sign, items: Vec<Item> }, Line }
 
@@ -52,6 +52,7 @@ pub fn program(s: &Manager) -> Vec<Item> {
     let (Some(i), Some(at)) = (s.now(), s.at) else { return vec![] };
     let (has, list, bad) = (s.stock.has(i), s.prefs.view == View::List, s.danger(i).is_some());
     let mut v = vec![];
+    if s.task(i).is_some_and(super::tasks::Task::is_on) { return vec![item("查看进度", Sign::Info, "", Cmd::Look)]; }
     if has.is_some_and(|o| o.entry.is_some()) { v.push(item("打开", Sign::Open, "", Cmd::Open)); }
     if s.can_renew(i) { v.push(item("更新", Sign::Renew, "", Cmd::Renew)); }
     if has.is_none() { v.push(if bad { item("查看原因", Sign::Info, "", Cmd::Why) } else { item("安装", Sign::Get, if list { "Enter" } else { "" }, Cmd::Get) }); }

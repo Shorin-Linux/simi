@@ -90,7 +90,7 @@ pub fn words(t: &Trouble) -> String {
 }
 pub fn why(w: &Why) -> String {
     match w {
-        Why::Late => "下载失败，请先更新系统".into(), Why::NoAgent => "无法显示密码窗口".into(), Why::Changed => "软件包已有变化，请重新打开".into(), Why::Build => "构建失败".into(), Why::Flat => "Flatpak 出错".into(),
+        Why::Late => "下载失败，请先更新系统".into(), Why::NoAgent => "无法显示密码窗口".into(), Why::Changed => "软件包已有变化，请重新打开".into(), Why::Build => "构建失败".into(), Why::Flat => "Flatpak 出错".into(), Why::Say(s) => s.clone(),
         // The log says it all.
         Why::Pacman(Trouble::Other(_)) => "pacman 出错".into(), Why::Pacman(t) => words(t),
     }
@@ -168,7 +168,8 @@ pub fn at_work(d: Option<&Doing>, since: Duration) -> String {
 }
 
 /// Shows all of the log, or its folder if nothing opens texts.
-pub fn log() { std::thread::spawn(|| { let l = crate::install::log_file(); if !std::process::Command::new("gio").arg("open").arg(&l).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) && let Some(d) = l.parent() { bowu_core::apps::open(&[d.to_owned()]).ok(); } }); }
+pub fn log() { show_log(crate::install::log_file()); }
+pub fn show_log(l: std::path::PathBuf) { std::thread::spawn(move || { if !std::process::Command::new("gio").arg("open").arg(&l).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) && let Some(d) = l.parent() { bowu_core::apps::open(&[d.to_owned()]).ok(); } }); }
 
 /// What a page has in its middle, if that's all there is.
 pub struct Plain { pub face: Face, pub title: String, pub note: String, /** One of them is a file's name. */ pub file: bool }

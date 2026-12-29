@@ -20,7 +20,9 @@ use super::prefs::{Prefs, SIDE, SIDES};
 use super::state::{Act, Dialog, Job, Manager, Strip};
 use super::stock::{Tab, View};
 use super::view::{self, El, Room};
-use crate::brush::slope;
+use super::tasks::{At, Task};
+use crate::brush::{Ring, slope};
+use crate::install::Doing;
 
 /// How long the sidebar, the search and cards that change their place take.
 const SLIDE: f32 = 0.2;
@@ -42,21 +44,26 @@ pub enum Held { #[default] None, /** Something that does what it does once it's 
 
 pub struct Ui {
     pub hot: String, pub held: Held, mouse: Option<(f32, f32)>, tree: El, /** The open menus with their numbers and places. */ menus: Vec<(u64, [f32; 4], El)>, /** The keys have moved the light, and the pointer has been here since. */ keyed: Option<(f32, f32)>,
-    pub list: Scroll, pub side: Scroll, pub chips: Scroll, pub tabs: Scroll, hint: Hint,
-    /** How much of the sidebar and of the search is there. */ pub nav: Way, pub find: Way, /** The dialog, and what's held over the window. */ pub fades: (Fade<Act>, Fade<Act>), /** The dialog that's fading in or was there last. */
+    pub list: Scroll, pub side: Scroll, pub chips: Scroll, pub tabs: Scroll, pub tasks: Scroll, hint: Hint,
+    /** How much of the sidebar and of the search is there. */ pub nav: Way, pub find: Way, /** The dialog, what's held over the window, and the list of jobs. */ pub fades: (Fade<Act>, Fade<Act>, Fade<Act>), /** The dialog that's fading in or was there last. */
     /** What's popular has been asked for since the page was opened. */ pub tried: bool, /** The chosen one is to be in sight. */ pub reveal: bool,
     /** Where cards were in the last frame, and of which list, in a window of which size. */ laid: Vec<(u32, [f32; 2])>, of: (u32, usize, (f32, f32), View, Tab, bool), slides: (HashMap<u32, [f32; 2]>, Way),
     room: Room, ground: Option<(Rc<Pixels>, [[u8; 4]; 2])>, spin: (Instant, std::cell::RefCell<Vec<Rc<Pixels>>>, std::cell::Cell<bool>), family: String, began: Instant, came: Option<Instant>,
+    /** Rings around icons: where their dots are, and those that are drawn, of these colours. */ rings: std::cell::RefCell<(Vec<Ring>, HashMap<(u32, u32), Rc<Pixels>>, [[u8; 4]; 2])>, /** The seconds that builds had taken in the last frame. */ secs: u64,
 }
+/// So many different rings are kept. More than there are jobs in sight, and few enough to be nothing.
+const RINGS: usize = 48;
+/// The finest step a ring moves in.
+const STEP: f32 = 720.0;
 impl Ui {
     pub fn new(p: &Prefs, began: Instant) -> Self {
-        Ui { hot: String::new(), held: Held::None, mouse: None, tree: bowu_ui::el::el(), menus: vec![], keyed: None, list: Scroll::default(), side: Scroll::default(), chips: Scroll::default(), tabs: Scroll::default(), hint: Hint::default(), nav: Way::new(p.side as u8 as f32, SLIDE), find: Way::new(0.0, FIND), fades: Default::default(), tried: false, reveal: false,
-            laid: vec![], of: (0, 0, (0.0, 0.0), View::Cards, Tab::Get(0), false), slides: (HashMap::new(), Way::new(0.0, SLIDE)), room: Room::default(), ground: None, spin: (Instant::now(), Default::default(), Default::default()), family: String::new(), began, came: None }
+        Ui { hot: String::new(), held: Held::None, mouse: None, tree: bowu_ui::el::el(), menus: vec![], keyed: None, list: Scroll::default(), side: Scroll::default(), chips: Scroll::default(), tabs: Scroll::default(), tasks: Scroll::default(), hint: Hint::default(), nav: Way::new(p.side as u8 as f32, SLIDE), find: Way::new(0.0, FIND), fades: Default::default(), tried: false, reveal: false,
+            laid: vec![], of: (0, 0, (0.0, 0.0), View::Cards, Tab::Get(0), false), slides: (HashMap::new(), Way::new(0.0, SLIDE)), room: Room::default(), ground: None, spin: (Instant::now(), Default::default(), Default::default()), family: String::new(), began, came: None, rings: Default::default(), secs: 0 }
     }
     pub fn is_hot(&self, key: &str) -> bool { self.hot == key }
     pub fn grips(&self) -> bool { matches!(self.held, Held::Grip(..)) }
-    pub fn strip(&self, s: Strip) -> &Scroll { match s { Strip::List => &self.list, Strip::Details => &self.side, Strip::Chips => &self.chips } }
-    fn strip_mut(&mut self, s: Strip) -> &mut Scroll { match s { Strip::List => &mut self.list, Strip::Details => &mut self.side, Strip::Chips => &mut self.chips } }
+    pub fn strip(&self, s: Strip) -> &Scroll { match s { Strip::List => &self.list, Strip::Details => &self.side, Strip::Chips => &self.chips, Strip::Tasks => &self.tasks } }
+    fn strip_mut(&mut self, s: Strip) -> &mut Scroll { match s { Strip::List => &mut self.list, Strip::Details => &mut self.side, Strip::Chips => &mut self.chips, Strip::Tasks => &mut self.tasks } }
     /// How far a card still is from its place.
     pub fn slid(&self, i: u32) -> (f32, f32) { if !self.slides.1.moving() { return (0.0, 0.0); } let left = self.slides.1.now(); self.slides.0.get(&i).map_or((0.0, 0.0), |d| (d[0] * left, d[1] * left)) }
     /// The ring that turns while something goes on, and the part of it that's lit. Seeing it keeps the frames coming.
@@ -70,6 +77,19 @@ impl Ui {
         }
         let n = (self.spin.0.elapsed().as_millis() * u128::from(STEPS) / TURN.as_millis()) as usize % STEPS as usize;
         (v[0].clone(), v[n + 1].clone())
+    }
+    /// A ring `size` points wide with a line of `line`, of which so much is filled.
+    pub fn ring(&self, p: &Pics, size: f32, line: f32, part: f32, full: [u8; 4], rest: [u8; 4]) -> Rc<Pixels> {
+        let (k, mut r) = (p.scale.get(), self.rings.borrow_mut());
+        let (side, step) = ((size * k).round() as u32, (part.clamp(0.0, 1.0) * STEP) as u32);
+        let (rings, drawn, colours) = &mut *r;
+        if *colours != [full, rest] || drawn.len() >= RINGS { drawn.clear(); *colours = [full, rest]; }
+        if let Some(o) = drawn.get(&(side, step)) { return o.clone(); }
+        if rings.len() > 6 { rings.clear(); }
+        let n = rings.iter().position(|r| r.is_for(side)).unwrap_or_else(|| { rings.push(Ring::at_edge(side, line * k)); rings.len() - 1 });
+        let x = rings[n].draw(p.id(), step as f32 / STEP, None, full, rest);
+        drawn.insert((side, step), x.clone());
+        x
     }
     /// The menu there, and where that is on it.
     fn menu_at(&self, x: f32, y: f32) -> Option<(&[f32; 4], &El, f32, f32)> { self.menus.iter().rev().find(|(_, r, _)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]).map(|(_, r, e)| (r, e, x - r[0] + AROUND, y - r[1] + AROUND)) }
@@ -89,7 +109,17 @@ impl Ui {
     pub fn light(&mut self, key: Option<String>) { self.hot = key.unwrap_or_default(); self.keyed = None; }
 }
 
+fn within(r: [f32; 4], x: f32, y: f32) -> bool { x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3] }
+
 impl Manager {
+    /// The last lines of the job that's shown, and how long those that build have been at it. True if anything of that's new.
+    fn hear_tasks(&mut self) -> bool {
+        if self.tasks.is_empty() { return false; }
+        let id = self.shown_task().map(|t| t.id);
+        let new = id.and_then(|id| self.task_mut(id)).is_some_and(Task::hear);
+        let secs = self.tasks.iter().filter(|t| t.at == At::Run(Doing::Build)).map(|t| t.since.elapsed().as_secs()).sum();
+        new | (std::mem::replace(&mut self.ui.secs, secs) != secs)
+    }
     fn act(&mut self, a: Act, w: &mut Window) {
         match a {
             Act::Nothing | Act::Side | Act::Field | Act::Grip | Act::Bar(_) => {}
@@ -108,10 +138,14 @@ impl Manager {
             Act::Read => self.read(), Act::Remove => self.remove(), Act::Start => if let Some(i) = self.now() { self.open(i); },
             Act::Install => if let Some(i) = self.now() { self.work(Job::Install(vec![i])); },
             Act::Wider => { self.tab = Tab::Get(0); self.typed(); }
-            Act::Close => self.dialog = None,
+            Act::Close => { self.dialog = None; self.none_gone(); }
+            Act::Tasks => { let on = !self.panel; self.panel(on, None); }
+            Act::Task(id) => self.show_task(id), Act::Over(n) => self.show_over(n),
+            Act::Stop(id) => self.stop_task(id), Act::Agree(id) => self.agree_task(id), Act::Again(id) => self.again(id),
+            Act::Log(id) => if let Some(f) = self.task_mut(id).and_then(|t| t.log_file()) { crate::view::show_log(f); },
+            Act::Tick(n) => self.tick(n), Act::Stay => self.leaving = None, Act::Whole => if let Some(l) = &mut self.leaving { l.all ^= true; }, Act::Gone => self.gone(), Act::AllGone => self.all_gone(),
             Act::Take => self.take_file(),
-            // That comes with installing: it may take something that isn't there yet.
-            Act::Run => self.dialog = None,
+            Act::Run => if let Some(f) = &mut self.file { match f.run() { Ok(()) => self.dialog = None, Err(e) => f.page = super::file::Page::Bad(e) } },
             Act::Aurs => { let v = menu::aurs(self); self.menu_by("aurs", v, 152.0, true); }
             Act::Reviews => { let v = menu::reviews(self); self.menu_by("reviews", v, 152.0, true); }
             Act::Entry(top, i) => {
@@ -133,6 +167,8 @@ impl Manager {
         // Beside an open menu a press only closes that. The right button goes on to open another one there.
         if self.menu.is_some() && self.ui.menu_at(x, y).is_none() { self.menu = None; self.ui.menus.clear(); if b != Button::Right { return; } }
         let Some((act, key, rect)) = self.ui.under(x, y, &|e| e.action.is_some()).and_then(|e| Some((e.action.clone()?, e.key.clone(), e.rect))) else { return };
+        // Beside the list of jobs a press closes that, and still does what it's for.
+        if self.panel && !self.ui.tree.find(&|e| e.key == "tasks").is_some_and(|e| within(e.rect, x, y)) { self.panel(false, None); if act == Act::Tasks { return; } }
         if b == Button::Right { return self.right(act, x, y); }
         if b != Button::Left { return; }
         match act {
@@ -145,7 +181,7 @@ impl Manager {
                 if clicks == 2 { let n = self.words.text.len(); self.words.set_selection(0, n); } else { self.words.go(to, w.mods().shift); self.ui.held = Held::Text; }
             }
             // What's only shown doesn't have to wait for the button to be let go.
-            Act::Item(_) | Act::More | Act::Source | Act::Aurs | Act::Reviews | Act::Blank => self.act(act, w),
+            Act::Item(_) | Act::More | Act::Tasks | Act::Source | Act::Aurs | Act::Reviews | Act::Blank => self.act(act, w),
             _ => self.ui.held = Held::On(key),
         }
     }
@@ -200,13 +236,15 @@ impl Manager {
     /// Asks to be woken for what comes by itself.
     fn later(&self, w: &mut Window) {
         let u = &self.ui;
-        for t in [u.hint.next(), u.list.bar.next(), u.side.bar.next(), u.chips.bar.next()].into_iter().flatten() { w.wake_after(t.saturating_duration_since(Instant::now())); }
+        if self.tasks.iter().any(Task::has_begun) { w.wake_after(super::tasks::LINES); }
+        for t in [u.hint.next(), u.list.bar.next(), u.side.bar.next(), u.chips.bar.next(), u.tasks.bar.next()].into_iter().flatten() { w.wake_after(t.saturating_duration_since(Instant::now())); }
     }
 
     fn wheel(&mut self, (dx, dy): (f32, f32), wheel: bool, end: bool, w: &mut Window) {
         let Some((x, y)) = self.ui.mouse.filter(|_| self.menu.is_none()) else { return };
+        let on = |r: [f32; 4]| within(r, x, y);
+        if self.panel && self.ui.tree.find(&|e| e.key == "tasks").is_some_and(|e| on(e.rect)) { self.ui.hint.enough(); self.ui.tasks.wheel(dy, wheel, end); return w.redraw(); }
         if self.dialog.is_some() { return; }
-        let on = |r: [f32; 4]| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3];
         let r = self.ui.room;
         let chips = self.full && self.ui.tree.find(&|e| e.key == "chips").is_some_and(|e| on(e.rect));
         if self.ui.hint.enough() { w.redraw(); }
@@ -233,6 +271,11 @@ impl Manager {
         if let Some(c) = cmd.filter(|_| plain) { if !w.is_repeat() { self.run(c, w); } return; }
         if k == Key::Escape { if !w.is_repeat() { self.back(); } return; }
         if let Some(d) = self.dialog { if k == Key::Enter && !w.is_repeat() { self.agree(d); } return; }
+        // What's asked there comes first.
+        if k == Key::Enter && !w.is_repeat() {
+            if self.leaving.is_some() { return self.gone(); }
+            if let Some((id, ask)) = self.shown_task().and_then(|t| match t.at { At::Ask(_) => Some((t.id, true)), At::Failed(_) => Some((t.id, false)), _ => None }) { return if ask { self.agree_task(id) } else { self.again(id) }; }
+        }
         let vim = !m.shift && plain;
         let (list, empty) = (self.prefs.view == View::List, self.words.text.is_empty());
         self.settle();
@@ -286,10 +329,10 @@ impl Manager {
     fn pasted(&mut self, t: &str) -> bool { let t = t.lines().next().unwrap_or("").trim(); if !t.is_empty() { self.words.insert(t); } !t.is_empty() }
     /// One step back: out of the dialog, the search, what's chosen, and to all programs.
     fn back(&mut self) {
-        if self.dialog.is_some() { self.dialog = None; } else if self.finding { self.stop_finding(); } else if !self.chosen.is_empty() { self.chosen.clear(); self.full = false; } else if self.tab != Tab::Get(0) { self.go(Tab::Get(0)); }
+        if self.panel { self.panel(false, None); } else if self.dialog.is_some() { self.dialog = None; self.none_gone(); } else if self.leaving.is_some() { self.leaving = None; } else if self.finding { self.stop_finding(); } else if !self.chosen.is_empty() { self.chosen.clear(); self.full = false; } else if self.tab != Tab::Get(0) { self.go(Tab::Get(0)); }
     }
     /// Enter in a dialog.
-    fn agree(&mut self, d: Dialog) { match d { Dialog::Settings => {} Dialog::File => self.take_file() } }
+    fn agree(&mut self, d: Dialog) { match d { Dialog::Settings => {} Dialog::File => self.take_file(), Dialog::Many => self.all_gone() } }
 
     /// Arrows move the light in a menu, and Enter chooses. False if it means nothing there.
     fn menu_key(&mut self, k: &Key, w: &mut Window) -> bool {
@@ -343,9 +386,10 @@ impl Program for Manager {
             Event::Wake => { while let Ok(m) = self.from.try_recv() { self.take(m); } self.heard(); }
             Event::Timer => {
                 let now = Instant::now();
+                let news = self.hear_tasks();
                 let u = &mut self.ui;
                 // Each says so only once.
-                let due = [u.hint.due(now), u.list.bar.due(now), u.side.bar.due(now), u.chips.bar.due(now)].contains(&true);
+                let due = [u.hint.due(now), u.list.bar.due(now), u.side.bar.due(now), u.chips.bar.due(now), u.tasks.bar.due(now), news].contains(&true);
                 self.later(w);
                 if !due && !w.is_early() { return; }
             }
@@ -413,16 +457,20 @@ impl Program for Manager {
         if std::mem::take(&mut self.top) { u.list.to(0.0); u.list.bar.turn(); }
         if std::mem::take(&mut u.reveal) && let Some(i) = self.at.and_then(|a| self.items.iter().position(|i| *i == a)) { u.list.show(room.place(v, i)[1], room.high(v), 0.0); }
         let mut again = false;
-        for s in [&mut u.list, &mut u.side, &mut u.chips, &mut u.tabs] { again |= s.glide(); }
+        let (all, seen) = super::pages::panel_high(self, points.1);
+        let u = &mut self.ui;
+        u.tasks.fit(seen, if self.panel { all } else { 0.0 });
+        for s in [&mut u.list, &mut u.side, &mut u.chips, &mut u.tabs, &mut u.tasks] { again |= s.glide(); }
         let on = |k: Strip| matches!(&u.held, Held::Bar(h, _) if *h == k) || u.held == Held::None && u.hot == k.key();
-        let held = [on(Strip::List), on(Strip::Details), on(Strip::Chips)];
-        for (s, h) in [&mut u.list, &mut u.side, &mut u.chips].into_iter().zip(held) { let at = s.at; s.bar.update(at, h); again |= s.bar.moving(); }
+        let held = [on(Strip::List), on(Strip::Details), on(Strip::Chips), on(Strip::Tasks)];
+        for (s, h) in [&mut u.list, &mut u.side, &mut u.chips, &mut u.tasks].into_iter().zip(held) { let at = s.at; s.bar.update(at, h); again |= s.bar.moving(); }
         u.spin.2.set(false);
         self.slide(&room, size);
         self.ui.room = room;
         let u = &mut self.ui;
         let open = self.dialog.map(|d| d as u64);
         again |= u.fades.0.update(open, |_| "over".into(), &u.tree, "");
+        again |= u.fades.2.update(self.panel.then_some(1), |_| "tasks".into(), &u.tree, "");
         again |= u.fades.1.update(self.dropping.then_some(1), |_| "drop".into(), &u.tree, "");
         let mut bar = Some(bar);
         let mut tree = view::view(self, p, k, points, &room, bar.take().flatten());
@@ -491,7 +539,7 @@ impl Program for Manager {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use super::super::own::Own;
     use super::super::stock::{MORE, Sort, Stock, nothing, tests::stock};
@@ -499,9 +547,9 @@ mod tests {
     use super::super::{file, seek, state::Msg};
     use std::sync::mpsc;
 
-    fn manager(v: View) -> Manager {
+    pub fn manager(v: View) -> Manager {
         let prefs = Prefs { view: v, ..Default::default() };
-        let mut s = Manager::new(crate::view::tests::theme(11.0), prefs, (crate::drawing("--icon", |_| {}), crate::drawing("--pictures", |_| {})), bowu_ui::window::Waker::idle(), mpsc::channel(), None, "/not/there".into(), Instant::now());
+        let mut s = Manager::new(crate::view::tests::theme(11.0), prefs, (crate::drawing("--icon", |_| {}), crate::drawing("--pictures", |_| {})), bowu_ui::window::Waker::idle(), mpsc::channel(), (None, None), "/not/there".into(), Instant::now());
         s.take(Msg::News(News::Stock(Box::new(stock()), true)));
         s.settle();
         s

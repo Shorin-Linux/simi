@@ -21,14 +21,14 @@ use crate::web::Miss;
 pub enum Ask {
     /** Reads what there is from last time. */ Open,
     /** Makes the list anew if something it's from has changed, and fetches the AUR's first if that's older than this. */ Renew(Duration),
-    /** Something may have been installed or removed. */ Look,
+    /** Something may have been installed or removed. */ Look, /** Something of ours has, so there's always an answer. */ Over,
     /** The AUR's lists are there, or can't be had. True if they're new. Only the thread that fetches them says so. */ Fetched(bool),
     /** The same for the list of all software. */ Made(bool),
     /** From now on it's this AUR. */ Aur(Aur),
 }
 pub enum News {
     /** Everything there is now. The list may be missing, but what's installed never is. */ Stock(Box<Stock>, bool),
-    /** That's all for now. */ Done,
+    /** That's all for now. */ Done, /** What was done just now is in there. */ Over,
 }
 
 const LIST: &str = "programs";
@@ -60,6 +60,7 @@ impl<F: Fn(News)> Worker<F> {
         match a {
             Ask::Open => self.show(),
             Ask::Aur(a) => self.aur = a,
+            Ask::Over => { self.show(); (self.tell)(News::Over); }
             Ask::Look => {
                 // It's told again once pacman is through with it.
                 if own::is_busy() { std::thread::sleep(BUSY); if own::is_busy() { return; } }

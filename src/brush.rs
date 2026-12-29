@@ -49,9 +49,11 @@ impl Ring {
     /// So long the light takes once around, in seconds.
     pub const ROUND: f32 = 2.2;
     /// `side` pixels wide and high.
-    pub fn new(side: u32) -> Self {
+    pub fn new(side: u32) -> Self { let n = side as f32; Self::with(side, n * 62.0 / 132.0, n * 3.0 / 132.0) }
+    /// The same with a line so many pixels wide, right at the edge.
+    pub fn at_edge(side: u32, line: f32) -> Self { Self::with(side, (side as f32 - line) / 2.0, line / 2.0) }
+    fn with(side: u32, far: f32, half: f32) -> Self {
         let n = side as f32;
-        let (far, half) = (n * 62.0 / 132.0, n * 3.0 / 132.0);
         let dots = (0..side * side).filter_map(|i| {
             let (x, y) = ((i % side) as f32 + 0.5 - n / 2.0, (i / side) as f32 + 0.5 - n / 2.0);
             let on = (0.5 + half - (x.hypot(y) - far).abs()).clamp(0.0, 1.0);

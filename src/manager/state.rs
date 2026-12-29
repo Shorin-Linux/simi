@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use bowu_core::theme::{self, Theme};
@@ -13,11 +13,13 @@ use bowu_ui::window::{Side, Waker, Window};
 use super::fetch;
 use super::file::{self, File};
 use super::gather::{self, Aur};
+use super::jobs::{self, Lanes};
 use super::menu::{Cmd, Item, Menu};
 use super::pics::Pics;
 use super::prefs::{Prefs, Review};
 use super::shelf::Kind;
 use super::stock::{Liked, Sort, Stock, Tab, View, nothing};
+use super::tasks::{Leaving, Looked, Many, Over, Task};
 use super::tone::{Tone, tone};
 use super::work::{self, Ask, News};
 use super::{seek, shelf};
@@ -34,22 +36,24 @@ pub enum Act {
     /** It's in the way of what's below. */ Nothing, More, /** The button that opens the search, or closes it. */ Find, Field, View, Ups, /** Updates everything. */ All, Tab(Tab), /** Around things, where only the right button does something. */ Side, Blank, Grip, Bar(Strip),
     Item(u32), /** What the button on its card does. */ Get(u32), Open(u32), Renew(u32), /** Its box in the list. */ Mark(u32),
     /** Those in the details. */ Source, Read, Remove, Install, Start,
+    /** The list of jobs: opens it, and goes to one, or to one that's over. */ Tasks, Task(u64), Over(usize), Stop(u64), /** What has to go for it may go. */ Agree(u64), Again(u64), Log(u64),
+    /** Before something is removed. */ Tick(usize), Stay, Gone, /** Names all that goes along, or only a few. */ Whole, AllGone,
     /** Below the list. */ Unmark(u32), Clear, Full, Many, /** Searches everything instead of what's installed. */ Wider,
     /** In a dialog. */ Close, Aurs, Reviews, /** Installs the file, or what fits in its place. */ Take, /** Starts it where it is. */ Run, /** An entry of the menu, or of the one beside it. */ Entry(bool, usize),
 }
 /// What scrolls.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Strip { List, Details, Chips }
-impl Strip { pub fn key(self) -> &'static str { match self { Strip::List => "bar-list", Strip::Details => "bar-side", Strip::Chips => "bar-chips" } } }
+pub enum Strip { List, Details, Chips, Tasks }
+impl Strip { pub fn key(self) -> &'static str { match self { Strip::List => "bar-list", Strip::Details => "bar-side", Strip::Chips => "bar-chips", Strip::Tasks => "bar-tasks" } } }
 
 /// What's to be done to the system. Everything that asks for it ends in `Manager::work`.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Job { Install(Vec<u32>), Remove(Vec<u32>), Renew(Vec<u32>), /** A file, or what it stands for if that isn't in any list. */ File(PathBuf) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Dialog { Settings, File }
+pub enum Dialog { Settings, File, /** Whether several go, with what goes along. */ Many }
 
-pub enum Msg { News(News), Popular(Result<Vec<Liked>, Miss>), Picture(Got), /** The file somebody has chosen, or that nobody could be asked. */ Chosen(Result<Option<PathBuf>, String>), Interface, /** Something may have been installed or removed. */ Changed }
+pub enum Msg { News(News), Popular(Result<Vec<Liked>, Miss>), Picture(Got), /** The file somebody has chosen, or that nobody could be asked. */ Chosen(Result<Option<PathBuf>, String>), Interface, /** Something may have been installed or removed. */ Changed, /** How far a job is. */ Job(u64, jobs::News), /** What was looked at before one begins. */ Looked(Looked) }
 
 pub struct Manager {
     pub theme: Theme, pub tone: Tone, pub pics: Pics, pub prefs: Prefs, pub stock: Stock,
@@ -61,16 +65,18 @@ pub struct Manager {
     liked: Vec<Liked>, pub hot: Vec<u32>, /** Flathub is being asked. */ pub asking: bool,
     pub dialog: Option<Dialog>, /** What the dialog about a file is about. */ pub file: Option<File>, /** Somebody is choosing one. */ choosing: bool, pub menu: Option<Menu>, /** Something is held over the window. */ pub dropping: bool,
     pub ui: super::input::Ui,
-    /** What was asked for. The next stage takes it from there: so far nothing on this system is changed. */ #[allow(dead_code)] pub jobs: Vec<Job>,
+    /** What was asked for last. */ #[cfg(test)] pub jobs: Vec<Job>,
+    /** Who does it. */ pub lanes: Option<Arc<Lanes>>, pub tasks: Vec<Task>, /** Those that are over, the last one first, until somebody has looked at them. */ pub over: Vec<Over>, pub count: u64, /** Those that go on although the last time was cut off. */ pub anyway: Vec<u64>,
+    /** The list of them is open. */ pub panel: bool, /** One that's shown although nothing in the lists is what it's for. */ pub loose: Option<u64>, /** What's asked before something is removed. */ pub leaving: Option<Leaving>, pub many: Option<Many>,
     cache: PathBuf, pub to: mpsc::Sender<Msg>, pub from: mpsc::Receiver<Msg>, pub waker: Waker, work: Option<mpsc::Sender<Ask>>, menus: Cell<u64>,
 }
 
 impl Manager {
-    pub fn new(theme: Theme, prefs: Prefs, helpers: (Pictures, Pictures), waker: Waker, (to, from): (mpsc::Sender<Msg>, mpsc::Receiver<Msg>), work: Option<mpsc::Sender<Ask>>, cache: PathBuf, began: std::time::Instant) -> Self {
+    pub fn new(theme: Theme, prefs: Prefs, helpers: (Pictures, Pictures), waker: Waker, (to, from): (mpsc::Sender<Msg>, mpsc::Receiver<Msg>), (work, lanes): (Option<mpsc::Sender<Ask>>, Option<Arc<Lanes>>), cache: PathBuf, began: std::time::Instant) -> Self {
         let ui = super::input::Ui::new(&prefs, began);
         Manager {
             tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helpers), theme, prefs, stock: Stock::new(nothing(), vec![]), blank: true, bare: true, busy: true, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false,
-            at: None, picked: HashMap::new(), chosen: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, ui, jobs: vec![], cache, to, from, waker, work, menus: Cell::new(0),
+            at: None, picked: HashMap::new(), chosen: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: None, cache, to, from, waker, work, menus: Cell::new(0),
         }
     }
     /// Once the window is there: looks whether the list is still what it should be, and goes on noticing what changes.
@@ -87,6 +93,9 @@ impl Manager {
     pub fn take(&mut self, m: Msg) {
         match m {
             Msg::News(News::Stock(s, there)) => self.turn_to(*s, !there),
+            Msg::News(News::Over) => self.settle_tasks(),
+            Msg::Job(id, n) => self.job_news(id, n),
+            Msg::Looked(l) => self.looked(l),
             Msg::News(News::Done) => { self.stale |= self.is_early(); self.busy = false; }
             Msg::Popular(r) => { self.asking = false; if let Ok(v) = r { self.liked = v; self.warm(); } }
             Msg::Picture(g) => self.pics.take(g),
@@ -136,7 +145,7 @@ impl Manager {
         let (sort, down) = self.prefs.sort(self.tab);
         self.items = if self.is_early() { vec![] } else if self.sought.is_empty() { self.stock.list(self.prefs.view, self.tab, sort, down, &self.hot) } else { self.stock.search(self.prefs.view, self.tab, &self.sought) };
         self.turns = self.turns.wrapping_add(1);
-        if !self.at.is_some_and(|a| self.items.contains(&a)) { self.at = self.items.first().copied(); }
+        if !self.at.is_some_and(|a| self.items.contains(&a)) { self.at = self.items.first().copied(); self.leaving = None; }
     }
     pub fn title(&self) -> &'static str {
         match self.tab { Tab::Has => "已安装", _ if self.is_searching() => "全部", Tab::Up => "更新", Tab::Hot => "热门", Tab::Get(0) => "全部", Tab::Get(c) => super::front::CATS.get(c as usize - 1).copied().unwrap_or("全部") }
@@ -155,7 +164,7 @@ impl Manager {
     pub fn is_old(&self, i: u32) -> bool { self.stock.updates().contains(&i) }
     /// Packages of the repositories are only updated all together.
     pub fn can_renew(&self, i: u32) -> bool { self.is_old(i) && self.stock.kind(i) != Kind::Repo }
-    pub fn can_mark(&self, i: u32) -> bool { !matches!(self.tab, Tab::Get(_) | Tab::Hot) || self.stock.has(i).is_none() && self.danger(i).is_none() }
+    pub fn can_mark(&self, i: u32) -> bool { !self.task(i).is_some_and(Task::is_on) && (!matches!(self.tab, Tab::Get(_) | Tab::Hot) || self.stock.has(i).is_none() && self.danger(i).is_none()) }
     pub fn source(&self, i: u32) -> &str { let f = self.stock.from(i); if self.stock.kind(i) == Kind::Repo { source(f) } else { f } }
     /// What there is to say about where it's from.
     pub fn about_source(&self, i: u32) -> &'static str {
@@ -188,7 +197,9 @@ impl Manager {
 
     pub fn go(&mut self, t: Tab) {
         self.tab = t;
-        (self.at, self.dialog, self.finding, self.stale, self.top) = (None, None, false, true, true);
+        self.forget_shown();
+        self.shut();
+        (self.at, self.finding, self.stale, self.top) = (None, false, true, true);
         self.chosen.clear();
         self.words = seek::field();
         if t == Tab::Hot { self.ui.tried = false; self.warm(); }
@@ -208,7 +219,8 @@ impl Manager {
         // The same program goes on being shown.
         self.at = self.now().map(|i| if v == View::Cards { self.stock.main(i) } else { i });
         self.prefs.view = v;
-        (self.dialog, self.stale) = (None, true);
+        self.shut();
+        self.stale = true;
         self.chosen.clear();
         self.ui.reveal = true;
         self.prefs.save();
@@ -216,14 +228,16 @@ impl Manager {
     /// The words have changed.
     pub fn typed(&mut self) {
         if !self.is_searching() && !self.words.text.is_empty() && self.words.preedit.is_empty() { self.words = seek::field(); }
-        (self.at, self.dialog, self.finding, self.stale, self.top) = (None, None, true, true, true);
+        self.forget_shown();
+        self.shut();
+        (self.at, self.finding, self.stale, self.top) = (None, true, true, true);
     }
     pub fn stop_finding(&mut self) {
         if self.is_searching() { (self.stale, self.top) = (true, true); }
         (self.words, self.finding) = (seek::field(), false);
     }
     pub fn mark(&mut self, i: u32) { if let Some(n) = self.chosen.iter().position(|c| *c == i) { self.chosen.remove(n); } else if self.can_mark(i) { self.chosen.push(i); } }
-    pub fn aim(&mut self, i: u32) { if self.at != Some(i) { self.at = Some(i); self.ui.side.to(0.0); self.ui.side.bar.turn(); } }
+    pub fn aim(&mut self, i: u32) { if self.at != Some(i) || self.loose.is_some() { self.forget_shown(); self.leaving = None; self.at = Some(i); self.ui.side.to(0.0); self.ui.side.bar.turn(); } }
 
     pub fn work(&mut self, j: Job) {
         // What asks for nothing, or for what must not be done like this, ends here.
@@ -234,7 +248,9 @@ impl Manager {
             Job::Renew(v) => only(v, &|i| self.is_old(i)).map(Job::Renew),
             Job::File(p) => Some(Job::File(p)),
         };
-        if let Some(j) = j { self.jobs = vec![j]; }
+        let Some(j) = j else { return };
+        #[cfg(test)] { self.jobs = vec![j.clone()]; }
+        self.start(j);
     }
     /// Of one program, what's safe to do right away.
     pub fn install(&mut self, i: u32) { if self.danger(i).is_none() { self.work(Job::Install(vec![i])); } }
@@ -266,7 +282,8 @@ impl Manager {
             Cmd::Open => if let Some(i) = self.now() { self.open(i); },
             Cmd::Renew => if let Some(i) = self.now() { self.work(Job::Renew(vec![i])); },
             Cmd::Get => if let Some(i) = self.now() { self.install(i); },
-            Cmd::Why => {}
+            // That's what the details say already.
+            Cmd::Why | Cmd::Look => {}
             Cmd::Mark => if let Some(i) = self.at { self.mark(i); },
             Cmd::Copy => if let Some(i) = self.now() { let n = self.stock.name(i).to_owned(); w.copy_text(&n); },
             Cmd::Site => if let Some(u) = self.now().and_then(|i| self.site(i)) { work::show(&u); },
@@ -277,7 +294,9 @@ impl Manager {
         }
     }
     fn sorted(&mut self) { (self.at, self.stale, self.top) = (None, true, true); self.prefs.save(); }
-    pub fn remove(&mut self) { if let Some(i) = self.now() { self.work(Job::Remove(vec![i])); } }
+    pub fn remove(&mut self) { if let Some(i) = self.now() { self.leave(i); } }
+    /// Closes whatever is asking something.
+    pub fn shut(&mut self) { self.dialog = None; self.leaving = None; self.none_gone(); }
     fn set_aur(&mut self, a: Aur) {
         if self.prefs.aur == a { return; }
         self.prefs.aur = a;
@@ -296,6 +315,8 @@ impl Manager {
     pub fn dropped(&mut self, p: PathBuf) {
         let w = self.waker.clone();
         self.file = Some(File::new(p, std::sync::Arc::new(move || w.wake())));
+        self.shut();
+        self.panel(false, None);
         self.dialog = Some(Dialog::File);
         self.menu = None;
         self.heard();
@@ -309,14 +330,17 @@ impl Manager {
         match [flat, true, false].iter().find_map(|k| self.stock.find(*k, &n).filter(|i| self.stock.has(*i).is_some())) { Some(i) => self.show(i), None => f.page = file::Page::Nothing }
     }
     /// Goes to this one, among all of them.
-    fn show(&mut self, i: u32) {
+    pub fn show(&mut self, i: u32) {
         self.go(Tab::Get(0));
-        let a = if self.prefs.view == View::Cards { self.stock.main(i) } else { i };
-        if a != i { self.picked.insert(a, i); }
-        (self.at, self.ui.reveal) = (Some(a), true);
+        self.pick(if self.prefs.view == View::Cards { self.stock.main(i) } else { i }, i);
+    }
+    /// Shows one that's in the list, as the package `i`.
+    pub fn pick(&mut self, a: u32, i: u32) {
+        if a != i { self.picked.insert(a, i); } else { self.picked.remove(&a); }
+        (self.at, self.loose, self.ui.reveal) = (Some(a), None, true);
     }
     /// The one in the lists that was found for the file.
-    pub fn found(&self) -> Option<u32> { match &self.file.as_ref()?.page { file::Page::Match(o) => self.stock.find(o.flat.is_some(), &o.name), _ => None } }
+    pub fn found(&self) -> Option<u32> { match &self.file.as_ref()?.page { file::Page::Match(o) => self.stock.find(o.flat.is_some(), &o.name), file::Page::Flat(Some(o)) => self.stock.find(true, &o.name), _ => None } }
     /// What the dialog about a file offers.
     pub fn take_file(&mut self) {
         if !self.file.as_ref().is_some_and(File::ready) { return; }
@@ -325,6 +349,7 @@ impl Manager {
         let found = self.found();
         if let Some(i) = found { self.show(i); }
         // One that's there, but not whole, is installed like the file itself.
+        // A package file is the one that was chosen, whatever else is called like it.
         match (found, f) { (Some(i), Some((_, false))) => self.work(Job::Install(vec![i])), (_, Some((p, _))) => self.work(Job::File(p)), _ => {} }
     }
     /// Where the recipe of a package can be read.
@@ -338,11 +363,13 @@ pub fn size(k: u32) -> String { let v = f64::from(k); if k < 1 << 10 { format!("
 fn day(t: i64) -> String { let s = bowu_core::local(std::time::UNIX_EPOCH + Duration::from_secs(t.max(0) as u64), " ", false); s.split(' ').next().unwrap_or_default().into() }
 
 /// What's needed before there's a window: the settings, the list of last time on its way, and somebody to draw icons.
-pub struct Start { pub prefs: Prefs, pub to: mpsc::Sender<Msg>, pub from: mpsc::Receiver<Msg>, pub work: mpsc::Sender<Ask>, pub cache: PathBuf }
-pub fn start(wake: impl Fn() + Send + Clone + 'static) -> Start {
+pub struct Start { pub prefs: Prefs, pub to: mpsc::Sender<Msg>, pub from: mpsc::Receiver<Msg>, pub work: mpsc::Sender<Ask>, pub lanes: Arc<Lanes>, pub cache: PathBuf }
+pub fn start(wake: impl Fn() + Send + Sync + Clone + 'static) -> Start {
     let (prefs, cache, (to, from)) = (Prefs::load(), gather::cache(), mpsc::channel());
+    let (t, w) = (Mutex::new(to.clone()), wake.clone());
+    let lanes = Lanes::new(move |id, n| { if let Ok(t) = t.lock() { t.send(Msg::Job(id, n)).ok(); } w(); });
     let t = to.clone();
     let work = work::start(cache.clone(), prefs.aur, move |n| { t.send(Msg::News(n)).ok(); wake(); });
     work.send(Ask::Open).ok();
-    Start { prefs, to, from, work, cache }
+    Start { prefs, to, from, work, lanes, cache }
 }

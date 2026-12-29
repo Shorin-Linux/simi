@@ -19,7 +19,7 @@ use super::tone::Tone;
 use crate::look::a;
 
 pub type El = el::El<Act>;
-type Rect = [f32; 4];
+pub type Rect = [f32; 4];
 
 /// The window as it opens first, and how small it can be.
 pub const SIZE: (f32, f32) = (1100.0, 680.0);
@@ -27,8 +27,8 @@ pub const LEAST: (f32, f32) = (400.0, 480.0);
 /// Text, small text and headings, and how high a line of text is.
 const TEXT: f32 = 14.0;
 const SMALL: f32 = 12.0;
-const HEAD: f32 = 16.0;
-const LINE: f32 = 21.0;
+pub const HEAD: f32 = 16.0;
+pub const LINE: f32 = 21.0;
 const TOP: f32 = 54.0;
 /// Up to this wide the sidebar is a row at the top, and the details are below.
 const LOW: f32 = 860.0;
@@ -101,12 +101,12 @@ impl Room {
 /// How wide a text is.
 fn wide(p: &mut Painter, k: f32, t: &str, size: f32, bold: bool) -> f32 { p.line(t, Style { size: (size * k * 64.0) as i32, bold, mono: false }).width / k }
 
-fn t(s: impl Into<String>, c: Color) -> El { text(s, TEXT, c) }
-fn small(s: impl Into<String>, c: Color) -> El { text(s, SMALL, c) }
-fn sign(s: &Manager, g: Sign, size: f32, c: Color) -> El { picture(Some(s.pics.sign(g, size, 0.0)), size, c) }
+pub fn t(s: impl Into<String>, c: Color) -> El { text(s, TEXT, c) }
+pub fn small(s: impl Into<String>, c: Color) -> El { text(s, SMALL, c) }
+pub fn sign(s: &Manager, g: Sign, size: f32, c: Color) -> El { picture(Some(s.pics.sign(g, size, 0.0)), size, c) }
 
 /// The icon of a package. While it's on its way there's nothing, and the cube only where there's none.
-fn face(s: &Manager, l: &Tone, i: u32, size: f32, line: f32) -> El {
+pub fn face(s: &Manager, l: &Tone, i: u32, size: f32, line: f32) -> El {
     match s.pics.of(&s.stock, i, size) {
         Icon::Here(p) => picture(Some(p), size, [255; 4]),
         Icon::Coming => el().size(size, size),
@@ -116,8 +116,8 @@ fn face(s: &Manager, l: &Tone, i: u32, size: f32, line: f32) -> El {
 
 /// How a button looks: 安装 and the like, 卸载, everything else, and those on cards.
 #[derive(Clone, Copy, PartialEq)]
-enum Kindly { Main, Red, Plain, /** On a card, in the accent's colour. */ Card, /** On a card, and quiet. */ Quiet }
-fn button(s: &Manager, l: &Tone, key: &str, label: &str, how: Kindly, act: Act) -> El {
+pub enum Kindly { Main, Red, Plain, /** On a card, in the accent's colour. */ Card, /** On a card, and quiet. */ Quiet }
+pub fn button(s: &Manager, l: &Tone, key: &str, label: &str, how: Kindly, act: Act) -> El {
     let hot = s.ui.is_hot(key);
     let on = matches!(how, Kindly::Card | Kindly::Quiet);
     let (back, ink) = match how {
@@ -131,7 +131,7 @@ fn button(s: &Manager, l: &Tone, key: &str, label: &str, how: Kindly, act: Act) 
     if how == Kindly::Main { e.hover([255, 255, 255, 18]) } else { e }
 }
 /// One of those in the bar: only a sign, or a sign and a number.
-fn flat(s: &Manager, l: &Tone, key: &str, label: &str, g: Sign, n: Option<usize>, on: bool, act: Act) -> El {
+pub fn flat(s: &Manager, l: &Tone, key: &str, label: &str, g: Sign, n: Option<usize>, on: bool, act: Act) -> El {
     let c = if n.is_some() { l.accent } else { l.ink };
     let e = row().key(key).label(label).hint(label).h(34.0).px(8.0).gap(6.0).radius(10.0).center().fill(if on { l.pick } else { [0; 4] }).on_press(act).child(sign(s, g, 18.0, c)).children(n.map(|n| t(n.to_string(), c).bold()));
     if on { e } else { e.hover(l.hover) }
@@ -156,7 +156,10 @@ pub fn view(s: &Manager, p: &mut Painter, k: f32, (w, h): (f32, f32), room: &Roo
     }
     let f = &s.ui.fades;
     if let Some(d) = s.dialog { e = e.child(dialog(s, l, d, (w, h)).shown(f.0.shown())); }
-    e.children(f.0.old())
+    e = e.children(f.0.old());
+    // It's there at once, and only takes a moment to go.
+    if s.panel { e = e.child(super::pages::panel(s, l, (w, h))); }
+    e.children(f.2.old())
 }
 
 fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
@@ -184,6 +187,7 @@ fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
     let n = s.stock.updates().len();
     let on = s.tab == Tab::Up && !s.is_searching();
     if on && n > 0 { v = v.child(button(s, l, "all", "全部更新", Kindly::Plain, Act::All)).child(el().w(2.0)); }
+    v = v.children(super::pages::switch(s, l));
     if n > 0 { v = v.child(flat(s, l, "ups", &format!("{n} 个更新"), Sign::Ups, Some(n), on, Act::Ups)); }
     v.child(look_of(s, l))
 }
@@ -212,7 +216,7 @@ fn nav(s: &Manager, l: &Tone, room: &Room) -> El {
 }
 
 /// The bar of something that scrolls, at its right edge.
-fn scroll_bar(l: &Tone, st: Strip, r: Rect, s: &Manager) -> El {
+pub fn scroll_bar(l: &Tone, st: Strip, r: Rect, s: &Manager) -> El {
     let sc = s.ui.strip(st);
     let Some((y, h)) = sc.handle() else { return el().size(0.0, 0.0).pin(Some(0.0), Some(0.0), None, None) };
     let e = el().key(st.key()).pin(Some(r[0] + r[2] - 10.0), Some(r[1]), None, None).size(10.0, r[3]).on_press(Act::Bar(st));
@@ -252,7 +256,7 @@ fn none(s: &Manager, l: &Tone) -> Vec<El> {
     match s.tab { Tab::Up => say("软件已是最新"), Tab::Hot if s.asking => wait("正在获取热门软件"), Tab::Hot => say("无法获取热门软件"), _ => say("没有软件") }
 }
 /// Something goes on, nobody knows for how long.
-fn turning(s: &Manager, l: &Tone) -> El { let (ring, arc) = s.ui.turning(&s.pics); el().size(14.0, 14.0).child(picture(Some(ring), 14.0, l.full).pin(Some(0.0), Some(0.0), None, None)).child(picture(Some(arc), 14.0, l.accent).pin(Some(0.0), Some(0.0), None, None)) }
+pub fn turning(s: &Manager, l: &Tone) -> El { let (ring, arc) = s.ui.turning(&s.pics); el().size(14.0, 14.0).child(picture(Some(ring), 14.0, l.full).pin(Some(0.0), Some(0.0), None, None)).child(picture(Some(arc), 14.0, l.accent).pin(Some(0.0), Some(0.0), None, None)) }
 
 fn card(s: &Manager, l: &Tone, i: u32) -> El {
     let c = s.source_of(i);
@@ -260,9 +264,12 @@ fn card(s: &Manager, l: &Tone, i: u32) -> El {
     let (has, bad, step) = (s.stock.has(c), s.danger(c), s.step(c));
     let (say, ink) = match (bad, &step) { (Some(n), _) => (format!("危险等级 {n}"), l.red), (None, Some(v)) => (v.clone(), l.mute), _ => (s.value(c).unwrap_or_else(|| s.stock.about(c).into()), l.mute) };
     let title = s.stock.title(c);
-    let b = if bad.is_some() { None } else if step.is_some() { s.can_renew(c).then_some(("更新", Kindly::Card, Act::Renew(c))) } else if has.is_none() { Some(("安装", Kindly::Card, Act::Get(c))) } else { has.and_then(|o| o.entry.as_ref()).map(|_| ("打开", Kindly::Quiet, Act::Open(c))) };
+    let job = s.task(c);
+    let (say, ink) = match job { Some(t) => (t.phase(true), if t.is_on() { l.mute } else { l.red }), None => (say, ink) };
+    let on = job.filter(|t| t.is_on());
+    let b = if on.is_some() || bad.is_some() { None } else if step.is_some() { s.can_renew(c).then_some(("更新", Kindly::Card, Act::Renew(c))) } else if has.is_none() { Some(("安装", Kindly::Card, Act::Get(c))) } else { has.and_then(|o| o.entry.as_ref()).map(|_| ("打开", Kindly::Quiet, Act::Open(c))) };
     let e = row().key(&*key).label(title).pl(12.0).pr(10.0).gap(12.0).center_y().radius(12.0).fill(if s.at == Some(i) { l.pick } else { l.card }).on_press(Act::Item(i))
-        .child(face(s, l, c, 40.0, 1.1))
+        .child(on.map_or_else(|| face(s, l, c, 40.0, 1.1), |t| super::pages::busy(s, l, Some(c), 40.0, 1.1, 5.0, t.part)))
         .child(col().grow(1.0).gap(1.0).child(t(title, l.ink).bold().line(20.0).cut(Cut::End)).child(small(say, ink).line(18.0).cut(Cut::End)))
         .children(b.map(|(n, how, act)| button(s, l, &own, n, how, act)));
     // It's still under the pointer when that is on its button.
@@ -274,6 +281,8 @@ fn line(s: &Manager, p: &mut Painter, k: f32, l: &Tone, i: u32, low: bool, from:
     let (name, has, on) = (s.stock.plain(i), s.stock.has(i).is_some(), s.chosen.contains(&i));
     let hue = match s.stock.kind(i) { Kind::Repo => l.repo, Kind::Aur => l.aur, Kind::Flat => l.flat };
     let (say, ink) = if let Some(n) = s.danger(i) { (format!("危险等级 {n}"), l.red) } else if let Some(v) = s.step(i).or_else(|| s.value(i)) { (v, l.mute) } else if s.is_unseen(i) && !has { ("未审查".into(), l.amber) } else { (s.stock.version(i).into(), l.mute) };
+    let job = s.task(i);
+    let (say, ink) = match job { Some(t) => (t.phase(true), if t.is_on() { l.mute } else { l.red }), None => (say, ink) };
     let gap = if low { 8.0 } else { 10.0 };
     let most: f32 = if low { 92.0 } else { 190.0 };
     let end = wide(p, k, &say, SMALL, false).ceil().min(most);
@@ -291,7 +300,7 @@ fn line(s: &Manager, p: &mut Painter, k: f32, l: &Tone, i: u32, low: bool, from:
     let e = row().key(&*key).label(name).pl(8.0).pr(12.0).gap(gap).center_y().radius(10.0).on_press(Act::Item(i))
         .child(mark)
         .child(small(s.stock.from(i), hue).cut(Cut::End).w(from))
-        .child(face(s, l, i, 22.0, 1.5))
+        .child(job.filter(|t| t.is_on()).map_or_else(|| face(s, l, i, 22.0, 1.5), |t| super::pages::busy(s, l, Some(i), 22.0, 1.5, super::pages::NEAR, t.part)))
         .child(row().grow(1.0).scroll(0.0).center_y().child(words).children(ticked.then(|| small("✔", l.green).pl(7.0))))
         .child(small(say, ink).cut(Cut::End).w(end));
     if s.at == Some(i) { e.fill(l.pick) } else if s.ui.is_hot(&key) || s.ui.is_hot(&own) { e.fill(l.hover) } else { e }
@@ -335,7 +344,7 @@ pub fn bar(s: &Manager, p: &mut Painter, k: f32, l: &Tone, room: &Room) -> Optio
 }
 
 /// Lines of what there is to know, each with a name.
-fn facts(l: &Tone, v: Vec<(&'static str, El)>) -> El {
+pub fn facts(l: &Tone, v: Vec<(&'static str, El)>) -> El {
     col().w_full().px(12.0).py(2.0).radius(10.0).fill(l.fill).children(v.into_iter().enumerate().map(|(n, (name, e))| {
         // A button in it is as high as the line, and one line of text is in the middle of that.
         let one = row().w_full().pt(6.5).pb(8.5).gap(14.0).child(t(name, l.mute).line(LINE)).child(e);
@@ -343,11 +352,12 @@ fn facts(l: &Tone, v: Vec<(&'static str, El)>) -> El {
     }))
 }
 /// What's said there, in as many lines as it takes.
-fn said(x: impl Into<String>, c: Color) -> El { t(x, c).line(LINE).cut(Cut::Wrap(12)).text_end().grow(1.0) }
+pub fn said(x: impl Into<String>, c: Color) -> El { t(x, c).line(LINE).cut(Cut::Wrap(12)).text_end().grow(1.0) }
 /// A button there, which doesn't make the line any higher, and is this far out so that what's on it ends where texts do.
 fn inline(e: El, high: f32, out: f32) -> El { el().grow(1.0).h(LINE).child(e.pin(None, Some((LINE - high) / 2.0), Some(-out), None)) }
 
 fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
+    if let Some(e) = super::pages::page(s, p, k, l, r) { return e; }
     let e = col().key("side").label("介绍").padding(16.0).gap(14.0).radius(14.0).fill(l.card).scroll(s.ui.side.at).on_press(Act::Nothing);
     let (Some(at), Some(i)) = (s.at, s.now()) else { return el().key("side") };
     let (k_, list) = (&s.stock, s.prefs.view == View::List);
@@ -410,6 +420,7 @@ fn dialog(s: &Manager, l: &Tone, d: Dialog, size: (f32, f32)) -> El {
             }))).child(ends(s, l, vec![("close", "关闭", Kindly::Plain, Act::Close)]))
         }
         Dialog::File => file(s, l, c),
+        Dialog::Many => super::pages::many(s, l, size.1, c),
     };
     over(size, "over", c)
 }
@@ -443,7 +454,7 @@ fn file(s: &Manager, l: &Tone, c: El) -> El {
     }
 }
 /// The buttons of a dialog, at its right.
-fn ends(s: &Manager, l: &Tone, v: Vec<(&str, &str, Kindly, Act)>) -> El {
+pub fn ends(s: &Manager, l: &Tone, v: Vec<(&str, &str, Kindly, Act)>) -> El {
     row().w_full().pt(4.0).gap(8.0).child(el().grow(1.0)).children(v.into_iter().map(|(key, n, how, act)| button(s, l, key, n, how, act).h(36.0).radius(10.0).w(84f32.max(n.chars().count() as f32 * TEXT + 32.0))))
 }
 /// Over all of it, on the window's own background, while a file is held over it.

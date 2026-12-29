@@ -1,0 +1,151 @@
+//! What there's to see of the jobs: how far one is, what's asked before it, why it failed, and the list of all of them.
+
+use bowu_ui::el::{Cut, col, el, picture, row, text};
+use bowu_ui::paint::Painter;
+use bowu_ui::widgets;
+
+use super::pics::Icon;
+use super::signs::Sign;
+use super::state::{self, Act, Manager, Strip};
+use super::tasks::{At, Found, Task, What};
+use super::tone::Tone;
+use super::view::{El, HEAD, Kindly, LINE, Rect, button, ends, face, facts, flat, said, scroll_bar, sign, small, t, turning};
+use crate::view::join;
+
+/// How wide the line around the icon is, and how much smaller that is meanwhile.
+const RING: f32 = 3.5;
+const BUSY: f32 = 0.72;
+/// How far the ring is outside of the icon, and in a line of the list.
+const OUT: f32 = 5.0;
+pub const NEAR: f32 = 3.0;
+/// The icon in the middle, and what's above it.
+const LARGE: (f32, f32) = (84.0, 20.0);
+/// The last lines of the log: how high all and one of them are, and how many fit.
+const LOG: (f32, f32, usize) = (76.0, 19.8, 3);
+/// The list of jobs: how wide it is, how far from the top and from the right, how high one is, what's around them, and what's left free below it.
+const PANEL: (f32, f32, f32) = (340.0, 50.0, 10.0);
+const ONE: f32 = 54.0;
+const PAD: f32 = 6.0;
+const FREE: f32 = 66.0;
+/// So many of those that go along are named at first.
+const FEW: usize = 4;
+/// What a dialog has besides a text that may be long.
+const REST: f32 = 200.0;
+
+/// The icon with the ring around it, `part` of that filled. `i` is none for what's in no list.
+pub fn busy(s: &Manager, l: &Tone, i: Option<u32>, size: f32, line: f32, out: f32, part: f32) -> El {
+    let (small, r) = (size * BUSY, size + out * 2.0);
+    // Until it's there in the new size it's the other one, only smaller.
+    let own = match i { Some(i) if matches!(s.pics.of(&s.stock, i, small), Icon::Coming) && let Icon::Here(p) = s.pics.of(&s.stock, i, size) => picture(Some(p), small, [255; 4]), Some(i) => face(s, l, i, small, line), None => cube(s, l, small, line) };
+    row().size(size, size).center().child(own).child(picture(Some(s.ui.ring(&s.pics, r, RING, part, l.accent, l.full)), r, [255; 4]).pin(Some(-out), Some(-out), None, None))
+}
+fn cube(s: &Manager, l: &Tone, size: f32, line: f32) -> El { row().size(size, size).center().child(picture(Some(s.pics.sign(Sign::Cube, size * 0.8, line)), size * 0.8, l.mute)) }
+/// The icon of what a job is for.
+fn icon(s: &Manager, l: &Tone, t: &Task, size: f32) -> El {
+    let i = s.stock.find(t.name.0, &t.name.1);
+    if t.is_on() { busy(s, l, i, size, 1.1, OUT, t.part) } else { i.map_or_else(|| cube(s, l, size, 1.1), |i| face(s, l, i, size, 1.1)) }
+}
+
+/// What the details show instead of the program, if there's something.
+pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<El> {
+    let e = col().key("side").label("介绍").padding(16.0).gap(14.0).radius(14.0).fill(l.card).scroll(s.ui.side.at).on_press(Act::Nothing);
+    // The buttons are at the bottom, or below everything if there's more than fits.
+    let mut done = |e: El, act: Vec<El>| { let room = r[3] - e.high(p, k, r[2]) - 14.0 - 38.0; e.child(col().w_full().child(el().h(room.max(4.0))).child(row().w_full().h(38.0).gap(8.0).children(act))) };
+    let one = |key: &str, n: &str, how: Kindly, act: Act| button(s, l, key, n, how, act).grow(1.0);
+    if let Some(t) = s.shown_task() {
+        return Some(match &t.at {
+            At::Ask(go) => {
+                let i = s.stock.find(t.name.0, &t.name.1);
+                let old = go.iter().map(|g| format!("{} {}", g.name, g.version)).collect::<Vec<_>>().join("\n");
+                let e = e.child(head(i.map_or_else(|| cube(s, l, 56.0, 1.1), |i| face(s, l, i, 56.0, 1.1)), l, format!("{}？", join("安装", &t.title)), String::new())).child(facts(l, vec![("替换", said(old, l.ink))]));
+                done(e, vec![one("no", "取消", Kindly::Plain, Act::Stop(t.id)), one("yes", "安装", Kindly::Main, Act::Agree(t.id))])
+            }
+            At::Failed(w) => done(middle(s, l, e, t, join(&t.title, t.what.failed()), crate::view::why(w)), [t.log_file().map(|_| one("log", "查看日志", Kindly::Plain, Act::Log(t.id))), Some(one("again", "重试", Kindly::Main, Act::Again(t.id)))].into_iter().flatten().collect()),
+            _ => done(middle(s, l, e, t, if t.has_begun() { join(t.what.doing(), &t.title) } else { t.title.clone() }, t.phase(false)), if can_stop(t) { vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))] } else { vec![] }),
+        });
+    }
+    let v = s.leaving.as_ref()?;
+    let i = s.stock.find(v.name.0, &v.name.1)?;
+    let along = v.found.as_ref().map_or(vec![], |f| f.along(&v.name.1));
+    let all = std::iter::once(i).chain(along.iter().filter_map(|n| s.stock.find(false, n))).map(|i| u64::from(s.stock.size(i))).sum::<u64>();
+    let cant = v.found.as_ref().is_some_and(|f| f.plan.is_err());
+    let mut e = e.child(head(face(s, l, i, 56.0, 1.1), l, if cant { join("无法卸载", s.stock.title(i)) } else { format!("{}？", join("卸载", s.stock.title(i))) }, if all > 0 && !cant { join("释放", &state::size(all.min(u64::from(u32::MAX)) as u32)) } else { String::new() }));
+    let no = |n| one("no", n, Kindly::Plain, Act::Stay);
+    Some(match &v.found {
+        None => done(e.child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在查找残留文件", l.mute).line(LINE))), vec![no("取消"), one("gone", "卸载", Kindly::Red, Act::Nothing)]),
+        Some(Found { plan: Err(w), .. }) => done(e.child(t(crate::view::why(w), l.ink).line(LINE).cut(Cut::Wrap(12)).w_full()), vec![no("关闭")]),
+        Some(Found { left, .. }) => {
+            if !along.is_empty() {
+                // Often it's a lot, and what's asked below is to be seen as well.
+                let (rest, hot) = (along.len().saturating_sub(FEW), s.ui.is_hot("all"));
+                let some = if v.all || rest <= 1 { &along[..] } else { &along[..FEW] };
+                let more = (rest > 1).then(|| row().w_full().child(el().grow(1.0)).child(row().key("all").h(26.0).px(8.0).radius(7.0).center_y().fill(if hot { l.hover } else { [0; 4] }).on_press(Act::Whole).child(small(if v.all { "收起".into() } else { format!("还有 {rest} 个") }, if hot { l.ink } else { l.mute })).pin(None, Some(0.0), Some(-8.0), None)).h(LINE));
+                e = e.child(facts(l, vec![("一同卸载", col().grow(1.0).child(names(some, 99, l)).children(more))]));
+            }
+            if !left.is_empty() {
+                let home = bowu_core::home();
+                e = e.child(t("同时将残留文件移入回收站", l.ink).line(LINE)).child(col().w_full().px(12.0).py(2.0).radius(10.0).fill(l.fill).children(left.iter().enumerate().map(|(n, (f, on))| {
+                    let name = super::left::shown(&home, &f.path);
+                    let tick = on.then(|| s.pics.sign(Sign::Tick, 12.0, 3.4));
+                    let mark = if *on { row().size(16.0, 16.0).radius(5.0).center().fill(l.accent).child(picture(tick, 12.0, l.on)) } else { widgets::check(None, 16.0, l.accent, l.full, l.on).radius(5.0) };
+                    let one = row().key(format!("left-{n}")).label(&*name).w_full().py(7.5).gap(14.0).center_y().on_press(Act::Tick(n)).child(mark).child(t(name, l.ink).line(LINE).cut(Cut::Wrap(6)).grow(1.0)).child(small(bowu_core::human_size(f.size), l.mute));
+                    if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) }
+                })));
+            }
+            done(e, vec![no("取消"), one("gone", "卸载", Kindly::Red, Act::Gone)])
+        }
+    })
+}
+/// Names of packages beside each other. Lines end between them.
+fn names(v: &[String], most: usize, l: &Tone) -> El { t(v.join(" "), l.ink).line(LINE).cut(Cut::Wrap(most)).text_end().w_full() }
+fn head(icon: El, l: &Tone, title: String, sub: String) -> El {
+    row().w_full().gap(14.0).center_y().child(icon).child(col().grow(1.0).child(text(title, HEAD, l.ink).bold().line(21.6).cut(Cut::Wrap(4)).w_full()).children((!sub.is_empty()).then(|| small(sub, l.mute).line(LINE))))
+}
+/// The icon, what's going on with it, and the last lines of the log.
+fn middle(s: &Manager, l: &Tone, e: El, t: &Task, title: String, say: String) -> El {
+    let from = t.lines.len().saturating_sub(LOG.2);
+    let last = t.lines.len().max(1) - 1;
+    let log = col().w_full().h(LOG.0).px(12.0).py(8.0).radius(10.0).fill(l.fill).child(el().grow(1.0)).children(t.lines.iter().enumerate().skip(from).map(|(n, x)| text(&**x, 12.0, if n == last { l.ink } else { crate::look::a(l.ink, f32::from(l.ink[3]) / 255.0 * 0.6) }).mono().line(LOG.1).cut(Cut::End).w_full()));
+    e.child(col().w_full().pt(LARGE.1).center_x().child(icon(s, l, t, LARGE.0)))
+        .child(col().w_full().child(text(title, HEAD, l.ink).bold().line(21.6).cut(Cut::Wrap(4)).text_center().w_full()).children((!say.is_empty()).then(|| small(say, l.mute).line(LINE).cut(Cut::Wrap(6)).text_center().w_full())))
+        .children((!t.lines.is_empty()).then_some(log))
+}
+/// There's a button for it, which there never is while something is being removed.
+fn can_stop(t: &Task) -> bool { t.is_on() && t.free && (t.what == What::Install || !t.has_begun()) }
+
+/// What opens the list of jobs.
+pub fn switch(s: &Manager, l: &Tone) -> Option<El> {
+    if s.tasks.is_empty() && s.over.is_empty() { return None; }
+    let n = s.at_work();
+    let say = if n > 0 { format!("{n} 个任务正在进行") } else if s.tasks.is_empty() { "任务已完成".into() } else { "任务失败".into() };
+    let c = l.accent;
+    let e = row().key("jobs").label(&*say).hint(&*say).h(34.0).px(8.0).gap(6.0).radius(10.0).center().fill(if s.panel { l.pick } else { [0; 4] }).on_press(Act::Tasks).child(sign(s, Sign::Get, 18.0, c)).children((n > 0).then(|| t(n.to_string(), c).bold()));
+    Some(if s.panel { e } else { e.hover(l.hover) })
+}
+/// How high the list of jobs is: all of it, and what's seen of it.
+pub fn panel_high(s: &Manager, h: f32) -> (f32, f32) { let all = (s.tasks.len() + s.over.len()) as f32 * ONE; (all, all.min(h - FREE - PAD * 2.0)) }
+pub fn panel(s: &Manager, l: &Tone, (w, h): (f32, f32)) -> El {
+    let (wide, high) = (PANEL.0.min(w - PANEL.2 * 2.0), panel_high(s, h).1);
+    let line = |key: String, icon: El, one: String, two: String, red: bool, act: Act, stop: Option<u64>| {
+        let label = one.clone();
+        let hot = s.ui.is_hot(&key) || stop.is_some_and(|i| s.ui.is_hot(&format!("stop-{i}")));
+        row().key(key).label(label).h(ONE).w_full().pl(12.0).pr(6.0).gap(14.0).center_y().radius(10.0).fill(if hot { l.hover } else { [0; 4] }).on_press(act).child(icon)
+            .child(col().grow(1.0).child(t(one, l.ink).line(LINE).cut(Cut::End).w_full()).children((!two.is_empty()).then(|| small(two, if red { l.red } else { l.mute }).line(18.0).cut(Cut::End).w_full())))
+            .children(stop.map(|i| flat(s, l, &format!("stop-{i}"), "取消", Sign::Close, None, false, Act::Stop(i))))
+    };
+    let on = s.tasks.iter().map(|t| {
+        let (one, two) = if let At::Failed(w) = &t.at { (join(&t.title, t.what.failed()), crate::view::why(w)) } else { (if t.has_begun() { join(t.what.doing(), &t.title) } else { t.title.clone() }, t.phase(false)) };
+        line(format!("task-{}", t.id), icon(s, l, t, 32.0), one, two, !t.is_on(), Act::Task(t.id), can_stop(t).then_some(t.id))
+    });
+    let old = s.over.iter().enumerate().map(|(n, o)| line(format!("over-{n}"), s.stock.find(o.name.0, &o.name.1).map_or_else(|| cube(s, l, 32.0, 1.1), |i| face(s, l, i, 32.0, 1.1)), o.title.clone(), o.say.clone(), false, Act::Over(n), None));
+    let at = s.ui.tasks.at;
+    col().key("tasks").label("任务").pin(None, Some(PANEL.1), Some(PANEL.2), None).size(wide, high + PAD * 2.0).padding(PAD).radius(16.0).fill(l.top).border(l.edge).shadow(28.0).on_press(Act::Nothing)
+        .child(col().w_full().h(high).scroll(at).children(on).children(old))
+        .child(scroll_bar(l, Strip::Tasks, [0.0, PAD, wide, high], s))
+}
+
+/// Several are to go, and take others along.
+pub fn many(s: &Manager, l: &Tone, h: f32, c: El) -> El {
+    let Some(m) = &s.many else { return c };
+    c.child(text(format!("卸载 {} 个软件？", m.count()), HEAD, l.ink).bold().line(21.6)).child(facts(l, vec![("一同卸载", names(&m.along, (((h - REST) / LINE) as usize).max(3), l).grow(1.0))])).child(ends(s, l, vec![("close", "取消", Kindly::Plain, Act::Close), ("gone", "卸载", Kindly::Red, Act::AllGone)]))
+}

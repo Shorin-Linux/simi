@@ -291,6 +291,13 @@ fn plan(r: &Ref, remote: Remote) -> Result<Take, No> {
 pub fn instead(id: &str, title: &str) -> Option<Answer> {
     match look(&Ref { id: id.into(), branch: "stable".into() }, Some(title.into()), |_| {}) { Ok(o) => Some(Answer::Offer(Box::new(o))), Err(No::Offline) => Some(Answer::Offline), Err(No::Server) => Some(Answer::Server), Err(No::Without | No::Gone | No::Old | No::Renamed) => None }
 }
+/// What installing this one takes, for the list of all software.
+pub fn take(id: &str) -> Result<Take, Why> {
+    let there = flathub();
+    let say = |s: &str| Err(Why::Say(s.into()));
+    if there.is_empty() { return say(if is_there() { "未启用 Flathub" } else { "未安装 Flatpak" }); }
+    first(&Ref { id: id.into(), branch: "stable".into() }, there).or_else(|n| match n { No::Without | No::Gone => say("Flathub 上没有此软件"), No::Old => say("此软件已停止维护"), No::Renamed => say("此软件已更名"), No::Offline => Err(Why::Pacman(Trouble::Offline)), No::Server => Err(Why::Pacman(Trouble::Server)) })
+}
 /// For a .flatpakref, or why it's of no use.
 pub fn open(r: &Ref, early: impl FnOnce(Meta) + Send + 'static) -> Result<Answer, &'static str> {
     // It may be here in another way.
@@ -382,12 +389,12 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
     // It waits until it may, and it's this one that may then. That's over after some minutes, and it only has the password asked for again if it could ask itself, which takes a terminal.
     let (mut to_it, its) = terminal().ok_or(Some(Why::Flat))?;
     let mut c = {
-        let mut c = Command::new("/bin/sh");
-        c.args(["-c", "read -r _ && exec \"$@\"", "sh"]).arg(program("flatpak")).args(["install", side(t.remote.user), "--no-auto-pin", &t.remote.name, &t.what]).args(&t.runs).env("FLATPAK_FANCY_OUTPUT", "0");
+        let mut c = waiting();
+        c.args(["install", side(t.remote.user), "--no-auto-pin", &t.remote.name, &t.what]).args(&t.runs);
         bowu_core::process::die_with_us(speak(&mut c).stdin(its.try_clone().map_err(|_| Some(Why::Flat))?).stdout(its).stderr(Stdio::piped()));
         c.spawn().map_err(|_| Some(Why::Flat))?
     };
-    if !t.remote.user && let Err(w) = allow(c.id(), stop, log) { c.kill().ok(); c.wait().ok(); return Err(w); }
+    if !t.remote.user && let Err(w) = allow("app-install", c.id(), stop, log) { c.kill().ok(); c.wait().ok(); return Err(w); }
     to_it.write_all(b"\n").ok();
     let (to, from) = mpsc::channel::<(String, bool, bool)>();
     // Each line, and what there is of one that hasn't ended. The answer to a question isn't there to see, and the next line goes on behind that.
@@ -460,10 +467,34 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
     if stop.is_on() || refused { return Err(None); }
     Err(Some(trouble(&err).filter(|_| !odd).map_or(Why::Flat, Why::Pacman)))
 }
-/// Asks for the password, if it takes one to install for all users. Flatpak itself never does if it's not to ask anything else either.
-fn allow(id: u32, stop: &Stop, log: &dyn Fn(&str, bool)) -> Result<(), Option<Why>> {
+/// flatpak, but only once it's told to go on, so that it may be allowed something before.
+fn waiting() -> Command { let mut c = Command::new("/bin/sh"); c.args(["-c", "read -r _ && exec \"$@\"", "sh"]).arg(program("flatpak")).env("FLATPAK_FANCY_OUTPUT", "0"); c }
+/// Removes a program, for this user or for all. What it ran on stays, as others may need it, and so does what it has written.
+pub fn remove(id: &str, user: bool, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync), tell: &(dyn Fn(News) + Sync)) -> Result<(), Option<Why>> {
+    let _one = alone().ok_or(Some(Why::Pacman(Trouble::Locked)))?;
+    tell(News::Begun);
+    let own = |v: Vec<String>| v.into_iter().filter(|r| r.split('/').next() == Some(id)).map(|r| format!("app/{r}")).collect::<Vec<_>>();
+    let all = own(refs(user).ok_or(Some(Why::Flat))?);
+    // Somebody else was quicker.
+    if all.is_empty() || !is_id(id) { return Ok(()); }
+    let mut c = waiting();
+    bowu_core::process::die_with_us(speak(c.args(["uninstall", side(user), "-y", "--noninteractive"]).args(&all)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()));
+    let mut c = c.spawn().map_err(|_| Some(Why::Flat))?;
+    if !user && let Err(w) = allow("app-uninstall", c.id(), stop, log) { c.kill().ok(); c.wait().ok(); return Err(w); }
+    if stop.is_on() { c.kill().ok(); c.wait().ok(); return Err(None); }
+    tell(News::Now(Doing::Install, 0.3, false));
+    c.stdin.take().unwrap().write_all(b"\n").ok();
+    let mut err = c.stderr.take().unwrap();
+    let e = std::thread::spawn(move || { let mut s = vec![]; err.read_to_end(&mut s).ok(); String::from_utf8_lossy(&s).into_owned() });
+    for l in std::io::BufRead::split(std::io::BufReader::new(c.stdout.take().unwrap()), b'\n').map_while(Result::ok) { let l = formats::clean(&crate::tongue::bare(&String::from_utf8_lossy(&l))); if !l.trim().is_empty() { log(&l, true); } }
+    let e = e.join().unwrap_or_default();
+    for l in e.lines().filter(|l| !l.trim().is_empty()) { log(&formats::clean(&crate::tongue::bare(l)), true); }
+    if c.wait().is_ok_and(|s| s.success()) && refs(user).is_some_and(|v| own(v).is_empty()) { Ok(()) } else { Err(Some(trouble(&e).map_or(Why::Flat, Why::Pacman))) }
+}
+/// Asks for the password, if it takes one to do that for all users. Flatpak itself never does if it's not to ask anything else either.
+fn allow(what: &str, id: u32, stop: &Stop, log: &dyn Fn(&str, bool)) -> Result<(), Option<Why>> {
     let mut c = Command::new(program("pkcheck"));
-    bowu_core::process::die_with_us(speak(&mut c).args(["-u", "--action-id", "org.freedesktop.Flatpak.app-install", "--process", &id.to_string()]).stdout(Stdio::null()).stderr(Stdio::piped()));
+    bowu_core::process::die_with_us(speak(&mut c).args(["-u", "--action-id", &format!("org.freedesktop.Flatpak.{what}"), "--process", &id.to_string()]).stdout(Stdio::null()).stderr(Stdio::piped()));
     let mut c = c.spawn().map_err(|_| Some(Why::Flat))?;
     let e = stop.asks(&mut c);
     let s = c.wait().map_err(|_| Some(Why::Flat))?;

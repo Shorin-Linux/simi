@@ -205,7 +205,7 @@ fn owners(s: &str, names: &[String]) -> HashSet<String> { s.lines().filter_map(|
 
 /// What pacman would do.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Plan { pub items: Vec<Item>, /** To download. */ pub bytes: u64, /** Installed ones it can't be together with. */ pub conflicts: Vec<String>, /** Installed ones that what it brings from a repository needs, and which there's an update for. */ pub old: Vec<String> }
+pub struct Plan { pub items: Vec<Item>, /** To download. */ pub bytes: u64, /** Installed ones it can't be together with. */ pub conflicts: Vec<String>, /** Installed ones that what it brings from a repository needs, and which there's an update for. */ pub old: Vec<String>, /** What the new ones provide, and what they can't be together with. */ pub new: Vec<Local> }
 const PLAN: &str = "%r|%n|%v|%s|%H|%P|%D";
 
 /// What `pacman -S` would install for these, each as `name` or `repo/name`.
@@ -290,6 +290,7 @@ fn read_plan(s: &str, locals: &[Local]) -> Option<(Plan, Vec<String>)> {
     }
     if p.items.is_empty() { return None; }
     p.conflicts = conflicts(&new, locals);
+    p.new = new;
     Some((p, needs))
 }
 /// Which installed packages the new ones can't be together with.
@@ -303,6 +304,29 @@ pub fn conflicts(new: &[Local], locals: &[Local]) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// Why something can't be removed.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Stays { /** These need it. */ Needed(Vec<String>), /** The system can't do without it. */ Held, Other(String) }
+/// What would go with these: also what was only there for them, but nothing that's needed or that somebody wanted.
+pub fn removal(names: &[String]) -> Result<Vec<Item>, Stays> {
+    let held = Command::new("/usr/bin/pacman-conf").arg("HoldPkg").stdin(Stdio::null()).stderr(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let is_held = |n: &str| held.lines().any(|h| h == n);
+    if names.iter().any(|n| is_held(n)) { return Err(Stays::Held); }
+    let mut a = vec!["-Rsp", "--print-format", "%r %n %v", "--"];
+    a.extend(names.iter().map(String::as_str));
+    let s = pacman(&a, None).map_err(|e| { let v = needed(&e); if v.is_empty() { Stays::Other(crate::formats::clean(e.lines().find(|l| l.starts_with("error:")).unwrap_or("pacman"))) } else { Stays::Needed(v) } })?;
+    let v = s.lines().map(Item::read).collect::<Option<Vec<_>>>().filter(|v| !v.is_empty()).ok_or(Stays::Other("pacman".into()))?;
+    if v.iter().any(|i| is_held(&i.name)) { return Err(Stays::Held); }
+    Ok(v)
+}
+/// ":: removing glib2 breaks dependency 'glib2>=2' required by gtk4".
+fn needed(out: &str) -> Vec<String> {
+    let mut v: Vec<String> = out.lines().filter(|l| l.contains(" breaks dependency '")).filter_map(|l| Some(l.rsplit_once(" required by ")?.1.trim().to_owned())).filter(|n| check::is_name(n)).collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 /// Of what a plan brings, what's there already in another version. More than what was asked for means half an update, which breaks things.

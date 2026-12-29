@@ -7,15 +7,19 @@ pub mod front;
 pub mod gather;
 mod helper;
 mod input;
+mod jobs;
+mod left;
 mod menu;
 pub mod own;
 mod pics;
+mod pages;
 mod prefs;
 pub mod seek;
 pub mod shelf;
 mod signs;
 mod state;
 pub mod stock;
+mod tasks;
 mod tone;
 mod view;
 mod work;
@@ -45,11 +49,24 @@ pub fn run() {
     bowu_ui::design::set(bowu_ui::design::Design { close: 0.12, close_to: 0.95, close_all: true, ..Default::default() });
     let family = theme.font.clone();
     let whole = |v: (f32, f32)| (v.0 as i32, v.1 as i32);
+    let lanes = s.lanes.clone();
     let r = bowu_ui::window::run("simi-manager", "软件管理", None, whole(view::SIZE), whole(view::LEAST), &family, |w| {
         *waker.lock().unwrap() = Some(w.waker());
         // What was sent before there was one.
         w.waker().wake();
-        state::Manager::new(theme, s.prefs, pics, w.waker(), (s.to, s.from), Some(s.work), s.cache, began)
+        state::Manager::new(theme, s.prefs, pics, w.waker(), (s.to, s.from), (Some(s.work), Some(s.lanes)), s.cache, began)
     });
+    // The window is gone, but what was asked for is still done.
+    let (mut fine, mut say): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    for (title, removed, r) in lanes.finish() {
+        match r {
+            Ok(None) => fine.push(crate::view::join(if removed { "已卸载" } else { "已安装" }, &title)),
+            Ok(Some(s)) => say.push(crate::view::join(&title, &s)),
+            Err(e) => if let crate::install::End::Why(w) = e { say.push(format!("{}：{}", crate::view::join(&title, if removed { "卸载失败" } else { "安装失败" }), crate::view::why(&w))); },
+        }
+    }
+    // Once, for all of it, and what went wrong first.
+    say.extend(fine);
+    if !say.is_empty() { crate::tell("软件管理", &say.join("\n")); }
     if let Err(e) = r { eprintln!("simi: {e}"); std::process::exit(1); }
 }

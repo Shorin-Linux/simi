@@ -71,7 +71,7 @@ pub fn is_for(name: &str, f: Option<&File>) -> bool {
 }
 
 /// What has to be installed for it to start, by its package.
-fn lacks(f: Fuse) -> Option<&'static str> {
+pub fn lacks(f: Fuse) -> Option<&'static str> {
     use std::os::unix::fs::MetadataExt;
     let helper = |d: PathBuf| std::fs::read_dir(d).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("fusermount") && e.metadata().is_ok_and(|m| m.uid() == 0 && m.mode() & 0o4000 != 0));
     match f {
@@ -79,6 +79,21 @@ fn lacks(f: Fuse) -> Option<&'static str> {
         Fuse::Three if !std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(helper) => Some("fuse3"),
         _ => None,
     }
+}
+
+/// The user may start it from now on.
+pub fn allow(f: &File) { if let Ok(m) = f.metadata() && m.permissions().mode() & 0o100 == 0 { f.set_permissions(std::fs::Permissions::from_mode(m.permissions().mode() & 0o777 | 0o700)).ok(); } }
+/// Starts it as its menu entry says. Why it can't be started, if it can't.
+pub fn run(file: &Path, i: &Image, name: &str) -> Result<(), String> {
+    let start = entry::start(&entry::get(&i.entry, "Exec").unwrap_or_default());
+    if !bowu_core::is_executable(file) { return Err(if file.exists() { "此位置的文件不能运行" } else { "文件不存在" }.into()); }
+    let mut p = if entry::get(&i.entry, "Terminal").as_deref() == Some("true") { bowu_core::actions::in_terminal(&start.words(file, name)) } else { Some(start.command(file, name)) };
+    p.as_mut().map_or(Err("没有找到终端程序".into()), |p| bowu_core::apps::spawn(p.current_dir(bowu_core::home())).map(|_| ()).map_err(|_| "系统无法启动此文件".into()))
+}
+/// Why it couldn't be put into its place, or taken away.
+pub fn reason(n: No) -> String {
+    let folder = || home::place().file_name().unwrap_or_default().to_string_lossy().into_owned();
+    match n { No::Space => words(&Trouble::Space), No::Changed => "文件已有变化，请重新打开".into(), No::Place => format!("“{}”不是文件夹", folder()), No::Still => format!("“{}”中的文件不能运行", folder()), No::Trash => "无法移到回收站".into(), No::Running => "请先退出正在运行的程序".into(), No::Write | No::Stopped => words(&Trouble::Write) }
 }
 
 /// Whether two files are the same, by their sizes and both ends. What a folder in a file has inside is listed at its end.
@@ -198,20 +213,15 @@ impl App {
             }
             Aim::Run => {
                 let (Some((f, _)), path) = (&self.file, self.path.clone()) else { return };
-                if let Ok(m) = f.metadata() && m.permissions().mode() & 0o100 == 0 { f.set_permissions(std::fs::Permissions::from_mode(m.permissions().mode() & 0o777 | 0o700)).ok(); }
+                allow(f);
                 self.run(&path, w);
             }
         }
     }
     fn run(&mut self, file: &Path, w: &mut Window) {
         let s = self.on();
-        let start = entry::start(&entry::get(&s.image.entry, "Exec").unwrap_or_default());
-        let (name, terminal) = (s.name.clone(), entry::get(&s.image.entry, "Terminal").as_deref() == Some("true"));
-        let r = if !bowu_core::is_executable(file) { Err(if file.exists() { "此位置的文件不能运行" } else { "文件不存在" }.to_owned()) } else {
-            let mut p = if terminal { bowu_core::actions::in_terminal(&start.words(file, &name)) } else { Some(start.command(file, &name)) };
-            p.as_mut().map_or(Err("没有找到终端程序".into()), |p| bowu_core::apps::spawn(p.current_dir(bowu_core::home())).map_err(|_| "系统无法启动此文件".into()))
-        };
-        match r { Ok(()) => w.close(), Err(e) => self.fail(join("无法运行", &name), e, true) }
+        let name = s.name.clone();
+        match run(file, &s.image, &name) { Ok(()) => w.close(), Err(e) => self.fail(join("无法运行", &name), e, true) }
     }
     /// Does something of our own on a thread, which the window's end waits for.
     fn start(&mut self, stop: Arc<AtomicBool>, f: impl FnOnce(&dyn Fn(f32)) -> Msg + Send + 'static) {
@@ -242,9 +252,8 @@ impl App {
             Err(No::Running) => self.show(Scene::Quit),
             Err(No::Stopped) => self.show(Scene::Ask),
             Err(n) => {
-                let folder = || home::place().file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let (why, again) = match n { No::Space => (words(&Trouble::Space), true), No::Changed => ("文件已有变化，请重新打开".into(), false), No::Place => (format!("“{}”不是文件夹", folder()), true), No::Still => (format!("“{}”中的文件不能运行", folder()), true), No::Trash => ("无法移到回收站".into(), true), _ => (words(&Trouble::Write), true) };
-                self.fail(join(&name, if aim == Aim::Remove { "卸载失败" } else { "安装失败" }), why, again);
+                let again = n != No::Changed;
+                self.fail(join(&name, if aim == Aim::Remove { "卸载失败" } else { "安装失败" }), reason(n), again);
             }
         }
     }

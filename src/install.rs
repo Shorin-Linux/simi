@@ -35,7 +35,7 @@ pub struct Shown { pub file: File, pub stamp: Stamp, pub sum: String, pub name: 
 pub enum Job { File(Shown, Plan), Offer(Box<Offer>) }
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Why { Pacman(Trouble), /** While downloading: the servers have newer versions by now. */ Late, /** Nobody asks for the password. */ NoAgent, /** The file isn't what was shown any more, or the repositories aren't. */ Changed, Build, /** Something flatpak says. */ Flat }
+pub enum Why { Pacman(Trouble), /** While downloading: the servers have newer versions by now. */ Late, /** Nobody asks for the password. */ NoAgent, /** The file isn't what was shown any more, or the repositories aren't. */ Changed, Build, /** Something flatpak says. */ Flat, /** What there is to say about it, as it's shown. */ Say(String) }
 #[derive(Clone, PartialEq, Debug)]
 pub enum Doing { Prepare, /** Somebody else is installing something. */ Wait, /** Done, of all if known, and bytes a second. */ Load(u64, Option<u64>, u64), Build, Install, /** Removes what was only needed for building. */ Clean }
 #[derive(Clone, PartialEq, Debug)]
@@ -226,7 +226,7 @@ impl<'a> Sent<'a> { pub fn of(b: &'a aur::Built) -> Self { Sent { file: &b.file,
 #[derive(Default)]
 pub struct Put<'a> { /** All that will be installed. */ pub plan: &'a [Item], /** Installed before for building, but these stay. */ pub keep: &'a [String], /** Installed ones that go for it, as the user has agreed to. */ pub gone: &'a [Item], /** Those that are only there for others. */ pub deps: &'a [String] }
 /// The part that runs as root, for as long as it's needed: for one job, or for one after another without another password.
-pub struct Root { child: Child, from: BufReader<std::process::ChildStdout>, /** While no job has it. */ to: Option<ChildStdin>, /** The old lock may go. */ left: bool, /** There'll be something to remove at the end. */ cleans: bool }
+pub struct Root { child: Child, from: BufReader<std::process::ChildStdout>, /** While no job has it. */ to: Option<ChildStdin>, /** The old lock may go. */ pub left: bool, /** There'll be something to remove at the end. */ cleans: bool }
 
 impl Root {
     /// `what` it may do: "install", or "manage" for everything.
