@@ -27,11 +27,11 @@ pub fn failed(out: &str) -> Miss {
     // Too many at once, or it took too long to ask: it may work later.
     if s.starts_with('4') && !matches!(s, "408" | "425" | "429") { Miss::Gone } else { Miss::Server }
 }
-/// A large one, into `to`, with what the servers say about it in `head`. Recipes are tried with plain curl, so that comes first: some servers send a browser something else. Others only serve one.
+/// A large one, into `to`, with what the servers say about it in `head`. Recipes are tried with plain curl, so that comes first: some servers send a browser something else. Others only serve one. Some send everybody to another machine each time, and not all of those answer.
 pub fn load(url: &str, to: &Path, head: &Path, browser: bool) -> Command {
     let mut c = curl(url.starts_with("https:"));
     if browser { c.args(["-A", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"]); }
-    c.args(["--speed-limit", "1024", "--speed-time", "45", "--retry", "2", "-D"]).arg(head).arg("-o").arg(to).args(["--url", url]);
+    c.args(["--speed-limit", "1024", "--speed-time", "45", "--retry", "6", "--retry-delay", "1", "--retry-connrefused", "-D"]).arg(head).arg("-o").arg(to).args(["--url", url]);
     c
 }
 /// How large it will be, by the last answer in `head`.

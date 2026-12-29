@@ -30,8 +30,7 @@ const MOST: u64 = 64 << 30;
 fn main() {
     // SAFETY: only system calls, before there's anything else.
     unsafe {
-        // Whatever else we were given isn't ours, and pacman and what it runs would get it too.
-        libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
+        alone();
         if libc::geteuid() != 0 { eprintln!("simi-root: pkexec"); std::process::exit(1); }
         libc::umask(0o022);
         // Closing the window or the terminal is no reason to stop half way.
@@ -45,6 +44,9 @@ fn main() {
     while let Some(j) = input.job() { match j.and_then(|j| j.run(&mut input, &mut aside)) { Ok(()) => say("done"), Err(No(e)) => { say(&e); break; } } }
     clear(&aside);
 }
+
+/// Whatever else we were given isn't ours, and pacman and what it runs would get it too.
+fn alone() { /* SAFETY: only a system call, on nothing that's in use yet. */ unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32); } }
 
 /// Every program gets this and nothing of what we were given.
 fn command(p: &str) -> Command {
@@ -419,6 +421,24 @@ mod tests {
         ];
         for b in bad { assert_eq!(job(b), None, "{b}"); }
         for f in [format!("0 {sum} a 1"), format!("-1 {sum} a 1"), format!("99999999999999999999 {sum} a 1"), format!("99999999999999 {sum} a 1"), "5 abc a 1".into(), format!("5 {sum} -a 1"), format!("5 {sum} a /1"), format!("5 {sum} a 1 x"), format!("5 {sum} b 1")] { assert_eq!(job(&format!("put\nfile {f}\nplan local a 1")), None, "{f}"); }
+    }
+    /// In a process of its own, as the tests have files open too.
+    #[test]
+    fn keeps_nothing_it_was_given() {
+        let me = std::env::current_exe().unwrap();
+        let o = Command::new("sh").args(["-c", "exec 7</dev/null 88</dev/null; \"$0\" --exact tests::given --ignored --nocapture", me.to_str().unwrap()]).output().unwrap();
+        let s = String::from_utf8_lossy(&o.stdout);
+        assert!(s.contains("before true true") && s.contains("after false false"), "{s}");
+    }
+    #[test]
+    #[ignore = "only for the one above"]
+    fn given() {
+        // SAFETY: only asks. It ends right here, before anybody misses a file.
+        let there = |f| unsafe { libc::fcntl(f, libc::F_GETFD) } != -1;
+        println!("before {} {}", there(7), there(88));
+        alone();
+        println!("after {} {}", there(7), there(88));
+        std::process::exit(0);
     }
     #[test]
     fn plans_have_to_agree() {
