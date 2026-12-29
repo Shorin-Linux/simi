@@ -92,20 +92,19 @@ fn mounted(list: &[u8]) -> Vec<PathBuf> {
         PathBuf::from(std::ffi::OsString::from_vec(v))
     }).collect()
 }
-/// Whether all of it is where it seems to be. Something that's mounted in there would go along, and so would a part of the disk that's kept by itself, as btrfs has them, which only shows by its number. What can't be looked into counts as one.
+/// Whether all of it is where it seems to be. Something that's mounted in there would go along, and so would a part of the disk that's kept by itself, as btrfs has them, which only shows by its number. What can't be looked into counts as one, but what goes away meanwhile doesn't matter.
 fn is_whole(p: &Path, mounts: &[PathBuf], stop: &AtomicBool) -> bool {
+    use std::io::{Error, ErrorKind};
     let (Ok(real), Ok(top)) = (p.canonicalize(), p.symlink_metadata()) else { return false };
     if mounts.iter().any(|m| m.starts_with(&real)) { return false; }
+    let is_gone = |e: &Error| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+    // None if it's gone.
+    let folder = |e: Result<std::fs::DirEntry, Error>| -> Result<Option<PathBuf>, Error> { let e = e?; if !e.file_type()?.is_dir() { return Ok(None); } if e.metadata()?.dev() == top.dev() { Ok(Some(e.path())) } else { Err(ErrorKind::CrossesDevices.into()) } };
     let mut v = if top.is_dir() { vec![real] } else { vec![] };
     while let Some(d) = v.pop() {
         if stop.load(Relaxed) { return false; }
-        let Ok(all) = std::fs::read_dir(&d) else { return false };
-        for e in all {
-            let Ok(e) = e else { return false };
-            if !e.file_type().is_ok_and(|t| t.is_dir()) { continue; }
-            if !e.metadata().is_ok_and(|m| m.dev() == top.dev()) { return false; }
-            v.push(e.path());
-        }
+        let all = match std::fs::read_dir(&d) { Ok(a) => a, Err(e) if is_gone(&e) => continue, Err(_) => return false };
+        for e in all { match folder(e) { Ok(f) => v.extend(f), Err(e) if is_gone(&e) => {} Err(_) => return false } }
     }
     true
 }
@@ -249,6 +248,23 @@ mod tests {
         assert_eq!(away(&h, &[h.join(".local/share/Steam"), h.join(".cache/steam"), h.join(".steam"), h.join(".var/app/com.valvesoftware.Steam")], &|_| {}), 4);
         // One that nobody lists, as btrfs has them, is seen by its number.
         assert!(!is_whole(&h.join(".cache/steam"), &[], &no) && is_whole(&h.join(".config/steam"), &[], &no));
+    }
+    /// A program that still runs makes and removes files all the time.
+    #[test]
+    fn what_goes_away_meanwhile() {
+        let (_d, h) = home();
+        for n in 0..200 { put(&h, &format!(".cache/a/{n}/b/c")); }
+        let (no, over) = (AtomicBool::new(false), AtomicBool::new(false));
+        let p = h.join(".cache/a");
+        std::thread::scope(|s| {
+            let busy = s.spawn(|| { let mut n = 0; while !over.load(Relaxed) { let d = p.join((n % 200).to_string()); std::fs::remove_dir_all(&d).unwrap(); if n % 3 == 0 { std::fs::write(&d, "").unwrap(); std::fs::remove_file(&d).unwrap(); } std::fs::create_dir_all(d.join("b/c")).unwrap(); n += 1; } n });
+            let all = (0..300).filter(|_| is_whole(&p, &[], &no)).count();
+            over.store(true, Relaxed);
+            assert!(busy.join().unwrap() > 100);
+            assert_eq!(all, 300);
+        });
+        std::fs::remove_dir_all(&p).unwrap();
+        assert!(!is_whole(&p, &[], &no));
     }
     #[test]
     fn where_something_is_mounted() {
