@@ -43,6 +43,7 @@ pub enum Msg {
     /** It can't be read at all: why. */ Bad(&'static str),
     /** The file's sum, and when it was read. */ Sum(Option<String>), Plan(Result<Plan, Trouble>), Sign(Sign),
     /** What's known without asking anybody, and the answer if that's enough. */ Case(Case, Option<Answer>), Found(Answer), News(News), Picture(Got), Interface,
+    /** Whether another program has the file now. */ Passed(bool),
     /** What's installed of an AppImage already. */ Now(Now), /** How much of it is copied. */ Part(f32), Put(Result<Kept, No>), /** What it needs to run. */ Tool(Answer),
 }
 
@@ -140,7 +141,9 @@ impl App {
                 if self.facts.as_ref().is_none_or(|f| f.kind == formats::Kind::Arch) { self.stop(); self.page = Page::Bad("安装包已损坏".into()); }
             }
             Msg::Said(Said::Other) if [".deb", ".rpm"].iter().any(|e| self.file_name.to_ascii_lowercase().ends_with(e)) => { self.stage = None; self.page = Page::Bad("安装包已损坏".into()); }
-            Msg::Said(Said::Other) => { self.stage = None; if pass_on(&self.path) { w.close(); } else { self.page = Page::Bad("不是安装包".into()); } }
+            Msg::Said(Said::Other) => { self.stage = None; let p = self.path.clone(); self.spawn(move || Msg::Passed(pass_on(&p))); }
+            Msg::Passed(true) => w.close(),
+            Msg::Passed(false) => self.page = Page::Bad("不是安装包".into()),
             Msg::Sum(s) => { if s.is_none() { self.page = Page::Bad("无法读取文件".into()); } self.sum = Some(s); }
             Msg::Plan(p) => { if p == Err(Trouble::Broken) { self.page = Page::Bad("安装包已损坏".into()); } self.plan = Some(p); }
             Msg::Sign(s) => { if s == Sign::Wrong { self.page = Page::Bad("安装包与签名不符，可能已损坏".into()); } self.sign = Some(s); }
@@ -504,7 +507,12 @@ fn pass_on(path: &std::path::Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().replace(".pkg.tar", ".tar");
     let apps = bowu_core::apps::installed();
     let mime = bowu_core::mime::of_name(&name);
-    bowu_core::apps::for_mime(&apps, mime).into_iter().find(|a| a.id != "simi.desktop").is_some_and(|a| bowu_core::apps::open_with(a, &[path.to_owned()]).is_ok())
+    bowu_core::apps::for_mime(&apps, mime).into_iter().find(|a| a.id != "simi.desktop" && a.id != "simi-link.desktop").is_some_and(|a| starts(&a.file, path))
+}
+/// Whether that program could be started with it. That's known only once `gio` has tried.
+fn starts(entry: &std::path::Path, path: &std::path::Path) -> bool {
+    use std::{os::unix::process::CommandExt, process::{Command, Stdio}};
+    Command::new("gio").arg("launch").arg(entry).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).status().is_ok_and(|s| s.success())
 }
 
 /// Everything about the file, on threads of its own, started before there's a window.
@@ -726,6 +734,13 @@ mod tests {
         let (to, from) = mpsc::channel();
         follow(None, &to, || {});
         assert!(matches!(from.try_recv(), Ok(Msg::Bad("不支持此安装包"))));
+    }
+
+    #[test]
+    fn what_cant_be_started() {
+        let d = tempfile::tempdir().unwrap();
+        let of = |exec: &str| { let p = d.path().join("a.desktop"); std::fs::write(&p, format!("[Desktop Entry]\nType=Application\nName=a\nExec={exec} %f\n")).unwrap(); starts(&p, std::path::Path::new("/a/b.zip")) };
+        assert!(of("true") && !of("/not/there") && !of("not-there-at-all") && !of("\"") && !starts(&d.path().join("b.desktop"), std::path::Path::new("/a/b.zip")));
     }
 
     /// Draws it, as far as what can be pressed goes.
