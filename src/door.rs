@@ -18,8 +18,9 @@ const PORT: u16 = 3128;
 const SOON: Duration = Duration::from_secs(30);
 /// As long may what's asked for be, with all its headers.
 const HEAD: usize = 64 << 10;
-/// So many connections at once. A browser has fewer.
-const MANY: usize = 256;
+/// So many connections at once, each with two ends, and how long until it's looked again whether there's room for another.
+const MANY: usize = 200;
+const FULL: Duration = Duration::from_millis(50);
 
 /// For as long as this is there.
 pub struct Door { ours: UnixStream, /** Something couldn't be reached, so what went wrong may well be the network's fault. */ lost: Arc<AtomicBool> }
@@ -54,8 +55,11 @@ pub fn told() -> Vec<(&'static str, String)> {
 unsafe fn begin(maps: &[(&str, String); 3], to: i32) -> io::Result<()> {
     unsafe {
         let well = |r: i32| if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r) };
+        // We let nobody look into us, and then these files are root's.
+        libc::prctl(libc::PR_SET_DUMPABLE, 1);
         well(libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET))?;
         for (p, s) in maps { let f = well(libc::open(p.as_ptr().cast(), libc::O_WRONLY | libc::O_CLOEXEC))?; let r = libc::write(f, s.as_ptr().cast(), s.len()); libc::close(f); if r < 0 { return Err(io::Error::last_os_error()); } }
+        libc::prctl(libc::PR_SET_DUMPABLE, 0);
         let s = well(libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0))?;
         let mut lo: libc::ifreq = std::mem::zeroed();
         (lo.ifr_name[0], lo.ifr_name[1]) = (b'l' as _, b'o' as _);
@@ -100,8 +104,9 @@ fn serve(d: &TcpListener, ours: &UnixStream, lost: &Arc<AtomicBool>) {
         let mut f = [d.as_raw_fd(), ours.as_raw_fd()].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
         // SAFETY: two descriptors that are open as long as this is.
         if unsafe { libc::poll(f.as_mut_ptr(), 2, -1) } < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted || f[1].revents != 0 { return; }
-        let Ok((s, _)) = d.accept() else { continue };
-        if now.fetch_add(1, Relaxed) >= MANY { now.fetch_sub(1, Relaxed); continue; }
+        // The others wait until there's room for them.
+        let Some((s, _)) = (now.load(Relaxed) < MANY).then(|| d.accept().ok()).flatten() else { std::thread::sleep(FULL); continue };
+        now.fetch_add(1, Relaxed);
         let (now, up, lost) = (now.clone(), up.clone(), lost.clone());
         std::thread::spawn(move || { one(s, &up, &lost).ok(); now.fetch_sub(1, Relaxed); });
     }
@@ -146,13 +151,12 @@ fn one(mut s: TcpStream, up: &Up, lost: &AtomicBool) -> io::Result<()> {
     match &a.say { Some(say) => far.write_all(say.as_bytes())?, None => s.write_all(b"HTTP/1.1 200 OK\r\n\r\n")? }
     // What came along with it already.
     far.write_all(&v[end..])?;
-    let (from, to) = (s.try_clone()?, far.try_clone()?);
-    std::thread::spawn(move || pass(from, to));
-    pass(far, s);
+    let (s, far) = (&s, &far);
+    std::thread::scope(|t| { t.spawn(move || pass(s, far)); pass(far, s); });
     Ok(())
 }
 /// Everything from one to the other, until there's no more.
-fn pass(mut from: TcpStream, mut to: TcpStream) {
+fn pass(mut from: &TcpStream, mut to: &TcpStream) {
     let mut b = vec![0; 64 << 10];
     let r = loop { match from.read(&mut b) { Ok(0) => break true, Ok(n) => if to.write_all(&b[..n]).is_err() { break false; }, Err(e) if e.kind() == io::ErrorKind::Interrupted => {} Err(_) => break false } };
     // The other way may still have something to say, unless something went wrong.
@@ -364,8 +368,11 @@ mod tests {
         let mut c = Command::new("bash");
         for (k, v) in told() { c.env(k, v); }
         c.args(["-c", &format!("(exec 3<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo open; exec 3<>/dev/tcp/127.0.0.1/{PORT} && printf 'CONNECT 127.0.0.1:{port} HTTP/1.1\\r\\n\\r\\n' >&3 && head -n 1 <&3; ls /sys/class/net > /dev/null; grep -c : /proc/net/dev; id -u; echo $https_proxy")]);
+        // As the program is.
+        // SAFETY: only a system call.
+        unsafe { c.pre_exec(|| { libc::prctl(libc::PR_SET_DUMPABLE, 0); Ok(()) }); }
         let Ok(d) = Door::new(&mut c) else { panic!() };
-        let o = match c.output() { Ok(o) => o, Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return, Err(e) => panic!("{e}") };
+        let o = match c.output() { Ok(o) => o, Err(e) if e.raw_os_error() == Some(libc::EPERM) => return, Err(e) => panic!("{e}") };
         // SAFETY: only asks.
         assert_eq!(String::from_utf8_lossy(&o.stdout), format!("HTTP/1.1 403 Forbidden\r\n1\n{}\nhttp://127.0.0.1:{PORT}\n", unsafe { libc::geteuid() }), "{}", String::from_utf8_lossy(&o.stderr));
         assert!(!d.is_lost() && l.accept().is_err());

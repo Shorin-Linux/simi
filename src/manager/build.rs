@@ -239,6 +239,8 @@ package_two-more() { install -Dm644 /dev/null "$pkgdir/usr/share/two-more"; }
     const AGAIN: &str = "[[ -n $https_proxy ]] || { echo 'Could not resolve host: x'; sleep 60; }";
     fn home() -> std::path::PathBuf {
         assert!(std::env::var_os("SIMI_BOX").is_some(), "only in a system made for that");
+        // SAFETY: only a system call. The program does the same.
+        unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0); }
         let h = bowu_core::home();
         for d in [".ssh", "Documents"] { fs::create_dir_all(h.join(d)).unwrap(); }
         fs::write(h.join(".ssh/id_ed25519"), MINE).unwrap();
