@@ -16,9 +16,9 @@ const LIGHT_WARN: Color = [0xf0, 0xb4, 0x5c, 255];
 
 fn c(v: Rgba) -> Color { v.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8) }
 pub fn a(c: Color, k: f32) -> Color { [c[0], c[1], c[2], (f32::from(c[3]) * k).round() as u8] }
-fn mix(a: Color, b: Color, t: f32) -> Color { std::array::from_fn(|i| if i == 3 { 255 } else { (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * t).round() as u8 }) }
+pub fn mix(a: Color, b: Color, t: f32) -> Color { std::array::from_fn(|i| if i == 3 { 255 } else { (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * t).round() as u8 }) }
 /// How much light comes from it.
-fn light(c: Color) -> f32 { let f = |i: usize| { let v = f32::from(c[i]) / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } }; 0.2126 * f(0) + 0.7152 * f(1) + 0.0722 * f(2) }
+pub fn light(c: Color) -> f32 { let f = |i: usize| { let v = f32::from(c[i]) / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } }; 0.2126 * f(0) + 0.7152 * f(1) + 0.0722 * f(2) }
 /// How well one can be told from the other, from 1 to 21.
 fn apart(a: Color, b: Color) -> f32 { let (x, y) = (light(a), light(b)); (x.max(y) + 0.05) / (x.min(y) + 0.05) }
 pub fn look(t: &Theme) -> Look {

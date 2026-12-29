@@ -1,0 +1,166 @@
+//! The icons of what's in sight, and our own signs. The files are decoded by a helper, only once they're looked at, and only
+//! so many are kept: how far somebody has scrolled makes no difference.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use bowu_core::icons::Icons;
+use bowu_ui::paint::Pixels;
+
+use super::shelf::{COMMON, PROGRAM};
+use super::signs::Sign;
+use super::stock::Stock;
+use crate::pictures::{Got, Pictures, Want};
+
+/// So many bytes of icons nobody looks at just now are kept.
+const KEPT: usize = 4 << 20;
+/// And so many places of files.
+const PLACES: usize = 4096;
+/// What the names of packages end in when they're another make of the same program.
+const MAKES: [&str; 7] = ["-bin", "-git", "-stable", "-desktop", "-cn", "-fresh", "-still"];
+
+type Key = (PathBuf, u32);
+struct Kept { /** None if it can't be drawn. */ pixels: Option<Rc<Pixels>>, seen: Cell<u32> }
+
+pub struct Pics {
+    icons: Icons, helper: Pictures, pub scale: Cell<f32>, frame: Cell<u32>, next: Cell<u32>,
+    kept: RefCell<HashMap<Key, Kept>>, /** On its way: which frame wanted it last, and what calls it off. */ asked: RefCell<HashMap<u32, (Key, u32, Arc<AtomicBool>)>>,
+    signs: RefCell<HashMap<(Sign, u32, u32), Rc<Pixels>>>, /** Where the icon of each is, for so many pixels. */ places: RefCell<HashMap<(u32, u32), Option<PathBuf>>>,
+}
+
+/// What there is of an icon.
+pub enum Icon { Here(Rc<Pixels>), Coming, None }
+
+impl Pics {
+    pub fn new(theme: &str, helper: Pictures) -> Self { Pics { icons: Icons::new(theme), helper, scale: Cell::new(1.0), frame: Cell::new(0), next: Cell::new(0), kept: RefCell::default(), asked: RefCell::default(), signs: RefCell::default(), places: RefCell::default() } }
+    /// Another icon theme.
+    pub fn turn(&mut self, theme: &str) { self.icons = Icons::new(theme); self.forget(); }
+    /// Something else is there under the same numbers.
+    pub fn forget(&self) { self.places.borrow_mut().clear(); }
+
+    pub fn id(&self) -> u32 { self.next.set(self.next.get() % (1 << 24) + 1); self.next.get() }
+    fn px(&self, size: f32) -> u32 { (size * self.scale.get()).round().max(1.0) as u32 }
+    pub fn sign(&self, s: Sign, size: f32, width: f32) -> Rc<Pixels> {
+        let px = self.px(size);
+        self.signs.borrow_mut().entry((s, px, width.to_bits())).or_insert_with(|| Rc::new(s.draw(self.id(), px, width))).clone()
+    }
+
+    /// A file's picture, for a place `size` points wide.
+    pub fn file(&self, f: &Path, size: f32) -> Icon {
+        let k = (f.to_owned(), self.px(size));
+        if let Some(p) = self.kept.borrow().get(&k) { p.seen.set(self.frame.get()); return p.pixels.clone().map_or(Icon::None, Icon::Here); }
+        let mut a = self.asked.borrow_mut();
+        if let Some(o) = a.values_mut().find(|o| o.0 == k) { o.1 = self.frame.get(); return Icon::Coming; }
+        let (id, stop) = (self.id(), Arc::new(AtomicBool::new(false)));
+        self.helper.ask(Want { id, file: k.0.clone(), px: k.1, high: k.1, mask: false, stop: Some(stop.clone()) });
+        a.insert(id, (k, self.frame.get(), stop));
+        Icon::Coming
+    }
+    /// The icon of a package. What's installed looks as it does in the menu, and everything else as its own source has it.
+    pub fn of(&self, s: &Stock, i: u32, size: f32) -> Icon {
+        let px = self.px(size);
+        let place = self.places.borrow().get(&(i, px)).cloned();
+        let place = place.unwrap_or_else(|| {
+            let p = self.look(s, i, size, px);
+            let mut v = self.places.borrow_mut();
+            if v.len() >= PLACES { v.clear(); }
+            v.insert((i, px), p.clone());
+            p
+        });
+        place.map_or(Icon::None, |f| self.file(&f, size))
+    }
+    fn look(&self, s: &Stock, i: u32, size: f32, px: u32) -> Option<PathBuf> {
+        let (own, spare) = (s.icon(i), s.spare_icon(i));
+        let theirs = || Some(spare).filter(|p| p.starts_with('/')).and_then(|p| sized(p, px));
+        if s.has(i).is_some() {
+            if let Some(f) = Some(own).filter(|n| !n.is_empty()).and_then(|n| if n.contains('*') { sized(n, px) } else { self.icons.find(&[n], size, px) }).or_else(theirs) { return Some(f); }
+        } else if let Some(f) = theirs() { return Some(f); }
+        // A library may be called like something the theme has a picture for.
+        if s.rec(i).flags & (PROGRAM | COMMON) == 0 && s.has(i).is_none_or(|o| o.entry.is_none()) { return None; }
+        let name = s.name(i);
+        let bare = MAKES.iter().find_map(|m| name.strip_suffix(m)).unwrap_or(name);
+        let title = super::gather::slug(s.title(i));
+        let id = s.id(i);
+        self.icons.find(&[id, name, bare, &title].iter().copied().filter(|n| !n.is_empty() && !n.contains('/')).collect::<Vec<_>>(), size, px)
+    }
+
+    pub fn take(&self, g: Got) {
+        // Nobody waits for one that was called off.
+        let Some((k, seen, _)) = self.asked.borrow_mut().remove(&g.id) else { return };
+        let pixels = (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), apart: None }));
+        self.kept.borrow_mut().insert(k, Kept { pixels, seen: Cell::new(seen) });
+    }
+    pub fn is_waiting(&self) -> bool { !self.asked.borrow().is_empty() }
+
+    pub fn begin(&self) { self.frame.set(self.frame.get().wrapping_add(1)); }
+    /// After a frame: what's not in sight any more needn't come, and of what isn't in sight only so much is kept, the latest first.
+    pub fn end(&self) {
+        let now = self.frame.get();
+        self.asked.borrow_mut().retain(|_, a| { let on = a.1 == now; if !on { a.2.store(true, Relaxed); } on });
+        self.trim(KEPT);
+    }
+    pub fn trim(&self, most: usize) {
+        let (now, mut v) = (self.frame.get(), self.kept.borrow_mut());
+        let bytes = |k: &Kept| k.pixels.as_ref().map_or(64, |p| p.data.len());
+        let mut old: Vec<(u32, usize)> = v.values().filter(|k| k.seen.get() != now).map(|k| (now.wrapping_sub(k.seen.get()), bytes(k))).collect();
+        if old.iter().map(|o| o.1).sum::<usize>() <= most { return; }
+        old.sort_unstable();
+        let mut left = most;
+        let age = old.iter().find(|o| { let over = o.1 > left; left = left.saturating_sub(o.1); over }).map_or(u32::MAX, |o| o.0);
+        v.retain(|_, k| { let a = now.wrapping_sub(k.seen.get()); a == 0 || a < age });
+    }
+}
+
+/// The file for a place with a `*` for its size: the smallest that's large enough, or the largest there is.
+fn sized(p: &str, px: u32) -> Option<PathBuf> {
+    let Some((head, tail)) = p.split_once('*') else { return Some(PathBuf::from(p)).filter(|p| p.exists()) };
+    let mut v: Vec<u32> = std::fs::read_dir(head).ok()?.flatten().filter_map(|d| { let n = d.file_name(); let (a, b) = n.to_str()?.split_once('x')?; (a == b).then(|| a.parse().ok())? }).collect();
+    v.sort_unstable();
+    let from = v.partition_point(|s| *s < px);
+    v[from..].iter().chain(v[..from].iter().rev()).map(|s| PathBuf::from(format!("{head}{s}x{s}{tail}"))).find(|f| f.exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_size_that_fits_best() {
+        let d = tempfile::tempdir().unwrap();
+        for s in ["48x48", "64x64", "128x128", "64x64@2", "other"] { std::fs::create_dir(d.path().join(s)).unwrap(); }
+        for f in ["48x48/a.png", "128x128/a.png", "64x64/b.png"] { std::fs::write(d.path().join(f), "").unwrap(); }
+        let at = |n: &str, px| sized(&format!("{}/*/{n}.png", d.path().display()), px).map(|p| p.strip_prefix(d.path()).unwrap().to_string_lossy().into_owned());
+        assert_eq!([at("a", 40), at("a", 48), at("a", 50), at("a", 300), at("b", 112), at("c", 40)].map(|p| p.unwrap_or_default()), ["48x48/a.png", "48x48/a.png", "128x128/a.png", "128x128/a.png", "64x64/b.png", ""]);
+        assert_eq!((sized("/nowhere/*/a.png", 40), sized("/nowhere/a.png", 40)), (None, None));
+    }
+    #[test]
+    fn only_so_many_are_kept() {
+        let p = Pics::new("none", Pictures::with(crate::home::tests::painter, |_| std::time::Duration::from_secs(5), |_| ()));
+        let come = |n: u32| { let id = p.asked.borrow().iter().find(|a| a.1.0.0.ends_with(format!("{n}.png"))).map(|a| *a.0); if let Some(id) = id { p.take(Got { id, w: 512, h: 512, mask: false, full: (0, 0), data: vec![1; 1 << 20] }); } };
+        // As if somebody scrolled past a hundred, three in sight at a time.
+        for n in 0..100u32 {
+            p.begin();
+            for i in n..n + 3 { if n == 0 || i == n + 2 { assert!(matches!(p.file(Path::new(&format!("/x/{i}.png")), 64.0), Icon::Coming)); come(i); } p.file(Path::new(&format!("/x/{i}.png")), 64.0); }
+            p.end();
+            assert!(p.kept.borrow().len() <= 3 + (KEPT >> 20), "{}", p.kept.borrow().len());
+            assert!((n..n + 3).all(|i| matches!(p.file(Path::new(&format!("/x/{i}.png")), 64.0), Icon::Here(_))));
+        }
+        p.trim(0);
+        assert_eq!(p.kept.borrow().len(), 3);
+        // One that's scrolled past before it came isn't waited for, and may be asked for again.
+        p.begin();
+        p.file(Path::new("/x/far.png"), 64.0);
+        let (id, stop) = p.asked.borrow().iter().map(|a| (*a.0, a.1.2.clone())).next().unwrap();
+        p.end();
+        assert!(p.is_waiting() && !stop.load(Relaxed));
+        p.begin();
+        p.end();
+        assert!(!p.is_waiting() && stop.load(Relaxed));
+        p.take(Got { id, w: 1, h: 1, mask: false, full: (0, 0), data: vec![] });
+        assert!(matches!(p.file(Path::new("/x/far.png"), 64.0), Icon::Coming));
+    }
+}

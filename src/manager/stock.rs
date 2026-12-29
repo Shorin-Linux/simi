@@ -10,7 +10,7 @@ use super::shelf::{ALONE, COMMON, Draft, Kind, NONE, OLD, Orders, PROGRAM, Rec, 
 use crate::versions;
 
 /// Packages from here on are installed ones that no list has.
-const MORE: u32 = 1 << 31;
+pub const MORE: u32 = 1 << 31;
 /// How much less each next place in a ranking counts.
 const RANK: f32 = 15.0;
 /// As many are shown as popular.
@@ -51,7 +51,8 @@ impl Stock {
         s.ups = s.newer();
         s
     }
-    pub fn stamp(&self) -> u64 { self.shelf.stamp }
+    /// What all sources are called.
+    pub fn sources(&self) -> impl Iterator<Item = &str> { self.shelf.sources.iter().chain(&self.more.sources).map(|s| &*s.name) }
     /// Gives back what was read to search.
     pub fn rest(&self) { self.shelf.rest(); }
     fn at(&self, i: u32) -> (&Shelf, u32) { if i >= MORE { (&self.more, i - MORE) } else { (&self.shelf, i) } }
@@ -76,6 +77,7 @@ impl Stock {
     pub fn url(&self, i: u32) -> &str { let (s, n) = self.at(i); Some(s.url(n)).filter(|u| !u.is_empty()).or_else(|| Some(&self.has(i)?.url)).unwrap_or("") }
     pub fn licence(&self, i: u32) -> &str { let (s, n) = self.at(i); Some(s.licence(n)).filter(|u| !u.is_empty()).or_else(|| Some(&self.has(i)?.licence)).unwrap_or("") }
     pub fn needs(&self, i: u32) -> &str { let (s, n) = self.at(i); Some(s.needs(n)).filter(|u| !u.is_empty()).or_else(|| Some(&self.has(i)?.needs)).unwrap_or("") }
+    pub fn why(&self, i: u32) -> &str { let (s, i) = self.at(i); s.why(i) }
     pub fn base(&self, i: u32) -> &str { let (s, i) = self.at(i); s.base(i) }
     /// A file with a * for the size, or the name of one of the desktop's icons.
     pub fn icon(&self, i: u32) -> &str { let (s, n) = self.at(i); self.entry(i).map(|e| e.icon.as_str()).filter(|i| !i.is_empty()).unwrap_or_else(|| s.icon(n)) }
@@ -88,7 +90,10 @@ impl Stock {
     pub fn len(&self) -> usize { self.shelf.len() as usize + self.more.len() as usize }
     /// What a search looks through, for the number beside what it found.
     pub fn pool(&self, view: View, tab: Tab) -> usize { match (tab, view) { (Tab::Has, View::List) => self.own.len(), (Tab::Has, _) => self.gathered(self.installed()).len(), (_, View::List) => self.len(), _ => self.programs } }
-    /// All sources of the same program.
+    pub fn id(&self, i: u32) -> &str { let (s, i) = self.at(i); s.id(i) }
+    /// What it's called where every package has its own line.
+    pub fn plain(&self, i: u32) -> &str { let (s, i) = self.at(i); super::seek::shown(s, i) }
+    /// All sources of the same program, the best first.
     pub fn same(&self, i: u32) -> Vec<u32> { if i >= MORE { vec![i] } else { self.shelf.same(i).collect() } }
     /// The one of a program's sources that counts: what's installed, and otherwise the first.
     pub fn main(&self, i: u32) -> u32 { let v = self.same(i); v.iter().copied().find(|i| self.have.contains_key(i)).or(v.first().copied()).unwrap_or(i) }
@@ -109,12 +114,13 @@ impl Stock {
             let new = self.newest(*i);
             !new.is_empty() && !o.version.is_empty() && versions::compare(&o.version, new).is_lt()
         })).collect();
-        let k = self.keys(&v);
+        let k = self.keys(View::Cards, &v);
         v.sort_by(|a, b| (!self.is_program(*a), &k[a]).cmp(&(!self.is_program(*b), &k[b])));
         v
     }
-    /// What packages are sorted by when it's by name.
-    fn keys(&self, v: &[u32]) -> HashMap<u32, Vec<u8>> { collate(); let mut b = vec![0; 256]; v.iter().map(|i| (*i, key(self.title(*i), &mut b).to_vec())).collect() }
+    /// What packages are sorted by when it's by name, which is the one that's shown there.
+    fn called(&self, view: View, i: u32) -> &str { if view == View::Cards { self.title(i) } else { self.plain(i) } }
+    fn keys(&self, view: View, v: &[u32]) -> HashMap<u32, Vec<u8>> { collate(); let mut b = vec![0; 256]; v.iter().map(|i| (*i, key(self.called(view, *i), &mut b).to_vec())).collect() }
     /// Each program once.
     fn gathered(&self, v: Vec<u32>) -> Vec<u32> { let mut seen = HashSet::new(); v.into_iter().filter(|i| seen.insert(if *i >= MORE { *i } else { self.shelf.rec(*i).lead })).collect() }
 
@@ -141,10 +147,10 @@ impl Stock {
         match sort {
             Sort::Common => {}
             Sort::Name if named => {}
-            Sort::Name => { let k = if v.len() < 1 << 14 { self.keys(&v) } else { return self.merged(v, down) }; v.sort_by(|a, b| k[a].cmp(&k[b]).then(a.cmp(b))); }
+            Sort::Name => { let k = if v.len() < 1 << 14 { self.keys(view, &v) } else { return self.merged(v, down) }; v.sort_by(|a, b| k[a].cmp(&k[b]).then(a.cmp(b))); }
             Sort::Size | Sort::Time => {
                 // They're the other way round here, so that it's by name where they're the same, whichever way it goes.
-                if !named { let k = if v.len() < 1 << 14 { self.keys(&v) } else { HashMap::new() }; v.sort_by(|a, b| k.get(a).cmp(&k.get(b))); }
+                if !named { let k = if v.len() < 1 << 14 { self.keys(view, &v) } else { HashMap::new() }; v.sort_by(|a, b| k.get(a).cmp(&k.get(b))); }
                 let of = |i: &u32| if sort == Sort::Size { i64::from(self.size(*i)) } else { self.has(*i).map_or(0, |o| o.time) };
                 // What nobody knows comes last either way.
                 v.sort_by_cached_key(|i| { let n = of(i); (n == 0, if down { -n } else { n }) });
@@ -157,20 +163,20 @@ impl Stock {
     /// All packages by name, with the few that no list has where they belong.
     fn merged(&self, v: Vec<u32>, down: bool) -> Vec<u32> {
         let (mut all, more): (Vec<u32>, Vec<u32>) = v.into_iter().partition(|i| *i < MORE);
-        self.put(&mut all, more, 0);
+        self.put(View::List, &mut all, more, 0);
         if down { all.reverse(); }
         all
     }
     /// Puts some where they belong by name, among those from `from` on.
-    fn put(&self, to: &mut Vec<u32>, what: Vec<u32>, from: usize) {
+    fn put(&self, view: View, to: &mut Vec<u32>, what: Vec<u32>, from: usize) {
         collate();
         let (mut a, mut b) = (vec![0; 256], vec![0; 256]);
-        for i in what { let k = key(self.title(i), &mut a).to_vec(); let n = from + to[from..].partition_point(|x| key(self.title(*x), &mut b) < &k[..]); to.insert(n, i); }
+        for i in what { let k = key(self.called(view, i), &mut a).to_vec(); let n = from + to[from..].partition_point(|x| key(self.called(view, *x), &mut b) < &k[..]); to.insert(n, i); }
     }
     fn with_more(&self, cards: &[u32], common: bool) -> Vec<u32> {
         let mut v = cards.to_vec();
         let from = if common { v.partition_point(|i| self.shelf.rec(*i).flags & COMMON != 0) } else { 0 };
-        self.put(&mut v, (0..self.more.len()).map(|i| MORE + i).filter(|i| self.is_program(*i)).collect(), from);
+        self.put(View::Cards, &mut v, (0..self.more.len()).map(|i| MORE + i).filter(|i| self.is_program(*i)).collect(), from);
         v
     }
     /// What fits what's typed, the best first. It's always looked for among everything, but for what's installed.
@@ -230,7 +236,7 @@ impl Stock {
 
 /// A list of those that are installed and in no other.
 fn foreign(own: &[Own], which: &[usize]) -> Shelf {
-    let from = [Source { kind: Kind::Repo, name: String::new() }, Source { kind: Kind::Flat, name: "Flatpak".into() }];
+    let from = [Source { kind: Kind::Repo, name: "本地".into() }, Source { kind: Kind::Flat, name: "Flatpak".into() }];
     let mut v: Vec<Draft> = which.iter().map(|n| &own[*n]).map(|o| {
         let e = o.entry.clone().unwrap_or_default();
         Draft { name: o.name.clone(), title: if e.title.is_empty() { o.name.clone() } else { e.title }, about: if e.about.is_empty() { o.about.clone() } else { e.about }, own: o.about.clone(), version: o.version.clone(), base: if o.base == o.name { String::new() } else { o.base.clone() },
@@ -247,12 +253,12 @@ fn foreign(own: &[Own], which: &[usize]) -> Shelf {
 pub fn nothing() -> Shelf { Shelf::of(&write(gather::NEVER, &[], &[], &Orders::default())).expect("just written") }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::super::shelf::{UNSEEN, tests::draft};
     use super::*;
 
     fn own(name: &str, version: &str, size: u32, time: i64) -> Own { Own { name: name.into(), version: version.into(), size, time, ..Default::default() } }
-    fn stock() -> Stock {
+    pub fn stock() -> Stock {
         let mut v = vec![draft("alpha", "Alpha", "", 0), draft("beta", "beta", "", 0), draft("gamma", "Gamma", "", 0), draft("delta-bin", "Delta", "", 1), draft("gamma", "Gamma", "", 1), draft("new-bin", "New", "", 1), draft("org.g.Gamma", "Gamma", "", 2), draft("org.n.New", "New", "", 2), draft("org.z.Zeta", "Zeta", "", 2)];
         for (i, d) in v.iter_mut().enumerate() { (d.rec.lead, d.rec.rank, d.version, d.rec.flags) = (i as u32, i as u32, "2-1".into(), if d.name == "beta" { 0 } else { PROGRAM }); }
         for (a, b) in [(2, 4), (4, 6), (5, 7)] { v[a].rec.next = b as u32; v[b].rec.lead = v[a].rec.lead; }
@@ -260,7 +266,7 @@ mod tests {
         for (i, votes, popular) in [(3, 100, 5.0), (4, 100, 1.0), (5, 100, 9.0)] { (v[i].rec.votes, v[i].rec.popular) = (votes, popular); }
         v[3].rec.flags |= COMMON;
         let from = [(Kind::Repo, "extra"), (Kind::Aur, "AUR"), (Kind::Flat, "Flathub")].map(|(kind, n)| Source { kind, name: n.into() });
-        let s = Shelf::of(&write(1, &from, &v, &Orders { cards: vec![3, 0, 2, 5, 8], named: vec![0, 3, 2, 5, 8], all: vec![0, 1, 3, 2, 4, 6, 5, 7, 8], han: vec![] })).unwrap();
+        let s = Shelf::of(&write(1, &from, &v, &Orders { cards: vec![3, 0, 2, 5, 8], named: vec![0, 3, 2, 5, 8], all: vec![0, 1, 3, 2, 4, 6, 7, 5, 8], han: vec![] })).unwrap();
         let mut mine = own("mine", "1-1", 3, 50);
         mine.entry = Some(Entry { title: "Common Name".into(), ..Default::default() });
         Stock::new(s, vec![own("alpha", "1-1", 7, 30), own("beta", "2-1", 8, 20), own("lib", "1", 1, 10), mine, Own { flat: true, ..own("org.g.Gamma", "2-1", 2, 40) }])
@@ -277,8 +283,9 @@ mod tests {
         assert_eq!((l(View::Cards, Tab::Get(1), Sort::Common, false), l(View::Cards, Tab::Get(2), Sort::Common, false), l(View::List, Tab::Get(2), Sort::Common, false)), ("alpha".into(), "org.g.Gamma".into(), "gamma org.g.Gamma".into()));
         // What nobody knows the size of comes last either way.
         assert_eq!((l(View::Cards, Tab::Get(0), Sort::Size, true), l(View::Cards, Tab::Get(0), Sort::Size, false)), ("alpha mine org.g.Gamma delta-bin new-bin org.z.Zeta".into(), "org.g.Gamma mine alpha delta-bin new-bin org.z.Zeta".into()));
-        assert_eq!((s.list(View::List, Tab::Get(0), Sort::Common, false, &[]).len(), l(View::List, Tab::Get(0), Sort::Name, false).starts_with("alpha beta mine delta-bin")), (11, true));
-        assert_eq!((l(View::Cards, Tab::Has, Sort::Name, false), l(View::List, Tab::Has, Sort::Name, false)), ("alpha mine org.g.Gamma".into(), "alpha beta mine org.g.Gamma lib".into()));
+        // Cards say what programs are called, and the list what packages are.
+        assert_eq!((s.list(View::List, Tab::Get(0), Sort::Common, false, &[]).len(), l(View::List, Tab::Get(0), Sort::Name, false).as_str()), (11, "alpha beta delta-bin gamma gamma org.g.Gamma lib mine org.n.New new-bin org.z.Zeta"));
+        assert_eq!((l(View::Cards, Tab::Has, Sort::Name, false), l(View::List, Tab::Has, Sort::Name, false)), ("alpha mine org.g.Gamma".into(), "alpha beta org.g.Gamma lib mine".into()));
         assert_eq!((l(View::List, Tab::Has, Sort::Time, true), l(View::List, Tab::Has, Sort::Size, true)), ("mine org.g.Gamma alpha beta lib".into(), "beta alpha mine org.g.Gamma lib".into()));
         assert_eq!((l(View::List, Tab::Up, Sort::Name, false), s.version(0), s.newest(0)), ("alpha".into(), "1-1", "2-1"));
     }

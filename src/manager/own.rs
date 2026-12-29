@@ -60,7 +60,7 @@ fn packages(local: &Path, root: &Path) -> Vec<Own> {
 }
 fn package(s: &str) -> Option<Own> {
     let (mut o, mut part) = (Own::default(), "");
-    let join = |to: &mut String, s: &str| { if !to.is_empty() { to.push_str("  "); } to.push_str(s); };
+    let join = |to: &mut String, s: &str| { if !to.is_empty() { to.push(' '); } to.push_str(s); };
     for l in s.lines() {
         if l.is_empty() { continue; }
         if l.starts_with('%') && l.ends_with('%') { part = l; continue; }
@@ -145,7 +145,7 @@ mod tests {
         for (n, more) in [("a", ""), ("org.vlc", "Name[zh]=播放器\nCategories=AudioVideo;Player;\nIcon=vlc\n"), ("z", "NoDisplay=true\n")] { std::fs::write(apps.join(format!("{n}.desktop")), format!("#\n[Desktop Entry]\nType=Application\nName=X\nExec=x\n{more}[Desktop Action new]\nName=no\n")).unwrap(); }
         let v = packages(&local, d.path());
         assert_eq!((v.len(), v[0].name.as_str(), v[0].entry.as_ref(), v[0].along), (2, "bash", None, false));
-        assert_eq!((v[1].size, v[1].time, v[1].along, v[1].needs.as_str(), v[1].licence.as_str()), (3, 77, true, "qt  lua", "GPL"));
+        assert_eq!((v[1].size, v[1].time, v[1].along, v[1].needs.as_str(), v[1].licence.as_str()), (3, 77, true, "qt lua", "GPL"));
         let e = v[1].entry.clone().unwrap();
         assert_eq!((e.file, e.icon.as_str(), e.cat), (apps.join("org.vlc.desktop"), "vlc", 4));
         assert!(packages(&d.path().join("no"), d.path()).is_empty());

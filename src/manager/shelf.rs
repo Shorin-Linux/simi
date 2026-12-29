@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 
 /// Changes with anything in here.
-const MAGIC: u32 = 0x5130_0003;
+const MAGIC: u32 = 0x5130_0004;
 /// Nobody, or nothing.
 pub const NONE: u32 = u32::MAX;
 /// Nobody has reviewed it.
@@ -44,7 +44,7 @@ pub struct Source { pub kind: Kind, pub name: String }
 pub struct Draft {
     /** What its source calls it. */ pub name: String, /** What people call it. */ pub title: String, /** And in English, if that's something else. */ pub alias: String,
     pub about: String, /** In its own words, if that's something else. */ pub own: String,
-    pub version: String, pub url: String, pub licence: String, pub needs: String, /** Where its icon is, with a * for the size. */ pub icon: String, /** What AppStream calls it. */ pub id: String, /** What it's built from, if that's called something else. */ pub base: String,
+    pub version: String, pub url: String, pub licence: String, pub needs: String, /** Where its icon is, with a * for the size. */ pub icon: String, /** What AppStream calls it. */ pub id: String, /** What it's built from, if that's called something else. */ pub base: String, /** What makes it unsafe. */ pub why: String,
     pub rec: Rec,
 }
 
@@ -73,7 +73,7 @@ pub fn write(stamp: u64, sources: &[Source], drafts: &[Draft], o: &Orders) -> Ve
         let r = Rec {
             name: line(&mut names, &[&d.name, if d.title == d.name { "" } else { &d.title }, if d.alias == d.title { "" } else { &d.alias }]),
             text: line(&mut texts, &[&d.about, if d.own == d.about { "" } else { &d.own }]),
-            rest: line(&mut rests, &[&d.version, &d.url, &d.licence, &d.needs, &d.icon, &d.id, &d.base]),
+            rest: line(&mut rests, &[&d.version, &d.url, &d.licence, &d.needs, &d.icon, &d.id, &d.base, &d.why]),
             ..d.rec
         };
         // SAFETY: plain numbers without gaps: ten of four bytes and four of one.
@@ -152,7 +152,6 @@ impl Shelf {
     pub fn names(&self) -> &[u8] { self.part(1) }
     pub fn texts(&self) -> &[u8] { self.part(2) }
     /// Where a line of the names or the texts begins.
-    pub fn starts(r: &Rec) -> (u32, u32) { (r.name, r.text) }
 
     fn line(&self, part: usize, at: u32) -> &str {
         let p = self.part(part).get(at as usize..).unwrap_or(&[]);
@@ -171,6 +170,7 @@ impl Shelf {
     pub fn icon(&self, i: u32) -> &str { self.field(3, self.rec(i).rest, 4) }
     pub fn id(&self, i: u32) -> &str { self.field(3, self.rec(i).rest, 5) }
     pub fn base(&self, i: u32) -> &str { let b = self.field(3, self.rec(i).rest, 6); if b.is_empty() { self.name(i) } else { b } }
+    pub fn why(&self, i: u32) -> &str { self.field(3, self.rec(i).rest, 7) }
     pub fn source(&self, i: u32) -> Option<&Source> { self.sources.get(self.rec(i).source as usize) }
     pub fn kind(&self, i: u32) -> Kind { self.source(i).map_or(Kind::Repo, |s| s.kind) }
 

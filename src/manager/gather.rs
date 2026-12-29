@@ -40,7 +40,7 @@ impl Aur {
 }
 impl From {
     pub fn here(aur: Aur) -> Self {
-        From { sync: SYNC.into(), catalogues: CATALOGUES.map(PathBuf::from).into(), flathub: flatpaks().into_iter().map(|d| d.join("appstream/flathub").join(std::env::consts::ARCH).join("active")).collect(), cache: cache(), aur }
+        From { sync: SYNC.into(), catalogues: CATALOGUES.map(PathBuf::from).into(), flathub: flatpaks().into_iter().filter(|_| crate::flat::is_there()).map(|d| d.join("appstream/flathub").join(std::env::consts::ARCH).join("active")).collect(), cache: cache(), aur }
     }
     /// Changes with anything it's made from.
     pub fn stamp(&self) -> u64 {
@@ -132,7 +132,7 @@ fn packages(s: &str, source: u8) -> Vec<Draft> {
     v.dedup_by(|a, b| a.name == b.name);
     v
 }
-fn join(to: &mut String, s: &str) { if !to.is_empty() { to.push_str("  "); } to.push_str(s); }
+fn join(to: &mut String, s: &str) { if !to.is_empty() { to.push(' '); } to.push_str(s); }
 
 /// Each object of a list in JSON, however large that is. `f` gets them one after another.
 fn objects(mut from: impl Read, mut f: impl FnMut(&str)) {
@@ -181,7 +181,8 @@ fn package(j: &Json, source: u8, unseen: bool) -> Option<Draft> {
     let name = Some(t("Name")).filter(|n| !n.is_empty())?;
     let base = t("PackageBase");
     let mark = if j.text("Status") == Some("unsafe") { (j.number("Score").unwrap_or(0.0) as u8).clamp(1, 10) } else if unseen { UNSEEN } else { 0 };
-    Some(Draft { base: if base == name { String::new() } else { base }, version: t("Version"), own: t("Description"), url: t("URL"), rec: Rec { source, mark, next: NONE, votes: j.number("NumVotes").unwrap_or(0.0) as u32, popular: j.number("Popularity").unwrap_or(0.0) as f32, flags: if j.number("OutOfDate").is_some() { OLD } else { 0 } | if j.text("Maintainer").is_none() { ALONE } else { 0 }, ..Default::default() }, name, ..Default::default() })
+    let why = if (1..UNSEEN).contains(&mark) { j.list("Findings").iter().filter_map(|f| if let Json::Text(t) = f { Some(clean(t)) } else { None }).collect::<Vec<_>>().join(" ") } else { String::new() };
+    Some(Draft { why, base: if base == name { String::new() } else { base }, version: t("Version"), own: t("Description"), url: t("URL"), rec: Rec { source, mark, next: NONE, votes: j.number("NumVotes").unwrap_or(0.0) as u32, popular: j.number("Popularity").unwrap_or(0.0) as f32, flags: if j.number("OutOfDate").is_some() { OLD } else { 0 } | if j.text("Maintainer").is_none() { ALONE } else { 0 }, ..Default::default() }, name, ..Default::default() })
 }
 /// All of them, by name. The first one counts where there are several.
 fn aur_all(f: &From, source: u8) -> Vec<Draft> {
@@ -352,8 +353,10 @@ fn describe(repos: &mut [Draft], known: &[About]) {
         let Some(v) = by.get(d.name.as_str()) else { continue };
         let good = |a: &&&About| {
             let id = a.id.trim_end_matches(".desktop").to_ascii_lowercase();
-            let like = id == d.name || id.rsplit('.').next() == Some(d.name.as_str()) || slug(&a.plain) == d.name;
-            (!a.is_program(), !like, a.id.len())
+            let own = slug(&a.plain);
+            // Of a suite it's the one that's called like all of it: `LibreOffice` in `libreoffice-fresh`, and not one of its parts.
+            let like = if id == d.name || id.rsplit('.').next() == Some(d.name.as_str()) || own == d.name { 0 } else if d.name.strip_prefix(own.as_str()).is_some_and(|r| r.starts_with('-')) { 1 } else { 2 };
+            (!a.is_program(), like, a.id.len())
         };
         let Some(a) = v.iter().min_by_key(good) else { continue };
         (d.id, d.icon, d.rec.cat) = (a.id.trim_end_matches(".desktop").into(), a.icon.clone(), a.cat);
@@ -385,9 +388,13 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
         for (i, d) in v.iter().enumerate() { let l = by.entry(&d.name).or_default(); if let Some(&f) = l.first() { g.join(f, i as u32); } l.push(i as u32); }
         let ids: HashMap<String, u32> = v[flat as usize..].iter().enumerate().flat_map(|(i, d)| [d.name.to_ascii_lowercase(), d.id.to_ascii_lowercase()].map(|k| (k, flat + i as u32))).collect();
         let find = |n: &str| match n.strip_prefix(FLAT) { Some(id) => by.get(id).and_then(|l| l.iter().find(|i| **i >= flat)).into_iter().copied().collect::<Vec<_>>(), None => by.get(n).map(|l| l.iter().copied().filter(|i| *i < flat).collect()).unwrap_or_default() };
+        let mut called: HashMap<String, Vec<u32>> = HashMap::new();
+        for (i, d) in (flat..).zip(&v[flat as usize..]).filter(|d| d.1.rec.flags & PROGRAM != 0) { called.entry(slug(&d.alias)).or_default().push(i); }
         for (n, r) in front.iter().enumerate() {
             let mut first = None;
             for (k, a) in r.from.iter().enumerate() { for i in find(&a[0]) { g.join(*first.get_or_insert(i), i); place.entry(i).or_insert((n, k)); } }
+            // Everybody means the same program by these names, so what's called just like it on Flathub is it.
+            if let (Some(f), Some([i])) = (first, called.get(&slug(&r.title)).map(Vec::as_slice)) { g.join(f, *i); }
         }
         for r in &rows {
             let all: Vec<u32> = r.packages.iter().flat_map(|p| find(&p[0])).chain(r.flat.iter().flat_map(|f| find(&format!("{FLAT}{f}")))).collect();
@@ -444,10 +451,16 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
     for d in v.iter_mut() { if d.title.is_empty() { d.title = d.name.clone(); } if d.about.is_empty() { d.about = std::mem::take(&mut d.own); } }
 
     common.sort_unstable();
-    let keys = keys(v.iter().map(|d| d.title.as_str()));
-    let mut all: Vec<u32> = (0..v.len() as u32).collect();
-    all.sort_by(|a, b| keys.of(*a).cmp(keys.of(*b)));
-    let mut o = Orders { named: all.iter().copied().filter(|i| { let r = &v[*i as usize].rec; r.lead == *i && r.flags & PROGRAM != 0 }).collect(), ..Default::default() };
+    // The list says what packages are called, and cards what programs are.
+    let by_name = |of: Vec<u32>, name: &dyn Fn(&Draft) -> &str| {
+        let keys = keys(of.iter().map(|i| name(&v[*i as usize])));
+        let mut n: Vec<u32> = (0..of.len() as u32).collect();
+        n.sort_by(|a, b| keys.of(*a).cmp(keys.of(*b)));
+        n.into_iter().map(|n| of[n as usize]).collect::<Vec<u32>>()
+    };
+    let all = by_name((0..v.len() as u32).collect(), &|d| if sources[d.rec.source as usize].kind == Kind::Flat { &d.title } else { &d.name });
+    let programs = (0..v.len() as u32).filter(|i| { let r = &v[*i as usize].rec; r.lead == *i && r.flags & PROGRAM != 0 }).collect();
+    let mut o = Orders { named: by_name(programs, &|d| &d.title), ..Default::default() };
     o.cards = common.iter().map(|c| c.1).chain(o.named.iter().copied().filter(|i| v[*i as usize].rec.flags & COMMON == 0)).collect();
     // Programs first, then the repositories, then what most people use.
     let (mut order, mut seen) = (Vec::with_capacity(v.len()), vec![false; v.len()]);
@@ -509,7 +522,7 @@ mod tests {
         let many: String = (0..20).map(|n| format!("d{n}=1\n")).collect();
         let v = packages(&format!("{DB}{many}\n%NAME%\n"), 2);
         assert_eq!((v.len(), v[0].name.as_str(), v[0].base.as_str(), v[1].base.as_str()), (2, "abc", "big", ""));
-        assert_eq!((v[1].own.as_str(), v[1].rec.load, v[1].rec.size, v[1].licence.as_str(), v[1].needs.as_str(), v[1].rec.source), ("Plays media", 2, 2, "GPL  LGPL", "glibc  qt5-base", 2));
+        assert_eq!((v[1].own.as_str(), v[1].rec.load, v[1].rec.size, v[1].licence.as_str(), v[1].needs.as_str(), v[1].rec.source), ("Plays media", 2, 2, "GPL LGPL", "glibc qt5-base", 2));
         assert!(v[0].needs.ends_with("d13 …") && packages("rubbish\n%NAME%\nx\n", 0).is_empty());
     }
     #[test]
@@ -521,8 +534,9 @@ mod tests {
         let v = aur(Slow(plain.as_bytes()), 5, false);
         assert_eq!((v.len(), v[0].base.as_str(), v[0].own.as_str(), v[0].rec.votes, v[0].rec.popular, v[0].rec.flags, v[0].rec.mark), (2, "b", "with } and \" {", 31, 1.5, 0, 0));
         assert_eq!((v[1].rec.flags, v[1].rec.source), (OLD | ALONE, 5));
-        let some = "{\"pages\":2,\"rows\":[{\"Name\":\"bad\",\"Status\":\"unsafe\",\"Score\":8},{\"Name\":\"worse\",\"Status\":\"unsafe\"}]}\n{\"rows\":[{\"Name\":\"new\"}]}";
+        let some = "{\"pages\":2,\"rows\":[{\"Name\":\"bad\",\"Status\":\"unsafe\",\"Score\":8,\"Findings\":[\"Deletes\\nfiles.\",7,\"More.\"]},{\"Name\":\"worse\",\"Status\":\"unsafe\"}]}\n{\"rows\":[{\"Name\":\"new\"}]}";
         assert_eq!(aur(some.as_bytes(), 0, true).iter().map(|d| d.rec.mark).collect::<Vec<_>>(), [8, 1, UNSEEN]);
+        assert_eq!(aur(some.as_bytes(), 0, true)[0].why, "Deletes files. More.");
         assert!(aur(&b""[..], 0, true).is_empty() && aur(&b"<html>{oops}"[..], 0, true).is_empty());
     }
     #[test]

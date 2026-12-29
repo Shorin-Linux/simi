@@ -23,6 +23,7 @@ fn rows(s: &str) -> Vec<Row> {
 /// What programs from Flathub are, for those that don't say it in Chinese themselves.
 pub fn intro() -> impl Iterator<Item = (&'static str, &'static str)> { INTRO.lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('|')).map(|(id, s)| (id.trim(), s.trim())).filter(|(id, s)| !id.is_empty() && !s.is_empty()) }
 /// What has to be installed with a package, itself included.
+#[allow(dead_code)] // Installing asks for it.
 pub fn together(name: &str) -> Vec<String> { all().into_iter().flat_map(|r| r.from).find(|a| a[0] == name).unwrap_or_else(|| vec![name.into()]) }
 
 #[cfg(test)]

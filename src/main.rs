@@ -1,4 +1,5 @@
-//! simi, 安装软件包: installs a package file somebody has downloaded, or what fits this system in its place.
+//! simi. With a file or a link it's 安装软件包, which installs a package somebody has downloaded, or what fits this system in its place.
+//! Without one it's 软件管理, for all the software there is.
 
 mod app;
 mod audit;
@@ -14,8 +15,6 @@ mod image;
 mod install;
 mod look;
 mod makers;
-// Its window comes next.
-#[allow(dead_code)]
 mod manager;
 mod pacman;
 mod pick;
@@ -57,7 +56,7 @@ fn drawing(how: &'static str, done: impl Fn(pictures::Got) + Send + 'static) -> 
 }
 
 fn main() {
-    let Some(a) = std::env::args_os().nth(1) else { eprintln!("用法：simi 文件"); std::process::exit(2) };
+    let Some(a) = std::env::args_os().nth(1) else { return manager::run() };
     match a.to_str() {
         Some("--read") => return read::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
         Some("--list") => return read::serve_list(),

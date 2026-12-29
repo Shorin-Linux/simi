@@ -1,0 +1,343 @@
+//! What 软件管理 is showing, and what can be done with it.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use bowu_core::theme::{self, Theme};
+use bowu_ui::edit::TextEdit;
+use bowu_ui::window::{Side, Waker, Window};
+
+use super::fetch;
+use super::file::{self, File};
+use super::gather::{self, Aur};
+use super::menu::{Cmd, Item, Menu};
+use super::pics::Pics;
+use super::prefs::{Prefs, Review};
+use super::shelf::Kind;
+use super::stock::{Liked, Sort, Stock, Tab, View, nothing};
+use super::tone::{Tone, tone};
+use super::work::{self, Ask, News};
+use super::{seek, shelf};
+use crate::pictures::{Got, Pictures};
+use crate::web::Miss;
+
+/// How often Flathub is asked what's popular, at most.
+const POPULAR: Duration = Duration::from_secs(24 * 3600);
+/// What the distribution itself has.
+const OFFICIAL: [&str; 3] = ["core", "extra", "multilib"];
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Act {
+    /** It's in the way of what's below. */ Nothing, More, /** The button that opens the search, or closes it. */ Find, Field, View, Ups, /** Updates everything. */ All, Tab(Tab), /** Around things, where only the right button does something. */ Side, Blank, Grip, Bar(Strip),
+    Item(u32), /** What the button on its card does. */ Get(u32), Open(u32), Renew(u32), /** Its box in the list. */ Mark(u32),
+    /** Those in the details. */ Source, Read, Remove, Install, Start,
+    /** Below the list. */ Unmark(u32), Clear, Full, Many, /** Searches everything instead of what's installed. */ Wider,
+    /** In a dialog. */ Close, Aurs, Reviews, /** Installs the file, or what fits in its place. */ Take, /** Starts it where it is. */ Run, /** An entry of the menu, or of the one beside it. */ Entry(bool, usize),
+}
+/// What scrolls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Strip { List, Details, Chips }
+impl Strip { pub fn key(self) -> &'static str { match self { Strip::List => "bar-list", Strip::Details => "bar-side", Strip::Chips => "bar-chips" } } }
+
+/// What's to be done to the system. Everything that asks for it ends in `Manager::work`.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Job { Install(Vec<u32>), Remove(Vec<u32>), Renew(Vec<u32>), /** A file, or what it stands for if that isn't in any list. */ File(PathBuf) }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dialog { Settings, File }
+
+pub enum Msg { News(News), Popular(Result<Vec<Liked>, Miss>), Picture(Got), /** The file somebody has chosen, or that nobody could be asked. */ Chosen(Result<Option<PathBuf>, String>), Interface, /** Something may have been installed or removed. */ Changed }
+
+pub struct Manager {
+    pub theme: Theme, pub tone: Tone, pub pics: Pics, pub prefs: Prefs, pub stock: Stock,
+    /** Nothing has been read yet, or only what's installed. */ pub blank: bool, pub bare: bool, /** Something is being fetched or made. */ pub busy: bool,
+    pub tab: Tab, pub words: TextEdit, pub finding: bool, /** What's searched for. */ pub sought: Vec<String>,
+    /** What the list shows, and whether that has to be worked out again. */ pub items: Vec<u32>, stale: bool, /** Counts the lists, so that a frame knows whether it's still the same. */ pub turns: u32, /** The next list begins at its top. */ pub top: bool,
+    /** The one that's shown at the right, as it is in the list. */ pub at: Option<u32>, /** Sources that were chosen instead of the first. */ picked: HashMap<u32, u32>,
+    /** What's ticked, in that order. */ pub chosen: Vec<u32>, /** All of them are shown. */ pub full: bool,
+    liked: Vec<Liked>, pub hot: Vec<u32>, /** Flathub is being asked. */ pub asking: bool,
+    pub dialog: Option<Dialog>, /** What the dialog about a file is about. */ pub file: Option<File>, /** Somebody is choosing one. */ choosing: bool, pub menu: Option<Menu>, /** Something is held over the window. */ pub dropping: bool,
+    pub ui: super::input::Ui,
+    /** What was asked for. The next stage takes it from there: so far nothing on this system is changed. */ #[allow(dead_code)] pub jobs: Vec<Job>,
+    cache: PathBuf, pub to: mpsc::Sender<Msg>, pub from: mpsc::Receiver<Msg>, pub waker: Waker, work: Option<mpsc::Sender<Ask>>, menus: Cell<u64>,
+}
+
+impl Manager {
+    pub fn new(theme: Theme, prefs: Prefs, helper: Pictures, waker: Waker, (to, from): (mpsc::Sender<Msg>, mpsc::Receiver<Msg>), work: Option<mpsc::Sender<Ask>>, cache: PathBuf, began: std::time::Instant) -> Self {
+        let ui = super::input::Ui::new(&prefs, began);
+        Manager {
+            tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helper), theme, prefs, stock: Stock::new(nothing(), vec![]), blank: true, bare: true, busy: true, tab: Tab::Get(0), words: TextEdit::default(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false,
+            at: None, picked: HashMap::new(), chosen: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, ui, jobs: vec![], cache, to, from, waker, work, menus: Cell::new(0),
+        }
+    }
+    /// Once the window is there: looks whether the list is still what it should be, and goes on noticing what changes.
+    pub fn begin(&self) {
+        let (t, k) = (self.to.clone(), self.waker.clone());
+        let tell = move |m: Msg| { t.send(m).ok(); k.wake(); };
+        let t = tell.clone();
+        crate::app::follow_theme(move || t(Msg::Interface));
+        work::watch(move || tell(Msg::Changed));
+        self.ask(Ask::Renew(self.prefs.age));
+    }
+    pub fn ask(&self, a: Ask) { if let Some(w) = &self.work { w.send(a).ok(); } }
+
+    pub fn take(&mut self, m: Msg) {
+        match m {
+            Msg::News(News::Stock(s, there)) => self.turn_to(*s, !there),
+            Msg::News(News::Done) => { self.stale |= self.is_early(); self.busy = false; }
+            Msg::Popular(r) => { self.asking = false; if let Ok(v) = r { self.liked = v; self.warm(); } }
+            Msg::Picture(g) => self.pics.take(g),
+            Msg::Changed => self.ask(Ask::Look),
+            Msg::Chosen(r) => { self.choosing = false; match r { Ok(Some(p)) => self.dropped(p), Ok(None) => {} Err(e) => eprintln!("simi: {e}") } }
+            Msg::Interface => {
+                let t = theme::load();
+                bowu_ui::design::set_motion(theme::motion());
+                if t == self.theme { return; }
+                if t.icon_theme != self.theme.icon_theme { self.pics.turn(&t.icon_theme); }
+                (self.tone, self.theme) = (tone(&t), t);
+            }
+        }
+    }
+    /// Another list. What's shown and chosen stays, as far as it's still there.
+    fn turn_to(&mut self, s: Stock, bare: bool) {
+        let old = std::mem::replace(&mut self.stock, s);
+        let again = |i: &u32| self.stock.again(&old, *i);
+        self.at = self.at.as_ref().and_then(again);
+        self.chosen = self.chosen.iter().filter_map(again).collect();
+        self.picked = self.picked.iter().filter_map(|(a, b)| Some((again(a)?, again(b)?))).collect();
+        (self.blank, self.bare, self.stale) = (false, bare, true);
+        self.pics.forget();
+        // A menu is about something that may be another now.
+        if self.menu.as_ref().is_some_and(|m| m.items.iter().any(|i| matches!(i, Item::Do { cmd: Cmd::Source(_), .. }))) { self.menu = None; }
+        if self.tab == Tab::Hot { self.warm(); } else { self.hot.clear(); }
+    }
+
+    // What's shown
+
+    pub fn is_searching(&self) -> bool { !self.words.text.trim().is_empty() }
+    /// Whether there's an order to choose here.
+    pub fn is_sortable(&self) -> bool { matches!(self.tab, Tab::Get(_) | Tab::Has) && !self.is_searching() }
+    /// What it's in the order of, if that isn't what's most needed.
+    pub fn sort(&self) -> Option<Sort> { self.is_sortable().then(|| self.prefs.sort(self.tab).0) }
+    /// The first list is still being made. What's installed isn't all there is.
+    pub fn is_early(&self) -> bool { self.bare && self.busy && self.tab != Tab::Has }
+    /// Works out the list if anything about it has changed.
+    pub fn settle(&mut self) {
+        if !std::mem::take(&mut self.stale) { return; }
+        self.sought = seek::words(&self.words.text);
+        let (sort, down) = self.prefs.sort(self.tab);
+        self.items = if self.is_early() { vec![] } else if self.sought.is_empty() { self.stock.list(self.prefs.view, self.tab, sort, down, &self.hot) } else { self.stock.search(self.prefs.view, self.tab, &self.sought) };
+        self.turns = self.turns.wrapping_add(1);
+        if !self.at.is_some_and(|a| self.items.contains(&a)) { self.at = self.items.first().copied(); }
+    }
+    pub fn title(&self) -> &'static str {
+        match self.tab { Tab::Has => "已安装", _ if self.is_searching() => "全部", Tab::Up => "更新", Tab::Hot => "热门", Tab::Get(0) => "全部", Tab::Get(c) => super::front::CATS.get(c as usize - 1).copied().unwrap_or("全部") }
+    }
+    pub fn count(&self) -> String { if self.is_searching() { format!("{} / {}", self.items.len(), self.stock.pool(self.prefs.view, self.tab)) } else if self.items.is_empty() { String::new() } else { self.items.len().to_string() } }
+
+    /// The package a program stands for: the source that was chosen, where there's a choice.
+    pub fn source_of(&self, i: u32) -> u32 { if self.prefs.view == View::Cards { self.picked.get(&i).copied().unwrap_or(i) } else { i } }
+    /// The package at the right.
+    pub fn now(&self) -> Option<u32> { self.at.map(|i| self.source_of(i)) }
+    /// Several sources to choose from.
+    pub fn has_choice(&self) -> bool { self.prefs.view == View::Cards && self.at.is_some_and(|i| self.stock.has(i).is_none() && self.stock.same(i).len() > 1) }
+    /// How dangerous it is, if it's known to be and isn't installed anyway.
+    pub fn danger(&self, i: u32) -> Option<u8> { Some(self.stock.rec(i).mark).filter(|m| *m > 0 && *m != shelf::UNSEEN && self.stock.has(i).is_none()) }
+    pub fn is_unseen(&self, i: u32) -> bool { self.stock.rec(i).mark == shelf::UNSEEN && self.stock.kind(i) == Kind::Aur }
+    pub fn is_old(&self, i: u32) -> bool { self.stock.updates().contains(&i) }
+    /// Packages of the repositories are only updated all together.
+    pub fn can_renew(&self, i: u32) -> bool { self.is_old(i) && self.stock.kind(i) != Kind::Repo }
+    pub fn can_mark(&self, i: u32) -> bool { !matches!(self.tab, Tab::Get(_) | Tab::Hot) || self.stock.has(i).is_none() && self.danger(i).is_none() }
+    pub fn source(&self, i: u32) -> &str { let f = self.stock.from(i); if self.stock.kind(i) == Kind::Repo { source(f) } else { f } }
+    /// What there is to say about where it's from.
+    pub fn about_source(&self, i: u32) -> &'static str {
+        match self.stock.kind(i) {
+            Kind::Aur => "用户制作并上传的软件包，不是官方提供的",
+            Kind::Flat => "Flatpak 应用商店，和系统隔离运行，占用空间较大",
+            Kind::Repo if OFFICIAL.contains(&self.stock.from(i)) => "Arch Linux 官方维护的软件",
+            // Put there by hand.
+            Kind::Repo if i >= super::stock::MORE => "",
+            Kind::Repo => "系统里另外添加的第三方软件仓库",
+        }
+    }
+    pub fn site(&self, i: u32) -> Option<String> {
+        let u = self.stock.url(i);
+        if u.starts_with("https://") || u.starts_with("http://") { return Some(u.into()); }
+        match self.stock.kind(i) { Kind::Aur => Some(format!("https://aur.archlinux.org/packages/{}", self.stock.name(i))), Kind::Flat => Some(format!("https://flathub.org/apps/{}", self.stock.name(i))), Kind::Repo => None }
+    }
+    /// What the order is by, where that can be seen.
+    pub fn value(&self, i: u32) -> Option<String> {
+        match self.sort()? {
+            Sort::Size => Some(match self.stock.size(i) { 0 => "大小未知".into(), n => size(n) }),
+            Sort::Time => Some(self.stock.has(i).filter(|o| o.time > 0).map_or_else(String::new, |o| day(o.time))),
+            _ => None,
+        }
+    }
+    /// From which version to which, in the updates.
+    pub fn step(&self, i: u32) -> Option<String> { (self.tab == Tab::Up && !self.is_searching() && self.is_old(i)).then(|| format!("{} → {}", self.stock.version(i), self.stock.newest(i))) }
+
+    // What can be done
+
+    pub fn go(&mut self, t: Tab) {
+        self.tab = t;
+        (self.at, self.dialog, self.finding, self.stale, self.top) = (None, None, false, true, true);
+        self.chosen.clear();
+        self.words = TextEdit::default();
+        if t == Tab::Hot { self.ui.tried = false; self.warm(); }
+    }
+    /// The page of what's popular. It's asked for only when somebody opens it, and once a day at most.
+    fn warm(&mut self) {
+        if self.liked.is_empty() || !self.asking {
+            let (v, old) = fetch::popular(&self.cache, POPULAR);
+            if !v.is_empty() { self.liked = v; }
+            if old && !self.asking && self.work.is_some() && !self.ui.tried { self.asking = true; self.ui.tried = true; let (t, w) = (self.to.clone(), self.waker.clone()); work::popular(self.cache.clone(), move |r| { t.send(Msg::Popular(r)).ok(); w.wake(); }); }
+        }
+        self.hot = if self.liked.is_empty() { vec![] } else { self.stock.popular(&self.liked, crate::flat::is_there()) };
+        self.stale = true;
+    }
+    pub fn view(&mut self, v: View) {
+        if self.prefs.view == v { return; }
+        // The same program goes on being shown.
+        self.at = self.now().map(|i| if v == View::Cards { self.stock.main(i) } else { i });
+        self.prefs.view = v;
+        (self.dialog, self.stale) = (None, true);
+        self.chosen.clear();
+        self.ui.reveal = true;
+        self.prefs.save();
+    }
+    /// The words have changed.
+    pub fn typed(&mut self) {
+        if !self.is_searching() && !self.words.text.is_empty() && self.words.preedit.is_empty() { self.words = TextEdit::default(); }
+        (self.at, self.dialog, self.finding, self.stale, self.top) = (None, None, true, true, true);
+    }
+    pub fn stop_finding(&mut self) {
+        if self.is_searching() { (self.stale, self.top) = (true, true); }
+        (self.words, self.finding) = (TextEdit::default(), false);
+    }
+    pub fn mark(&mut self, i: u32) { if let Some(n) = self.chosen.iter().position(|c| *c == i) { self.chosen.remove(n); } else if self.can_mark(i) { self.chosen.push(i); } }
+    pub fn aim(&mut self, i: u32) { if self.at != Some(i) { self.at = Some(i); self.ui.side.to(0.0); self.ui.side.bar.turn(); } }
+
+    pub fn work(&mut self, j: Job) {
+        // What asks for nothing, or for what must not be done like this, ends here.
+        let only = |v: Vec<u32>, fits: &dyn Fn(u32) -> bool| Some(v.into_iter().filter(|i| fits(*i)).collect::<Vec<_>>()).filter(|v| !v.is_empty());
+        let j = match j {
+            Job::Install(v) => only(v, &|i| self.stock.has(i).is_none()).map(Job::Install),
+            Job::Remove(v) => only(v, &|i| self.stock.has(i).is_some()).map(Job::Remove),
+            Job::Renew(v) => only(v, &|i| self.is_old(i)).map(Job::Renew),
+            Job::File(p) => Some(Job::File(p)),
+        };
+        if let Some(j) = j { self.jobs = vec![j]; }
+    }
+    /// Of one program, what's safe to do right away.
+    pub fn install(&mut self, i: u32) { if self.danger(i).is_none() { self.work(Job::Install(vec![i])); } }
+    pub fn open(&self, i: u32) { if let Some(e) = self.stock.has(i).and_then(|o| o.entry.as_ref()) { crate::app::launch(&e.file); } }
+    pub fn many(&mut self) {
+        let v = std::mem::take(&mut self.chosen);
+        self.full = false;
+        self.work(match self.tab { Tab::Has => Job::Remove(v), Tab::Up => Job::Renew(v), _ => Job::Install(v) });
+    }
+    /// What Enter does to the program that's shown, which is what its coloured or plain button does, but never the red one.
+    pub fn main(&mut self) { let Some(i) = self.now() else { return }; if self.stock.has(i).is_some() { self.open(i); } else { self.install(i); } }
+
+    pub fn menu_at(&mut self, at: [f32; 4], side: Side, items: Vec<Item>, least: f32) {
+        if items.is_empty() { return; }
+        self.menus.set(self.menus.get() + 1);
+        self.ui.light(None);
+        self.menu = Some(Menu { id: self.menus.get(), at, side, items, sub: None, least, wide: None });
+    }
+
+    pub fn run(&mut self, c: Cmd, w: &mut Window) {
+        match c {
+            Cmd::File => self.pick_file(),
+            Cmd::Refresh => { self.go(Tab::Up); self.busy = true; self.ask(Ask::Renew(Duration::ZERO)); }
+            Cmd::View(v) => self.view(v),
+            Cmd::Side => { self.prefs.side ^= true; self.ui.nav.go(self.prefs.side as u8 as f32); self.prefs.save(); }
+            Cmd::Sort(s) => { *self.prefs.sort_mut(self.tab) = (s, matches!(s, Sort::Size | Sort::Time)); self.sorted(); }
+            Cmd::Down => { self.prefs.sort_mut(self.tab).1 ^= true; self.sorted(); }
+            Cmd::Settings => self.dialog = Some(Dialog::Settings),
+            Cmd::Open => if let Some(i) = self.now() { self.open(i); },
+            Cmd::Renew => if let Some(i) = self.now() { self.work(Job::Renew(vec![i])); },
+            Cmd::Get => if let Some(i) = self.now() { self.install(i); },
+            Cmd::Why => {}
+            Cmd::Mark => if let Some(i) = self.at { self.mark(i); },
+            Cmd::Copy => if let Some(i) = self.now() { let n = self.stock.name(i).to_owned(); w.copy_text(&n); },
+            Cmd::Site => if let Some(u) = self.now().and_then(|i| self.site(i)) { work::show(&u); },
+            Cmd::Remove => self.remove(),
+            Cmd::Source(i) => if let Some(a) = self.at { if a == i { self.picked.remove(&a); } else { self.picked.insert(a, i); } },
+            Cmd::Aur(a) => self.set_aur(a),
+            Cmd::Review(r) => self.set_review(r),
+        }
+    }
+    fn sorted(&mut self) { (self.at, self.stale, self.top) = (None, true, true); self.prefs.save(); }
+    pub fn remove(&mut self) { if let Some(i) = self.now() { self.work(Job::Remove(vec![i])); } }
+    fn set_aur(&mut self, a: Aur) {
+        if self.prefs.aur == a { return; }
+        self.prefs.aur = a;
+        self.prefs.save();
+        self.busy = true;
+        self.ask(Ask::Aur(a));
+        self.ask(Ask::Renew(self.prefs.age));
+    }
+    fn set_review(&mut self, r: Review) { self.prefs.review = r; self.prefs.save(); }
+    fn pick_file(&mut self) {
+        if std::mem::replace(&mut self.choosing, true) { return; }
+        let (t, w) = (self.to.clone(), self.waker.clone());
+        std::thread::spawn(move || { t.send(Msg::Chosen(super::choose::file())).ok(); w.wake(); });
+    }
+    /// A file somebody has chosen or dropped on the window.
+    pub fn dropped(&mut self, p: PathBuf) {
+        let w = self.waker.clone();
+        self.file = Some(File::new(p, std::sync::Arc::new(move || w.wake())));
+        self.dialog = Some(Dialog::File);
+        self.menu = None;
+        self.heard();
+    }
+    /// Something more is known about the file. What's installed already is only shown.
+    pub fn heard(&mut self) {
+        let Some(f) = &mut self.file else { return };
+        f.hear();
+        let Some(n) = f.there.take() else { return };
+        let flat = matches!(f.page, file::Page::Flat(_));
+        match [flat, true, false].iter().find_map(|k| self.stock.find(*k, &n).filter(|i| self.stock.has(*i).is_some())) { Some(i) => self.show(i), None => f.page = file::Page::Nothing }
+    }
+    /// Goes to this one, among all of them.
+    fn show(&mut self, i: u32) {
+        self.go(Tab::Get(0));
+        let a = if self.prefs.view == View::Cards { self.stock.main(i) } else { i };
+        if a != i { self.picked.insert(a, i); }
+        (self.at, self.ui.reveal) = (Some(a), true);
+    }
+    /// The one in the lists that was found for the file.
+    pub fn found(&self) -> Option<u32> { match &self.file.as_ref()?.page { file::Page::Match(o) => self.stock.find(o.flat.is_some(), &o.name), _ => None } }
+    /// What the dialog about a file offers.
+    pub fn take_file(&mut self) {
+        if !self.file.as_ref().is_some_and(File::ready) { return; }
+        self.dialog = None;
+        let f = self.file.as_ref().map(|f| (f.path.clone(), matches!(&f.page, file::Page::Match(o) if o.again)));
+        let found = self.found();
+        if let Some(i) = found { self.show(i); }
+        // One that's there, but not whole, is installed like the file itself.
+        match (found, f) { (Some(i), Some((_, false))) => self.work(Job::Install(vec![i])), (_, Some((p, _))) => self.work(Job::File(p)), _ => {} }
+    }
+    /// Where the recipe of a package can be read.
+    pub fn read(&self) { if let Some(i) = self.now() { work::show(&format!("https://aur.archlinux.org/cgit/aur.git/tree/PKGBUILD?h={}", self.stock.base(i))); } }
+}
+
+/// What people call a repository.
+pub fn source(repo: &str) -> &str { if OFFICIAL.contains(&repo) { "官方仓库" } else { repo } }
+/// A size in KiB as it's shown.
+pub fn size(k: u32) -> String { let v = f64::from(k); if k < 1 << 10 { format!("{k} KiB") } else if v < 1024.0 * 1024.0 { format!("{:.1} MiB", v / 1024.0) } else { format!("{:.1} GiB", v / 1024.0 / 1024.0) } }
+fn day(t: i64) -> String { let s = bowu_core::local(std::time::UNIX_EPOCH + Duration::from_secs(t.max(0) as u64), " ", false); s.split(' ').next().unwrap_or_default().into() }
+
+/// What's needed before there's a window: the settings, the list of last time on its way, and somebody to draw icons.
+pub struct Start { pub prefs: Prefs, pub to: mpsc::Sender<Msg>, pub from: mpsc::Receiver<Msg>, pub work: mpsc::Sender<Ask>, pub cache: PathBuf }
+pub fn start(wake: impl Fn() + Send + Clone + 'static) -> Start {
+    let (prefs, cache, (to, from)) = (Prefs::load(), gather::cache(), mpsc::channel());
+    let t = to.clone();
+    let work = work::start(cache.clone(), prefs.aur, move |n| { t.send(Msg::News(n)).ok(); wake(); });
+    work.send(Ask::Open).ok();
+    Start { prefs, to, from, work, cache }
+}

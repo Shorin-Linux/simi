@@ -319,10 +319,12 @@ pub mod tests {
     use bowu_core::theme::Theme;
     use std::sync::{Arc, Mutex, mpsc};
 
-    pub fn opened(font: f32, path: &str, link: Option<Option<crate::flat::Ref>>) -> App {
+    pub fn theme(font: f32) -> Theme {
         let v = [0.5, 0.5, 0.5, 1.0];
-        let theme = Theme { airy: true, chrome: v, view: v, text: v, accent: v, accent_text: v, menu: v, border: v, selected: v, icon_theme: "none".into(), font: "Noto Sans CJK SC".into(), font_size: font };
-        App::new(theme, (crate::drawing("--pictures", |_| {}), crate::drawing("--icon", |_| {})), bowu_ui::window::Waker::idle(), path.into(), { let (a, b) = mpsc::channel(); (b, a) }, (None, link), Arc::default(), std::time::Instant::now())
+        Theme { airy: true, chrome: v, view: v, text: v, accent: v, accent_text: v, menu: v, border: v, selected: v, icon_theme: "none".into(), font: "Noto Sans CJK SC".into(), font_size: font }
+    }
+    pub fn opened(font: f32, path: &str, link: Option<Option<crate::flat::Ref>>) -> App {
+        App::new(theme(font), (crate::drawing("--pictures", |_| {}), crate::drawing("--icon", |_| {})), bowu_ui::window::Waker::idle(), path.into(), { let (a, b) = mpsc::channel(); (b, a) }, (None, link), Arc::default(), std::time::Instant::now())
     }
     pub fn app(font: f32) -> App {
         let mut s = opened(font, &format!("/x/{}.rpm", "a-very-long-name-".repeat(9)), None);

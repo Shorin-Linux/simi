@@ -59,6 +59,8 @@ impl Prefs {
     }
     /// What we don't write ourselves stays as it was set by hand.
     pub fn save(&self) {
+        // Tests have no business with anybody's settings.
+        if cfg!(test) { return; }
         let f = Self::file();
         let own = self.text();
         let old = std::fs::read_to_string(&f).unwrap_or_default();

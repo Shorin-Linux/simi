@@ -468,6 +468,21 @@ impl App {
 // Whoever still installs the icon needs its file.
 impl Drop for App { fn drop(&mut self) { self.stage = None; } }
 
+/// Asks what the desktop looks like by now, and tells whenever that changes.
+pub fn follow_theme(tell: impl Fn() + Send + Clone + 'static) {
+    let t = tell.clone();
+    std::thread::spawn(move || { theme::refresh_interface(); t(); });
+    // Every program's settings are in there, and asking for ours takes a process.
+    let asks = Arc::new(AtomicBool::new(false));
+    let on = Watcher::new(move |_| {
+        tell();
+        if asks.swap(true, Relaxed) { return; }
+        let (asks, tell) = (asks.clone(), tell.clone());
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(250)); asks.store(false, Relaxed); if theme::refresh_interface() { tell(); } });
+    });
+    for d in ["gtk-3.0", "dconf"] { on.add(&bowu_core::config_dir().join(d)); }
+}
+
 pub fn launch(entry: &std::path::Path) { bowu_core::apps::spawn(std::process::Command::new("gio").arg("launch").arg(entry)).ok(); }
 /// The menu entry of an installed package that's most likely the program itself.
 fn entry(name: &str, version: &str, title: &str) -> Option<(PathBuf, crate::formats::Entry)> {
@@ -492,7 +507,7 @@ pub fn keep(b: &[u8], d: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// Where a package is from, if anything vouches for that.
-fn sign(f: &File, path: &std::path::Path, sum: &str, name: &str, version: &str) -> Sign {
+pub fn sign(f: &File, path: &std::path::Path, sum: &str, name: &str, version: &str) -> Sign {
     if let Some((r, _)) = pacman::known_sum(name, version).into_iter().find(|k| k.1 == sum) { return Sign::Repo(r); }
     let mut s = path.as_os_str().to_owned();
     s.push(".sig");
@@ -610,19 +625,8 @@ impl Program for App {
         let bare = self.came < self.asked.borrow().len() || self.stage.is_some() && !self.stage_has_icon() || matches!(self.page, Page::Ask | Page::Done { .. }) && !self.whole && self.face(face).is_none();
         if bare && t < ICONS { w.wake_after(ICONS - t); return false; }
         w.wake_after(PATIENCE.saturating_sub(t));
-        self.spawn(|| { theme::refresh_interface(); Msg::Interface });
-        // They may change while it's open.
         let (t, k) = (self.to.clone(), self.waker.clone());
-        let tell = move || { t.send(Msg::Interface).ok(); k.wake(); };
-        // Every program's settings are in there, and asking for ours takes a process.
-        let asks = Arc::new(AtomicBool::new(false));
-        let on = Watcher::new(move |_| {
-            tell();
-            if asks.swap(true, Relaxed) { return; }
-            let (asks, tell) = (asks.clone(), tell.clone());
-            std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(250)); asks.store(false, Relaxed); if theme::refresh_interface() { tell(); } });
-        });
-        for d in ["gtk-3.0", "dconf"] { on.add(&bowu_core::config_dir().join(d)); }
+        follow_theme(move || { t.send(Msg::Interface).ok(); k.wake(); });
         // The other window did that when it had a look at what's installed.
         if self.stage.is_none() { std::thread::spawn(home::tidy); }
         true
