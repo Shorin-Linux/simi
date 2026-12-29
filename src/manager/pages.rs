@@ -192,7 +192,7 @@ pub fn panel(s: &Manager, l: &Tone, (w, h): (f32, f32)) -> El {
 
 /// Several are to go, and take others along.
 pub fn many(s: &Manager, l: &Tone, h: f32, c: El) -> El {
-    let Some(m) = &s.many else { return c };
+    let Some(m) = s.many.first() else { return c };
     c.child(text(format!("卸载 {} 个软件？", m.count()), HEAD, l.ink).bold().line(21.6)).child(facts(l, vec![("一同卸载", names(&m.along, (((h - REST) / LINE) as usize).max(3), l).grow(1.0))])).child(ends(s, l, vec![("close", "取消", Kindly::Plain, Act::Close), ("gone", "卸载", Kindly::Red, Act::AllGone)]))
 }
 

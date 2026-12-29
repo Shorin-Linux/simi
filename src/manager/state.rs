@@ -68,7 +68,7 @@ pub struct Manager {
     pub ui: super::input::Ui,
     /** What was asked for last. */ #[cfg(test)] pub jobs: Vec<Job>,
     /** Who does it. */ pub lanes: Option<Arc<Lanes>>, pub tasks: Vec<Task>, /** Those that are over, the last one first, until somebody has looked at them. */ pub over: Vec<Over>, pub count: u64, /** Those that go on although the last time was cut off. */ pub anyway: Vec<u64>,
-    /** The list of them is open. */ pub panel: bool, /** One that's shown although nothing in the lists is what it's for. */ pub loose: Option<u64>, /** What's asked before something is removed. */ pub leaving: Option<Leaving>, pub many: Option<Many>, /** The recipe somebody reads, and those that were read, with when that was. */ pub reading: Option<super::viewer::Reading>, pub seen: Vec<(std::time::Instant, Arc<super::recipe::Recipe>)>, /** And those that the AI has looked at, with what came of it. */ pub judged: Vec<(std::time::Instant, Arc<super::recipe::Recipe>, super::review::Verdict)>,
+    /** The list of them is open. */ pub panel: bool, /** One that's shown although nothing in the lists is what it's for. */ pub loose: Option<u64>, /** What's asked before something is removed. */ pub leaving: Option<Leaving>, /** Several each, whose question is asked, or will be once nothing else is. */ pub many: Vec<Many>, /** The recipe somebody reads, and those that were read, with when that was. */ pub reading: Option<super::viewer::Reading>, pub seen: Vec<(std::time::Instant, Arc<super::recipe::Recipe>)>, /** And those that the AI has looked at, with what came of it. */ pub judged: Vec<(std::time::Instant, Arc<super::recipe::Recipe>, super::review::Verdict)>,
     pub cache: PathBuf, pub to: mpsc::Sender<Msg>, pub from: mpsc::Receiver<Msg>, pub waker: Waker, work: Option<mpsc::Sender<Ask>>, menus: Cell<u64>,
 }
 
@@ -77,7 +77,7 @@ impl Manager {
         let ui = super::input::Ui::new(&prefs, began);
         Manager {
             tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helpers), theme, prefs, stock: Stock::new(nothing(), vec![], Default::default()), blank: true, bare: true, busy: true, missed: false, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false,
-            at: None, picked: HashMap::new(), chosen: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, setup: None, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: None, reading: None, seen: vec![], judged: vec![], cache, to, from, waker, work, menus: Cell::new(0),
+            at: None, picked: HashMap::new(), chosen: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, setup: None, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: vec![], reading: None, seen: vec![], judged: vec![], cache, to, from, waker, work, menus: Cell::new(0),
         }
     }
     /// Once the window is there: looks whether the list is still what it should be, and goes on noticing what changes.
@@ -305,7 +305,7 @@ impl Manager {
     pub fn remove(&mut self) { if let Some(i) = self.now() { self.leave(i); } }
     /// Closes whatever is asking something.
     pub fn shut(&mut self) { self.leaving = None; self.close(); }
-    pub fn close(&mut self) { if self.dialog.take() == Some(Dialog::Review) { self.none_chosen(); } self.none_gone(); }
+    pub fn close(&mut self) { match self.dialog.take() { Some(Dialog::Review) => self.none_chosen(), Some(Dialog::Many) => self.none_gone(), _ => {} } }
     fn set_aur(&mut self, a: Aur) {
         if self.prefs.aur == a { return; }
         self.prefs.aur = a;

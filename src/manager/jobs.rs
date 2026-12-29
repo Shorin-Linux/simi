@@ -70,7 +70,7 @@ impl Lanes {
     pub fn stop(&self, id: u64) {
         let mut a = self.all.lock().unwrap();
         for l in &mut a.lanes {
-            if let Some(i) = l.queue.iter().position(|o| o.id == id) { l.queue.remove(i); drop(a); return (self.tell)(id, News::Over(Err(End::Back))); }
+            if let Some(i) = l.queue.iter().position(|o| o.id == id) { if let Some(o) = l.queue.remove(i) { stays_after_all(&o, &mut l.queue); } drop(a); return (self.tell)(id, News::Over(Err(End::Back))); }
             if let Some((_, s)) = l.now.as_ref().filter(|n| n.0 == id) { let s = s.clone(); drop(a); return s.stop(); }
         }
     }
@@ -102,6 +102,7 @@ impl Lanes {
             let mut a = self.all.lock().unwrap();
             (a.lanes[n].now, a.lanes[n].asks) = (None, false);
             if let Err(e) = &r { log.note(&format!("{e:?}")); }
+            if let Err(End::Back) = &r { stays_after_all(&o, &mut a.lanes[n].queue); }
             if a.closed && !matches!(r, Err(End::Back)) { a.after.push((o.title, o.what, r)); continue; }
             drop(a);
             (self.tell)(o.id, News::Over(r));
@@ -283,6 +284,8 @@ fn image(i: &Program, w: &Way, from: f32) -> R<Option<String>> {
     let n = New { file: &i.file, path: &i.path, stamp: i.stamp, image: &i.image, icon: i.icon.as_deref() };
     match home::put(&n, &w.stop.now.cancel, &|p| (w.tell)(install::News::Now(Doing::Install, from + (1.0 - from) * p, true))) { Ok(_) => Ok(None), Err(home::No::Stopped) => Err(End::Back), Err(e) => Err(End::Why(Why::Say(crate::stage::reason(e)))) }
 }
+/// The user has taken back that this one is to go, so it doesn't go along with another one either.
+fn stays_after_all(o: &Order, queue: &mut VecDeque<Order>) { let Work::Drop { name, .. } = &o.work else { return }; for q in queue { if let Work::Drop { may, .. } = &mut q.work { may.retain(|m| m.name != *name); } } }
 /// Without the repository.
 pub fn names(targets: &[String]) -> Vec<&str> { targets.iter().map(|t| t.rsplit('/').next().unwrap_or(t)).collect() }
 fn script(w: What) -> String { format!("{}，但安装脚本出错", w.done()) }
@@ -430,6 +433,15 @@ mod tests {
         }
         assert!(run(&m, go, odd).is_ok());
         assert!(!there("old") && there("new"));
+    }
+    #[test]
+    fn what_is_taken_back_does_not_go_along() {
+        let of = |id, name: &str| Order { id, title: name.into(), what: What::Remove, work: Work::Drop { name: name.into(), may: vec![item("a"), item("b"), item("x")], left: vec![] }, anyway: false, stop: Arc::default() };
+        let l = Lanes::new(|_, _| {});
+        { let mut a = l.all.lock().unwrap(); a.lanes[0].on = true; a.lanes[0].queue.extend([of(1, "a"), of(2, "b")]); }
+        l.stop(2);
+        let a = l.all.lock().unwrap();
+        assert!(a.lanes[0].queue.len() == 1 && matches!(&a.lanes[0].queue[0].work, Work::Drop { may, .. } if *may == [item("a"), item("x")]));
     }
     #[test]
     fn who_goes_first() {

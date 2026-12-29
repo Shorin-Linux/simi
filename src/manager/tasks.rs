@@ -15,7 +15,7 @@ use super::recipe::{self, Known, Make, Recipe, Wish};
 use super::review::{self, Level, Verdict};
 use super::{ai, setup};
 use super::state::{Dialog, Job, Manager, Msg};
-use super::stock::{By, View};
+use super::stock::{By, Tab, View};
 use super::viewer::{self, Reading};
 use super::work::Ask;
 use crate::aur::Odd;
@@ -302,16 +302,36 @@ impl Manager {
             if name.0 { flats.push((id, name.1, user)); } else { tasks.push((id, name.1)); }
         }
         // None of them goes before it's known whether there's something to ask.
-        if tasks.is_empty() { self.looked(Looked::Many(Many { flats, ..Default::default() }, vec![])); } else { self.look(move || { let (m, bad) = many(tasks); Looked::Many(Many { flats, ..m }, bad) }); }
+        if tasks.is_empty() { self.go_all(Many { flats, ..Default::default() }); } else { self.look_many(tasks, flats); }
     }
-    pub fn all_gone(&mut self) {
-        let Some(m) = self.many.take() else { return };
-        self.dialog = None;
+    fn look_many(&self, tasks: Vec<(u64, String)>, flats: Vec<(u64, String, bool)>) { self.look(move || { let (m, bad) = many(tasks); Looked::Many(Many { flats, ..m }, bad) }); }
+    /// Without those that were taken back meanwhile. None if nothing is left, or if it has to be found out once more what goes: that was for all of them together.
+    fn still(&self, m: Many) -> Option<Many> {
+        let name = |id: &u64| self.tasks.iter().find(|t| t.id == *id).map(|t| (*id, t.name.1.clone()));
+        let (tasks, flats): (Vec<_>, Vec<_>) = (m.tasks.iter().filter_map(name).collect(), m.flats.iter().filter(|f| name(&f.0).is_some()).cloned().collect());
+        if tasks.len() < m.tasks.len() && !tasks.is_empty() { self.look_many(tasks, flats); return None; }
+        Some(Many { flats, ..m }).filter(|m| !tasks.is_empty() || !m.flats.is_empty())
+    }
+    fn go_all(&mut self, m: Many) {
         for id in m.tasks { if let Some(n) = self.task_mut(id).map(|t| t.name.1.clone()) { self.queue(id, Work::Drop { name: n, may: m.may.clone(), left: vec![] }, false); } }
         for (t, id, user) in m.flats { self.queue(t, Work::Out { id, user, left: vec![] }, false); }
     }
-    /// Closing that dialog means no.
-    pub fn none_gone(&mut self) { if let Some(m) = self.many.take() { self.tasks.retain(|t| !m.has(t.id)); } }
+    pub fn all_gone(&mut self) {
+        if self.many.is_empty() || self.dialog.take_if(|d| *d == Dialog::Many).is_none() { return; }
+        let m = self.many.remove(0);
+        self.go_all(m);
+    }
+    /// Closing that dialog means no, and they're ticked as before.
+    pub fn none_gone(&mut self) {
+        if self.many.is_empty() { return; }
+        let m = self.many.remove(0);
+        let (gone, left): (Vec<Task>, Vec<Task>) = std::mem::take(&mut self.tasks).into_iter().partition(|t| m.has(t.id));
+        self.tasks = left;
+        if self.tab != Tab::Has || self.prefs.view != View::List { return; }
+        let mut back: Vec<u32> = gone.iter().filter_map(|t| self.stock.find(t.name.0, &t.name.1)).filter(|i| self.can_mark(*i) && !self.chosen.contains(i)).collect();
+        back.append(&mut self.chosen);
+        self.chosen = back;
+    }
 
     pub fn stop_task(&mut self, id: u64) {
         let Some(t) = self.task_mut(id) else { return };
@@ -388,8 +408,15 @@ impl Manager {
     pub fn is_set(&self) -> bool { setup::who(&self.prefs).is_none_or(|w| w.is_whole()) }
     /// Nobody was chosen, so none of them is installed.
     pub fn none_chosen(&mut self) { for id in self.tasks.iter().filter(|t| matches!(t.at, At::Choose(_))).map(|t| t.id).collect::<Vec<_>>() { self.drop_task(id); } }
-    /// Asks who's to do it as soon as nothing else is being asked.
-    pub fn choose_ai(&mut self) { if self.dialog.is_none() && self.menu.is_none() && self.tasks.iter().any(|t| matches!(t.at, At::Choose(_))) { self.set(Dialog::Review); } }
+    /// As soon as nothing else is being asked: whether several may go, or who's to look at recipes.
+    pub fn ask_next(&mut self) {
+        if self.dialog.is_some() || self.menu.is_some() { return; }
+        while !self.many.is_empty() {
+            let m = self.many.remove(0);
+            if let Some(m) = self.still(m) { self.many.insert(0, m); return self.dialog = Some(Dialog::Many); }
+        }
+        if self.tasks.iter().any(|t| matches!(t.at, At::Choose(_))) { self.set(Dialog::Review); }
+    }
     pub fn looked(&mut self, l: Looked) {
         match l {
             Looked::Get(id, r) => {
@@ -429,14 +456,8 @@ impl Manager {
             Looked::Leave(id, f) => if let Some(l) = self.leaving.as_mut().filter(|l| l.id == id) { l.found = Some(f); },
             Looked::Many(m, bad) => {
                 for (id, w) in bad { if let Some(t) = self.task_mut(id) { t.at = At::Failed(w); } }
-                // Those that were taken back meanwhile.
-                let is = |id: u64| self.tasks.iter().any(|t| t.id == id);
-                let m = Many { tasks: m.tasks.into_iter().filter(|id| is(*id)).collect(), flats: m.flats.into_iter().filter(|f| is(f.0)).collect(), ..m };
-                if m.count() == 0 { return; }
-                let quiet = m.along.is_empty() || m.tasks.is_empty();
-                self.none_gone();
-                self.many = Some(m);
-                if quiet { self.all_gone(); } else { self.dialog = Some(Dialog::Many); self.menu = None; }
+                let Some(m) = self.still(m) else { return };
+                if m.along.is_empty() || m.tasks.is_empty() { self.go_all(m); } else { self.many.push(m); }
             }
         }
     }
@@ -758,7 +779,7 @@ mod tests {
             s.start(Job::Install(vec![i]));
             let id = s.tasks[0].id;
             s.looked(Looked::Make(id, Ok((make("delta-bin", parts), go))));
-            s.choose_ai();
+            s.ask_next();
             id
         };
         let said = |s: &Manager| if let At::Decide(d) = &s.tasks[0].at { d.said.iter().map(|x| (x.1, x.2.clone())).collect::<Vec<_>>() } else { panic!("{:?}", s.tasks[0].at) };
@@ -774,7 +795,7 @@ mod tests {
         begin(&mut s, &[("delta-bin", New)], vec![]);
         assert_eq!(s.dialog, Some(Dialog::Settings));
         s.close();
-        s.choose_ai();
+        s.ask_next();
         assert_eq!((s.dialog, s.tasks[0].phase(true)), (Some(Dialog::Review), "等待确认".into()));
         // No is no.
         s.close();
@@ -918,17 +939,70 @@ mod tests {
             assert_eq!(s.tasks[2].at, At::Look);
             let go = if bad { vec![ids[1]] } else { ids[..2].to_vec() };
             s.looked(Looked::Many(Many { tasks: go, may: vec![], along: along.iter().map(|n| (*n).to_owned()).collect(), flats: vec![(ids[2], "org.g.Gamma".into(), true)] }, if bad { vec![(ids[0], Why::Say("no".into()))] } else { vec![] }));
+            s.ask_next();
             (s.dialog, s.tasks.iter().map(|t| t.phase(true)).collect::<Vec<_>>())
         };
         assert_eq!(begin(&[], false), (None, vec!["等待中".into(), "等待中".into(), "等待中".into()]));
         assert_eq!(begin(&[], true), (None, vec!["卸载失败".into(), "等待中".into(), "等待中".into()]));
         assert_eq!(begin(&["lib"], false), (Some(Dialog::Many), vec!["准备中".into(), "准备中".into(), "准备中".into()]));
-        assert_eq!(s.many.as_ref().unwrap().count(), 3);
+        assert_eq!(s.many[0].count(), 3);
         // No is no for all of them.
         s.shut();
-        assert!(s.tasks.is_empty() && s.many.is_none() && s.dialog.is_none());
+        assert!(s.tasks.is_empty() && s.many.is_empty() && s.dialog.is_none());
         // Yes is yes for all, and without any package there's nothing to ask.
         s.start(Job::Remove(vec![flat]));
         assert_eq!((s.tasks.len(), &s.tasks[0].at, s.dialog), (1, &At::Wait, None));
+    }
+    #[test]
+    fn several_that_are_taken_back() {
+        let mut s = manager(View::List);
+        s.go(Tab::Has);
+        s.settle();
+        let of = |s: &Manager, n: &str| s.stock.find(false, n).unwrap();
+        let (a, m) = (of(&s, "alpha"), of(&s, "mine"));
+        let ids = |s: &Manager| s.tasks.iter().map(|t| t.id).collect::<Vec<_>>();
+        let plan = |tasks: Vec<u64>, along: &[&str]| Looked::Many(Many { tasks, may: vec![item("alpha"), item("mine"), item("lib")], along: along.iter().map(|n| (*n).to_owned()).collect(), flats: vec![] }, vec![]);
+        // No brings back what was ticked.
+        s.chosen = vec![m, a];
+        s.many();
+        assert!(s.chosen.is_empty() && s.tasks.len() == 2);
+        s.looked(plan(ids(&s), &["lib"]));
+        s.ask_next();
+        s.close();
+        assert!(s.chosen == [m, a] && s.tasks.is_empty() && s.dialog.is_none());
+        // One is taken back before it's known what goes with them. That was for both, so nothing goes and nothing is asked by it.
+        s.many();
+        let v = ids(&s);
+        s.stop_task(v[0]);
+        s.looked(plan(v.clone(), &["lib"]));
+        s.ask_next();
+        assert!(s.many.is_empty() && s.dialog.is_none() && s.tasks.len() == 1 && s.tasks[0].at == At::Look);
+        s.looked(plan(v[1..].to_vec(), &[]));
+        assert_eq!(s.tasks[0].at, At::Wait);
+        // Neither what's being set nor a question goes away for others, and each gets its answer.
+        s.tasks.clear();
+        s.start(Job::Remove(vec![a]));
+        s.start(Job::Remove(vec![m]));
+        let v = ids(&s);
+        s.set(Dialog::Settings);
+        s.looked(plan(v[..1].to_vec(), &["lib"]));
+        s.ask_next();
+        assert_eq!(s.dialog, Some(Dialog::Settings));
+        s.close();
+        s.ask_next();
+        assert_eq!(s.dialog, Some(Dialog::Many));
+        s.looked(plan(v[1..].to_vec(), &["lib"]));
+        assert_eq!((s.many.len(), s.tasks.len()), (2, 2));
+        s.close();
+        s.ask_next();
+        assert_eq!((s.dialog, ids(&s)), (Some(Dialog::Many), v[1..].to_vec()));
+        s.all_gone();
+        assert!(s.dialog.is_none() && s.many.is_empty() && s.tasks[0].at == At::Wait);
+        // What has nothing to ask doesn't close anything.
+        s.tasks.clear();
+        s.start(Job::Remove(vec![a]));
+        s.set(Dialog::Settings);
+        s.looked(plan(ids(&s), &[]));
+        assert_eq!((s.dialog, &s.tasks[0].at), (Some(Dialog::Settings), &At::Wait));
     }
 }

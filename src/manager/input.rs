@@ -470,7 +470,7 @@ impl Program for Manager {
             Event::Close => return w.close(),
             Event::Up { .. } | Event::Mods(_) | Event::Released | Event::Focus(_) | Event::Data(..) | Event::DragEnd => return,
         }
-        self.choose_ai();
+        self.ask_next();
         self.ui.tidy(self.menu.is_some());
         self.later(w);
         w.redraw();
