@@ -12,6 +12,7 @@ use bowu_core::ops::Progress;
 use bowu_core::process::{self, TempDir};
 
 use crate::{audit, makers, pacman};
+use crate::formats::{bare, has_control, lines};
 use crate::pacman::{FULL, Local, Trouble};
 use crate::table::Row;
 use crate::web::{self, Json, Miss};
@@ -52,9 +53,9 @@ pub struct Info { pub base: String, pub version: String, all: HashMap<String, Ve
 impl Info {
     pub fn read(s: &str) -> Option<Self> {
         let mut i = Info::default();
-        for l in s.lines() {
-            let l = l.trim();
-            let Some((k, v)) = l.split_once('=').map(|(k, v)| (k.trim(), v.trim())).filter(|(k, _)| !k.starts_with('#')) else { continue };
+        for l in lines(s) {
+            let l = bare(l);
+            let Some((k, v)) = l.split_once('=').map(|(k, v)| (bare(k), bare(v))).filter(|(k, _)| !k.starts_with('#')) else { continue };
             match k {
                 "pkgbase" => i.base = v.into(),
                 "pkgname" => i.each.push((v.into(), HashMap::new())),
@@ -97,7 +98,9 @@ impl Info {
     fn scripts(&self) -> Vec<String> { self.beside("install") }
     /// What a package says about itself that isn't what the recipe does. That's what was shown.
     pub fn differs(&self, name: &str, pkginfo: &str) -> Option<String> {
-        let said = |k: &str| -> Vec<&str> { pkginfo.lines().filter_map(|l| l.split_once('=')).filter(|(n, _)| n.trim() == k).map(|(_, v)| v.trim()).collect() };
+        let said = |k: &str| -> Vec<&str> { lines(pkginfo).filter_map(|l| l.split_once('=')).filter(|(n, _)| bare(n) == k).map(|(_, v)| bare(v)).collect() };
+        // To pacman some of these are blanks.
+        if has_control(pkginfo) { return Some("?".into()); }
         // Some only find out which version it is once they have it. The two numbers around it stay.
         let around = |v: &str| { let from = v.find(':').map_or(0, |i| i + 1); let to = v.rfind('-').unwrap_or(v.len()).max(from); (v[..from].to_owned(), v[from..to].to_owned(), v[to..].to_owned()) };
         let (old, new) = (around(&self.version), said("pkgver").first().map(|v| around(v)).unwrap_or_default());
@@ -224,13 +227,13 @@ impl Recipe {
     /// Whether one of these needs makes use of it.
     fn serves(&self, needs: &[String]) -> bool { self.names.iter().any(|n| { let l = self.info.as_local(n); needs.iter().any(|d| crate::versions::fits(&l.name, &l.version, &l.provides, d)) }) }
     /// Whether it says itself that what it needs is only there for browsers.
-    fn wants_browser(&self) -> bool { self.files.iter().find(|f| f.0 == "PKGBUILD").is_some_and(|f| String::from_utf8_lossy(&f.1).lines().any(|l| l.trim_start().starts_with("DLAGENTS") && l.contains("Mozilla"))) }
+    fn wants_browser(&self) -> bool { self.files.iter().find(|f| f.0 == "PKGBUILD").is_some_and(|f| lines(&String::from_utf8_lossy(&f.1)).any(|l| bare(l).starts_with("DLAGENTS") && l.contains("Mozilla"))) }
     /// Whether it does more than pack what's there already. Recipes don't name what base-devel has, and that's a lot to install for nothing.
     fn has_tools(s: &str) -> bool {
         const TOOLS: [&str; 34] = ["autoconf", "autoreconf", "autoheader", "autom4te", "aclocal", "automake", "bison", "yacc", "flex", "lex", "gcc", "g++", "cc", "c++", "cpp", "groff", "troff", "nroff", "libtool", "libtoolize", "m4", "make", "patch", "pkgconf", "pkg-config", "sudo", "makeinfo", "texi2any", "install-info", "which", "debugedit", "perl", "python", "python3"];
-        s.lines().map(str::trim_start).filter(|l| !l.starts_with('#')).any(|l| {
+        lines(s).map(bare).filter(|l| !l.starts_with('#')).any(|l| {
             let l = l.strip_prefix("function ").unwrap_or(l);
-            l.strip_prefix("build").is_some_and(|r| r.trim_start().starts_with(['(', '{'])) || l.split(|c: char| !c.is_ascii_alphanumeric() && !"_+-".contains(c)).any(|w| TOOLS.contains(&w.trim_start_matches(['-', '+'])))
+            l.strip_prefix("build").is_some_and(|r| bare(r).starts_with(['(', '{'])) || l.split(|c: char| !c.is_ascii_alphanumeric() && !"_+-".contains(c)).any(|w| TOOLS.contains(&w.trim_start_matches(['-', '+'])))
         })
     }
     fn makes(&self) -> bool { self.files.iter().filter(|f| f.0 == "PKGBUILD").any(|f| Self::has_tools(&String::from_utf8_lossy(&f.1))) }
@@ -459,6 +462,16 @@ mod tests {
         let r = row("wps-linux-personal.wpscdn.cn");
         assert_eq!(sources(&i, &Allowed::Row(&r)).unwrap(), (vec![Far { name: "wps.deb".into(), url: "https://wps-linux-personal.wpscdn.cn/wps/x.deb?t=1".into(), at: None }], vec!["wps-office-cn.install".into()]));
         for bad in ["", "pkgbase = a", "pkgbase = -a\npkgver = 1\npkgrel = 1\npkgname = a", "pkgbase = a\npkgver = 1 2\npkgrel = 1\npkgname = a"] { assert_eq!(Info::read(bad), None, "{bad}"); }
+    }
+    /// As pacman reads it.
+    #[test]
+    fn what_a_blank_is() {
+        let i = Info::read("pkgbase = a\npkgver = 1\npkgrel = 1\narch = any\n\npkgname = a\n").unwrap();
+        let odd = |more: &str| i.differs("a", &format!("pkgname = a\npkgver = 1-1\n{more}")).is_some();
+        assert!(!odd("# replaces = x\n") && odd("\t replaces = x\n"));
+        for b in ["\u{b}", "\u{c}", "\r"] { assert!(odd(&format!("{b}replaces = x\n")) && odd(&format!("url = a{b}\n")), "{b:?}"); }
+        assert!(i.differs("a", "pkgname = a\u{a0}\npkgver = 1-1\n").is_some());
+        assert!(!Recipe::has_tools("  # make\n") && Recipe::has_tools("\u{a0}# make\n"));
     }
     #[test]
     fn what_a_package_says_of_itself() {

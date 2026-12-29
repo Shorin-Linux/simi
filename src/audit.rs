@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::aur::Info;
+use crate::formats::{bare, lines};
 use crate::plain::{self, World};
 use crate::read::List;
 use crate::unpack::{Part, Sort};
@@ -22,7 +23,7 @@ impl Theirs {
             let name = base(&path);
             if path.split('/').count() < 5 && (p.kind == Sort::Link || p.kind == Sort::File && (p.mode & 0o111 != 0 || !name.contains('.'))) { self.programs.insert(name.into()); }
             if let Some(n) = name.strip_suffix(".desktop") { self.programs.insert(n.into()); }
-            if path.ends_with(".desktop") { for l in String::from_utf8_lossy(&p.text).lines().map(str::trim) { if l.starts_with("X-") { self.words.insert(l.into()); } else if let Some(w) = l.strip_prefix("Exec=").and_then(crate::entry::words) { self.words.extend(w.into_iter().skip(1)); } } }
+            if path.ends_with(".desktop") { for l in lines(&String::from_utf8_lossy(&p.text)).map(bare) { if l.starts_with("X-") { self.words.insert(l.into()); } else if let Some(w) = l.strip_prefix("Exec=").and_then(crate::entry::words) { self.words.extend(w.into_iter().skip(1)); } } }
             match p.kind {
                 Sort::File => {
                     let f = self.files.entry(p.sum).or_default();
@@ -91,7 +92,7 @@ pub fn wrong(m: &Made) -> Option<String> {
         Sort::Folder => m.parts.iter().filter(|q| within(&q.path, &d)).all(|q| match q.kind { Sort::Folder => true, Sort::File => file(&q.path).is_some(), Sort::Link => end_of(&q.path).is_some_and(|e| within(&e, &d)), Sort::Odd => false }),
         _ => false,
     });
-    let rises = |p: &str| file(p).is_some_and(|f| t.files[&f.sum].0 & 0o4000 != 0) || base(p) == "chrome-sandbox" && file(p).is_some_and(|f| t.files[&f.sum].1.iter().any(|a| base(a) == "chrome-sandbox")) && t.script.lines().any(|l| l.contains("chrome-sandbox") && ["4755", "u+s"].iter().any(|w| l.contains(w)));
+    let rises = |p: &str| file(p).is_some_and(|f| t.files[&f.sum].0 & 0o4000 != 0) || base(p) == "chrome-sandbox" && file(p).is_some_and(|f| t.files[&f.sum].1.iter().any(|a| base(a) == "chrome-sandbox")) && lines(&t.script).any(|l| l.contains("chrome-sandbox") && ["4755", "u+s"].iter().any(|w| l.contains(w)));
     let short = m.name.trim_end_matches("-bin");
     // Being called like something else is of no use to it.
     let free = !(m.others)(short);

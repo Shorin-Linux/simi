@@ -13,6 +13,7 @@ use crate::install::{Doing, News, Stop, Why};
 use crate::pacman::{self, Trouble};
 use crate::web::{self, Json};
 use crate::{aur, formats, makers, table};
+use crate::formats::bare;
 
 const ARCH: &str = std::env::consts::ARCH;
 /// Flathub's own.
@@ -46,7 +47,7 @@ pub fn read(f: &File) -> Option<Option<Ref>> {
     s.starts_with("[Flatpak Ref]").then(|| if n == b.len() { None } else { named(s) })
 }
 fn named(s: &str) -> Option<Ref> {
-    let of = |k: &str| s.lines().skip(1).take_while(|l| !l.starts_with('[')).filter_map(|l| l.split_once('=')).find(|l| l.0.trim() == k).map(|l| l.1.trim());
+    let of = |k: &str| s.lines().skip(1).take_while(|l| !l.starts_with('[')).filter_map(|l| l.split_once('=')).find(|l| bare(l.0) == k).map(|l| bare(l.1));
     let r = Ref { id: of("Name")?.into(), branch: of("Branch").unwrap_or("stable").into() };
     (ADDRESS.contains(&of("Url")?.trim_end_matches('/')) && of("IsRuntime") != Some("true") && is_id(&r.id) && is_word(&r.branch) && is_key(&plain(of("GPGKey")?)?)).then_some(r)
 }
@@ -123,8 +124,8 @@ fn flathub() -> Vec<Remote> { if is_there() { remotes(&ask(&["remotes", "--colum
 /// By its key, as anybody can take the name. Its own address first, then for all users first, as flatpak has it.
 fn remotes(s: &str, places: &[PathBuf; 2]) -> Vec<Remote> {
     let mut v: Vec<Remote> = s.lines().filter_map(|l| {
-        let (name, how) = l.split_once('\t').map(|(n, h)| (n.trim(), h))?;
-        let has = |o: &str| how.split(',').any(|h| h.trim() == o);
+        let (name, how) = l.split_once('\t').map(|(n, h)| (bare(n), h))?;
+        let has = |o: &str| how.split(',').any(|h| bare(h) == o);
         if !is_word(name) || has("disabled") || !has("user") && !has("system") { return None; }
         let user = has("user");
         let d = places[usize::from(user)].join("repo");
@@ -141,7 +142,7 @@ fn remotes(s: &str, places: &[PathBuf; 2]) -> Vec<Remote> {
 /// What's set for a remote. The last one counts.
 fn setting<'a>(s: &'a str, name: &str, key: &str) -> Option<&'a str> {
     let (mut on, mut v) = (false, None);
-    for l in s.lines().map(str::trim) { if l.starts_with('[') { on = l == format!("[remote \"{name}\"]"); } else if on && let Some((k, x)) = l.split_once('=') && k.trim() == key { v = Some(x.trim()); } }
+    for l in s.lines().map(bare) { if l.starts_with('[') { on = l == format!("[remote \"{name}\"]"); } else if on && let Some((k, x)) = l.split_once('=') && bare(k) == key { v = Some(bare(x)); } }
     v
 }
 
@@ -157,7 +158,7 @@ pub fn have(id: &str) -> Option<String> {
     let (user, _) = place(id).filter(|_| is_there())?;
     Some(value(&ask(&["info", side(user), id]).out, "Version").map(formats::clean).unwrap_or_default())
 }
-fn value<'a>(s: &'a str, k: &str) -> Option<&'a str> { s.lines().filter_map(|l| l.split_once(':')).find(|l| l.0.trim() == k).map(|l| l.1.trim()) }
+fn value<'a>(s: &'a str, k: &str) -> Option<&'a str> { s.lines().filter_map(|l| l.split_once(':')).find(|l| bare(l.0) == k).map(|l| bare(l.1)) }
 /// Its menu entries. flatpak only lets it have some with its own name.
 pub fn entries(id: &str) -> Vec<PathBuf> {
     let Some((_, d)) = place(id) else { return vec![] };
@@ -197,7 +198,7 @@ fn bytes(s: &str) -> Option<u64> {
 }
 /// A line of what it's about to install: its number, the name, the branch, what's done with it, from where and how much that is.
 fn part(l: &str) -> Option<Part> {
-    let v: Vec<&str> = l.split('\t').map(str::trim).filter(|w| !w.is_empty()).collect();
+    let v: Vec<&str> = l.split('\t').map(bare).filter(|w| !w.is_empty()).collect();
     v.first()?.strip_suffix('.')?.parse::<u32>().ok()?;
     let i = v.iter().position(|w| is_id(w))?;
     (matches!(*v.get(i + 2)?, "i" | "u") && is_word(v[i + 1])).then(|| Part { id: v[i].into(), branch: v[i + 1].into(), load: v.last().and_then(|w| bytes(w)).unwrap_or(0), size: 0 })
@@ -253,7 +254,7 @@ fn plan(r: &Ref, remote: Remote) -> Result<Take, No> {
     let (at, what) = (side(remote.user), format!("app/{}/{ARCH}/{}", r.id, r.branch));
     let all = ask(&["remote-ls", at, "--all", &format!("--arch={ARCH}"), "--columns=ref,runtime,download-size,installed-size", &remote.name]);
     if !all.fine { return Err(no(&all.err)); }
-    let rows = || all.out.lines().map(|l| l.split('\t').map(str::trim).collect::<Vec<_>>());
+    let rows = || all.out.lines().map(|l| l.split('\t').map(bare).collect::<Vec<_>>());
     let base = rows().find(|w| w[0] == what).ok_or(No::Gone)?.get(1).map_or("", |b| *b).to_owned();
     let on = base.split_once('/').filter(|b| is_id(b.0) && b.1.split('/').all(is_word)).ok_or(No::Gone)?.0.to_owned();
     // A copy may be one of what's only for trying, which has the same key.
@@ -261,7 +262,7 @@ fn plan(r: &Ref, remote: Remote) -> Result<Take, No> {
     // It would have to be asked about before it says anything of the rest.
     let runs = format!("runtime/{base}");
     let mut a = vec!["install", at, &remote.name, &what];
-    if !ask(&["list", "--runtime", "--columns=ref"]).out.lines().any(|l| l.trim() == base) { a.push(&runs); }
+    if !ask(&["list", "--runtime", "--columns=ref"]).out.lines().any(|l| bare(l) == base) { a.push(&runs); }
     // Without a terminal it says what it would do, and does nothing.
     let said = ask(&a);
     if let Some(l) = said.out.lines().chain(said.err.lines()).find(|l| l.contains("is end-of-life") && l.contains(&format!(" {} ", r.id))) { return Err(if l.contains("in favor of") { No::Renamed } else { No::Old }); }
@@ -309,7 +310,7 @@ fn step(l: &str) -> Option<(usize, usize, Option<f32>, u64)> {
 }
 
 /// Everything that's installed, only in one of the two places if that's asked for.
-fn refs(user: Option<bool>) -> Option<Vec<String>> { let s = ask(&[&["list", "--all", "--columns=ref"][..], &user.map(side).into_iter().collect::<Vec<_>>()].concat()); s.fine.then(|| s.out.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect()) }
+fn refs(user: Option<bool>) -> Option<Vec<String>> { let s = ask(&[&["list", "--all", "--columns=ref"][..], &user.map(side).into_iter().collect::<Vec<_>>()].concat()); s.fine.then(|| s.out.lines().map(|l| bare(l).to_owned()).filter(|l| !l.is_empty()).collect()) }
 /// Only one at a time, or one that's cancelled could take away what another has just begun to use. As long as the file is there.
 fn alone() -> Option<File> {
     let d = stand().or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)).filter(|p| p.is_dir()).unwrap_or_else(crate::install::logs);
@@ -488,7 +489,7 @@ pub mod tests {
         assert_eq!(on(&remote("x", copy, SAFE), "x\tsystem,filtered\n"), one("x", "Flathub • mirror.example.org"));
         // Its own comes before the others, however they're called.
         assert_eq!(on(&[remote("flathub", copy, SAFE), remote("x", own, SAFE)].concat(), "flathub\tsystem\nx\tsystem\n"), [one("x", "Flathub"), one("flathub", "Flathub • mirror.example.org")].concat());
-        for (url, more) in [(own, ""), (own, "gpg-verify=true"), (own, "gpg-verify-summary=true"), (copy, "gpg-verify=true"), (copy, "gpg-verify=true\ngpg-verify-summary=true\ngpg-verify=false"), (copy, "gpg-verify=true\ngpg-verify-summary=true\ngpgkeypath=/x"), ("file:///x", SAFE), ("metalink=https://a.org/x", SAFE), ("", SAFE)] { assert_eq!(on(&remote("flathub", url, more), "flathub\tsystem\n"), [], "{url} {more}"); }
+        for (url, more) in [(own, ""), (own, "gpg-verify=true"), (own, "gpg-verify-summary=true"), (copy, "gpg-verify=true"), (copy, "gpg-verify=true\ngpg-verify-summary=true\ngpg-verify=false"), (copy, "gpg-verify=true\ngpg-verify-summary=true\ngpgkeypath=/x"), (own, "gpg-verify\u{a0}=true\ngpg-verify-summary=true"), (own, "gpg-verify=true\ngpg-verify-summary=true\u{3000}"), ("file:///x", SAFE), ("metalink=https://a.org/x", SAFE), ("", SAFE)] { assert_eq!(on(&remote("flathub", url, more), "flathub\tsystem\n"), [], "{url} {more}"); }
         for says in ["", "flathub", "flathub\tsystem,disabled", "flathub\tuser", "flathub\tother", "-y\tsystem", "error: Unknown column"] { assert_eq!(on(&[remote("flathub", own, SAFE), remote("-y", own, SAFE)].concat(), says), [], "{says}"); }
         // Somebody else's key, one more than Flathub's, or none.
         let set = remote("flathub", copy, SAFE);

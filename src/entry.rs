@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
 
-use crate::formats::{clean, is_unseen};
+use crate::formats::{bare, clean, is_unseen};
 
 /// Has it stay out of the menu, where some put another entry for themselves.
 const QUIET: (&str, &str) = ("DESKTOPINTEGRATION", "1");
@@ -49,7 +49,7 @@ pub fn start(line: &str) -> Start {
     // Those run something else, as root or from a line of their own, which isn't ours to take apart.
     const OTHERS: [&str; 12] = ["pkexec", "sudo", "gksudo", "gksu", "kdesu", "kdesudo", "su", "sh", "bash", "dash", "zsh", "xdg-su"];
     let files = |w: &[String]| w.iter().find(|w| ["%f", "%F", "%u", "%U"].contains(&w.as_str())).cloned();
-    let Some(w) = words(line) else { return Start { set: vec![], args: line.split_whitespace().map(|w| w.trim_matches(['"', '\''])).find(|w| ["%f", "%F", "%u", "%U"].contains(w)).map(str::to_owned).into_iter().collect() } };
+    let Some(w) = words(line) else { return Start { set: vec![], args: crate::formats::words(line).map(|w| w.trim_matches(['"', '\''])).find(|w| ["%f", "%F", "%u", "%U"].contains(w)).map(str::to_owned).into_iter().collect() } };
     let (mut i, mut set, all) = (0, vec![], files(&w));
     if w.first().is_some_and(|w| w.rsplit('/').next() == Some("env")) { i = 1; }
     // That one is ours to say.
@@ -106,10 +106,10 @@ type Part = (String, Vec<(String, String)>);
 fn parts(s: &str) -> Vec<Part> {
     let mut v: Vec<Part> = vec![];
     for l in s.lines().take(20_000) {
-        let l = l.trim();
+        let l = bare(l);
         if let Some(h) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) { v.push((h.to_owned(), vec![])); continue; }
         let (Some(p), Some((k, x))) = (v.last_mut(), l.split_once('=')) else { continue };
-        let (k, x) = (k.trim(), x.trim());
+        let (k, x) = (bare(k), bare(x));
         let (name, lang) = k.split_once('[').map_or((k, None), |(n, l)| (n, Some(l)));
         let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && lang.is_none_or(|l| l.strip_suffix(']').is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-@.".contains(&b))));
         if !ok || x.len() > LONG || x.contains(|c: char| c.is_control() && c != '\t' || c == '\u{fffd}') || p.1.iter().any(|o| o.0 == k) { continue; }

@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::formats::{bare, has_control, lines, words};
+
 /// What the package has, as far as that's known. Before it's built all of this is only a guess.
 pub struct World<'a> {
     /** Whether that's the makers' own program, or what starts it. */ pub runs: &'a dyn Fn(&str) -> bool,
@@ -14,7 +16,7 @@ pub const GUESS: World = World { runs: &|_| true, holds: &|_| true, rises: &|_| 
 
 /// What a script begins with that starts a program.
 const SHELLS: [&str; 6] = ["#!/bin/sh", "#!/bin/bash", "#!/usr/bin/sh", "#!/usr/bin/bash", "#!/usr/bin/env sh", "#!/usr/bin/env bash"];
-pub fn is_shell(s: &str) -> bool { SHELLS.contains(&s.lines().next().unwrap_or("").trim_end_matches(" -e")) }
+pub fn is_shell(s: &str) -> bool { { let l = lines(s).next().unwrap_or(""); SHELLS.contains(&l.strip_suffix(" -e").unwrap_or(l)) } }
 /// What pacman may run of a script.
 const HOOKS: [&str; 6] = ["pre_install", "post_install", "pre_upgrade", "post_upgrade", "pre_remove", "post_remove"];
 /// What a program may be told by its surroundings: how it draws, and that it's packed.
@@ -46,11 +48,14 @@ const HOMES: [&str; 5] = ["~/.config}", "$HOME/.config}", "${HOME}/.config}", "\
 /// How the lines that say something are told from the others in a list of settings. That's no text, so it's put as one.
 const NOTES: [&str; 3] = ["^[[:space:]]*(#|$)", "^[[:space:]]*#.*", "^[[:space:]]*#"];
 
-struct Reader { c: Vec<char>, i: usize, deep: u8 }
-fn read(s: &str) -> Option<Vec<T>> {
-    if s.len() > 1 << 16 || s.contains(|c: char| c.is_control() && c != '\n' && c != '\t') { return None; }
+/// A blank that isn't one to a shell. In what root runs it's only there to be read.
+fn is_foreign(c: char) -> bool { !c.is_ascii() && c.is_whitespace() }
+
+struct Reader { c: Vec<char>, i: usize, deep: u8, /** For pacman, as root. */ root: bool }
+fn read(s: &str, root: bool) -> Option<Vec<T>> {
+    if s.len() > 1 << 16 || has_control(s) { return None; }
     let s = NOTES.iter().fold(s.to_owned(), |s, n| s.replace(&format!("=~ {n}"), "=~ '#'"));
-    Reader { c: s.chars().collect(), i: 0, deep: 0 }.all('\0')
+    Reader { c: s.chars().collect(), i: 0, deep: 0, root }.all('\0')
 }
 impl Reader {
     fn at(&self, n: usize) -> char { self.c.get(self.i + n).copied().unwrap_or('\0') }
@@ -67,7 +72,7 @@ impl Reader {
                 ('\\', '\n') => self.i += 2,
                 (';', ';') => return None,
                 ('\n' | ';', _) => { v.push(T::End); self.i += 1; }
-                ('#', _) => while !matches!(self.at(0), '\n' | '\0') { self.i += 1; },
+                ('#', _) => while !matches!(self.at(0), '\n' | '\0') { if self.root && is_foreign(self.at(0)) { return None; } self.i += 1; },
                 ('&', '&') => { v.push(T::Op("&&")); self.i += 2; }
                 ('|', '|') => { v.push(T::Op("||")); self.i += 2; }
                 ('|', _) => { v.push(T::Op("|")); self.i += 1; }
@@ -181,7 +186,7 @@ const SAYERS: [(&str, &str); 5] = [
 /// What comes after that, and what may be used of it.
 fn coloured(script: &str) -> (&str, Vec<&'static str>) {
     let (mut rest, mut says) = (script, vec![]);
-    let line = |s: &str| { let l = s.lines().next().unwrap_or("").trim(); l.strip_prefix('_').unwrap_or(l).replace("${_", "${") };
+    let line = |s: &str| { let l = bare(lines(s).next().unwrap_or("")); l.strip_prefix('_').unwrap_or(l).replace("${_", "${") };
     let after = |s: &'_ str| s.find('\n').map_or(s.len(), |i| i + 1);
     while !rest.is_empty() {
         let l = line(rest);
@@ -197,8 +202,9 @@ fn coloured(script: &str) -> (&str, Vec<&'static str>) {
 
 /// What's wrong with a script that pacman runs as root.
 pub fn as_root(script: &str, world: &World) -> Option<String> {
-    let (script, says) = coloured(script);
-    let mut s = Script { says, t: match read(script) { Some(t) => t, None => return Some("?".into()) }, i: 0, root: true, deep: 0, world, vars: HashMap::new(), at: None };
+    let (rest, says) = coloured(script);
+    if has_control(script) || script[..script.len() - rest.len()].contains(is_foreign) { return Some("?".into()); }
+    let mut s = Script { says, t: match read(rest, true) { Some(t) => t, None => return Some("?".into()) }, i: 0, root: true, deep: 0, world, vars: HashMap::new(), at: None };
     let mut seen = HashSet::new();
     loop {
         s.gap();
@@ -216,18 +222,18 @@ pub fn as_root(script: &str, world: &World) -> Option<String> {
 /// What's wrong with a script that starts a program.
 pub fn no_start(script: &str, world: &World) -> Option<String> {
     if !is_shell(script) { return Some("?".into()); }
-    let Some(t) = read(script) else { return Some("?".into()) };
+    let Some(t) = read(script, false) else { return Some("?".into()) };
     Script { t, i: 0, root: false, deep: 0, world, vars: HashMap::new(), at: None, says: vec![] }.list(&[""]).err()
 }
 const KEYS: [&str; 21] = ["Version", "Encoding", "Name", "GenericName", "Comment", "Keywords", "Icon", "Terminal", "Categories", "MimeType", "StartupNotify", "StartupWMClass", "NoDisplay", "Hidden", "OnlyShowIn", "NotShowIn", "TryExec", "Path", "Actions", "PrefersNonDefaultGPU", "SingleMainWindow"];
 /// What's wrong with a menu entry.
 pub fn odd_entry(text: &str, world: &World) -> Option<String> {
     let mut any = false;
-    for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+    for l in lines(text).map(bare).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let bad = || Some(l.chars().take(200).collect());
         if l.contains(char::is_control) { return bad(); }
         if l == "[Desktop Entry]" || l.starts_with("[Desktop Action ") && l.ends_with(']') { any = true; continue; }
-        let Some((k, v)) = l.split_once('=').map(|(k, v)| (k.trim(), v.trim())).filter(|_| any) else { return bad() };
+        let Some((k, v)) = l.split_once('=').map(|(k, v)| (bare(k), bare(v))).filter(|_| any) else { return bad() };
         let (name, lang) = k.split_once('[').map_or((k, ""), |(n, l)| (n, l));
         // Some would run what's in one that's called `Name[$e]`.
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || !lang.is_empty() && !lang.strip_suffix(']').is_some_and(|l| l.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-@.".contains(&b))) { return bad(); }
@@ -305,7 +311,7 @@ impl Script<'_> {
         let (name, a) = (a[0], &a[1..]);
         // What they're given makes no difference, as none may look at it.
         if HOOKS.contains(&name) && a.iter().all(|a| is_text(a) || matches!(only(a), Some("@" | "1" | "2"))) { return Ok(()); }
-        if !a.iter().all(|a| is_text(a)) { return no(w); }
+        if !a.iter().all(|a| is_text(a)) || !["echo", "printf"].contains(&name) && !self.says.contains(&name) && a.iter().any(|a| a.contains(is_foreign)) { return no(w); }
         let options = |s: &str, a: &str| a.starts_with('-') && a.len() > 1 && a[1..].chars().all(|c| s.contains(c));
         let path = |p: &str, ends: &[&str]| ends.contains(&p.trim_start_matches('/').trim_end_matches('/'));
         let ok = match name {
@@ -429,10 +435,10 @@ pub fn unfit(files: &[(String, Vec<u8>)], scripts: &[String]) -> Option<String> 
         let text = String::from_utf8_lossy(b);
         let low = name.to_ascii_lowercase();
         let end = low.rsplit_once('.').map_or("", |e| e.1);
-        let bad = if name == "PKGBUILD" { text.lines().map(str::trim_start).filter(|l| !l.starts_with('#')).find_map(|l| { let f = l.split_whitespace().next()?; CHANGERS.contains(&f).then(|| f.to_owned()) }).or_else(|| takes_all(&text)) }
+        let bad = if name == "PKGBUILD" { lines(&text).map(bare).filter(|l| !l.starts_with('#')).find_map(|l| { let f = words(l).next()?; CHANGERS.contains(&f).then(|| f.to_owned()) }).or_else(|| takes_all(&text)) }
             else if scripts.contains(name) { as_root(&text, &GUESS) }
             else if end == "desktop" { odd_entry(&text, &GUESS) }
-            else if matches!(end, "patch" | "diff") { let mut t = text.lines().filter_map(|l| l.strip_prefix("+++ ")).peekable(); (t.peek().is_none() || t.any(|t| !t.split('\t').next().unwrap_or("").trim().ends_with(".desktop"))).then(|| "patch".into()) }
+            else if matches!(end, "patch" | "diff") { let mut t = lines(&text).filter_map(|l| l.strip_prefix("+++ ")).peekable(); (t.peek().is_none() || t.any(|t| !bare(t.split('\t').next().unwrap_or("")).ends_with(".desktop"))).then(|| "patch".into()) }
             else if text.starts_with("#!") { no_start(&filled(&text), &GUESS) }
             else { (!["png", "svg", "xpm", "ico", "xml", "md", "txt", "html", "pdf", "rtf", "1", "asc", "sig", "license", "changelog", "install", "in", ""].contains(&end)).then(String::new) };
         if let Some(w) = bad { return Some(format!("{name}: {w}")); }
@@ -442,9 +448,9 @@ pub fn unfit(files: &[(String, Vec<u8>)], scripts: &[String]) -> Option<String> 
 /// Whether it packs everything where the downloads are, and with that what's only a link to them.
 fn takes_all(build: &str) -> Option<String> {
     let mut at = true;
-    build.lines().map(str::trim).find_map(|l| {
-        let bare = l.replace(['"', '{', '}'], "");
-        let w: Vec<&str> = bare.split_whitespace().collect();
+    lines(build).map(bare).find_map(|l| {
+        let l = l.replace(['"', '{', '}'], "");
+        let w: Vec<&str> = words(&l).collect();
         match w[..] { [.., "()"] => at = true, [n, ..] if n.ends_with("()") => at = true, ["cd", to, ..] => at = to.trim_end_matches([';', '/']) == "$srcdir", _ => {} }
         (matches!(w.first(), Some(&"cp" | &"mv")) && w.iter().any(|w| at && matches!(*w, "*" | "./*" | "." | "./") || matches!(*w, "$srcdir/*" | "$srcdir/." | "$srcdir" | "$srcdir/")) && l.contains("pkgdir")).then(|| l.to_owned())
     })
@@ -493,6 +499,16 @@ mod tests {
         assert_eq!(as_root(&NOTE.replace("{_", "{").replace("\n_", "\n"), &GUESS), None);
         for (a, b) in [("", ""), ("    printf", "\tprintf"), ("%s${_all_off}\\n\" \"$1\"", "$1${_all_off}\\n\"")] { assert_eq!(as_root(&NOTE.replace(a, b), &GUESS), None, "{a}"); }
         for (a, b) in [("%s$", "%s $(evil)$"), ("tput bold", "evil"), ("setaf 4", "setaf 4; evil"), ("note() {", "echo() {"), ("note() {", "note() { evil"), ("$1\"\n}", "$1\"\n evil\n}"), ("$1\"\n}", "$1\" >/etc/x\n}"), ("$1\"\n}", "$1\"\n} >/etc/x"), ("$1\"\n}\n", "$1\"\n}; evil\n"), ("_bold=", "PATH="), ("\"Called: 'a'\"", "$(evil)"), ("\"Called: 'a'\"", "\"$x\""), ("\"Called: 'a'\"", "a b"), ("\"Called: 'a'\"", "%n"), ("\"Called: 'a'\"", "'a\\x'"), ("    note", "    msg_blue"), ("# Colored\n", "x='\n"), ("# Colored\n", "cat <<E\n"), ("# Colored\n", "post_upgrade() {\n  echo a\n}\n")] { assert!(NOTE.contains(a) && as_root(&NOTE.replacen(a, b, 1), &GUESS).is_some(), "{b}"); }
+        // To a shell only a space and a tab are blanks, and only one sign ends a line.
+        for b in ["\u{a0}", "\u{3000}", "\u{2003}", "\u{2028}", "\u{85}", "\u{b}", "\u{c}", "\r"] {
+            for s in ["_#;evil\n", "# a_\n", "#_evil\n", "_\n", "# a_evil\n"] { let s = s.replace('_', b); assert!(as_root(&format!("{s}{ok}"), &GUESS).is_some() && as_root(&format!("{ok}{s}"), &GUESS).is_some() && as_root(&format!("{s}{NOTE}"), &GUESS).is_some(), "{s:?}"); }
+            for (a, c) in [("note() {", "note() {_"), ("    printf", "_printf"), ("_all_off=\"$", "_#\n_all_off=\"$"), ("post_install() {", "post_install() {_")] { assert!(as_root(&NOTE.replacen(a, &c.replacen('_', b, 1), 1), &GUESS).is_some(), "{c} {b:?}"); }
+            for l in ["_echo a", "echo_a", "echo a_", "echo a_# b", "chmod 755 \"/opt/a_\"", "[ -f \"/a_\" ]", "true #_"] { assert!(root(&l.replace('_', b)).is_some(), "{l} {b:?}"); }
+            assert_eq!(root(&format!("echo \"a{b}b\"\ncat <<E\na{b}b\nE")).is_none(), !b.contains(char::is_control), "{b:?}");
+            assert!(starts(&format!("{b}#;evil")).is_some() && starts(&format!("exec /opt/a/a{b}\"$@\"")).is_some(), "{b:?}");
+            assert!(odd_entry(&format!("[Desktop Entry]\n{b}#Exec=evil\nExec=a\n"), &GUESS).is_some() && odd_entry(&format!("[Desktop Entry]\nExec{b}=a\n"), &GUESS).is_some(), "{b:?}");
+            assert!(unfit(&[("PKGBUILD".into(), format!("build() {{\n {b}#;x\n\tpatch{b}\n  patch a\n}}\n").into_bytes())], &[]).is_some());
+        }
         // Only what's in the package, and has these rights from them.
         let w = World { holds: &|p| p == "/opt/a/a", rises: &|p| p == "/opt/a/chrome-sandbox", ..GUESS };
         for (l, ok) in [("chmod 755 /opt/a/a", true), ("chmod 755 /opt/a/b", false), ("chmod 4755 /opt/a/chrome-sandbox", true), ("chmod u+s /opt/b/chrome-sandbox", false), ("chmod 4755 /opt/a/a", false)] { assert_eq!(as_root(&format!("post_install() {{ {l}; }}"), &w).is_none(), ok, "{l}"); }

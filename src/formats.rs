@@ -32,6 +32,12 @@ pub fn clean(s: &str) -> String {
 }
 /// The same for more than one line.
 pub fn clean_lines(s: &str) -> String { s.lines().take(LINES).map(|l| { let l = l.replace('\t', "    "); let n = l.len() - l.trim_start().len(); format!("{}{}", " ".repeat(n.min(40)), clean(&l)) }).collect::<Vec<_>>().join("\n").trim_end().to_owned() }
+/// Text that a shell, pacman or glib reads as well, as they have it: a line ends only there, and only these two are blanks. Rust's own count many more, and what's a note to one could be a command to the other.
+pub fn lines(s: &str) -> std::str::Split<'_, char> { s.split('\n') }
+pub fn bare(s: &str) -> &str { s.trim_matches([' ', '\t']) }
+pub fn words(s: &str) -> impl DoubleEndedIterator<Item = &str> { s.split([' ', '\t']).filter(|w| !w.is_empty()) }
+/// Signs that aren't there to be read.
+pub fn has_control(s: &str) -> bool { s.contains(|c: char| c.is_control() && c != '\n' && c != '\t') }
 
 /// A .PKGINFO. None if it lacks what every package has.
 pub fn pkginfo(b: &[u8]) -> Option<Facts> {
@@ -143,7 +149,7 @@ pub fn any_entry(s: &str, lang: &str) -> Option<(Entry, bool)> {
     let (mut e, mut best, mut app) = (Entry::default(), 0, false);
     for l in body.lines().skip(1).take_while(|l| !l.starts_with('[')) {
         let Some((k, v)) = l.split_once('=') else { continue };
-        let (k, v) = (k.trim(), v.trim());
+        let (k, v) = (bare(k), bare(v));
         match k {
             "Type" => app = v == "Application", "Icon" => e.icon = clean(v), "Exec" => e.exec = v.into(), "Terminal" => e.terminal = v == "true", "Categories" => e.kinds = v.into(), "NoDisplay" | "Hidden" => e.hidden |= v == "true",
             _ => {
