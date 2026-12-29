@@ -266,7 +266,7 @@ impl Job {
             if rest.is_empty() { lists.lay(); return Ok(()); }
             loads = self.now(&how("-Su"), &torn, &rest)?.1;
         }
-        if loaded(&stores(), &loads) < loads.iter().map(|l| l.0).sum() { pacman(&how("-Suw"), &torn, Some(input), &loads)?; }
+        if loads.iter().any(|l| l.0 > 0) { pacman(&how("-Suw"), &torn, Some(input), &loads)?; }
         self.again(input, |input| {
             // Still what it was before all that was downloaded.
             let (now, loads) = self.now(&how("-Su"), &torn, &rest)?;
@@ -291,7 +291,7 @@ impl Job {
     fn go(&self, op: &str, what: &[&str], input: &mut Input, brought: &mut Vec<Brought>) -> R<()> {
         let cut = mend(&self.plan)?;
         let (now, loads) = self.now(&[op], what, &self.plan)?;
-        if loaded(&stores(), &loads) < loads.iter().map(|l| l.0).sum() { pacman(&[&format!("{op}w")], what, Some(input), &loads)?; }
+        if loads.iter().any(|l| l.0 > 0) { pacman(&[&format!("{op}w")], what, Some(input), &loads)?; }
         if input.wants_out() { return Err(No("stopped".into())); }
         // The packages' files are all here by now, to see what's in them.
         let stores = stores();
@@ -561,14 +561,12 @@ fn stores() -> Vec<PathBuf> {
     if v.is_empty() { v.push("/var/cache/pacman/pkg".into()); }
     v
 }
-/// How many bytes of these are there. Unfinished ones are in a folder of their own.
-fn loaded(stores: &[PathBuf], loads: &[(u64, String)]) -> u64 {
-    let mut dirs = stores.to_vec();
-    dirs.extend(unfinished(stores));
-    loads.iter().map(|(size, name)| dirs.iter().flat_map(|d| [d.join(name), d.join(format!("{name}.part"))]).filter_map(|p| fs::symlink_metadata(p).ok()).map(|m| m.len()).max().unwrap_or(0).min(*size)).sum()
-}
+/// How many bytes of each of these are in one of the folders. Unfinished ones have another name.
+fn there(dirs: &[PathBuf], loads: &[(u64, String)]) -> Vec<u64> { loads.iter().map(|(_, name)| dirs.iter().flat_map(|d| [d.join(name), d.join(format!("{name}.part"))]).filter_map(|p| fs::symlink_metadata(p).ok()).map(|m| m.len()).max().unwrap_or(0)).collect() }
+/// How much of what was still to come has come. pacman goes on where it was the last time, and what it says is to come is only the rest.
+fn loaded(now: &[u64], before: &[u64], loads: &[(u64, String)]) -> u64 { now.iter().zip(before).zip(loads).map(|((n, b), l)| n.saturating_sub(*b).min(l.0)).sum() }
 
-/// pacman's folders for unfinished downloads.
+/// pacman's folders for unfinished downloads. It never uses one again.
 fn unfinished(stores: &[PathBuf]) -> Vec<PathBuf> { stores.iter().flat_map(|s| fs::read_dir(s).into_iter().flatten().flatten()).filter(|e| e.file_name().to_string_lossy().starts_with("download-")).map(|e| e.path()).collect() }
 
 /// Runs pacman and passes on what it says. With `input`, it can be stopped: pacman lets go of its lock then.
@@ -577,7 +575,7 @@ fn pacman(how: &[&str], what: &[&str], input: Option<&mut Input>, loads: &[(u64,
 fn pacman_told(how: &[&str], what: &[&str], input: Option<&mut Input>, loads: &[(u64, String)], gone: Option<&[Item]>) -> R<()> {
     let stores = stores();
     let old = unfinished(&stores);
-    let r = run(how, what, input, loads, &stores, gone);
+    let r = run(how, what, input, loads, (&stores, &old), gone);
     // It forgets an empty one whenever nothing had to be loaded. As it had the lock until now, a new one that isn't brand new is its own.
     let own = |p: &PathBuf| !old.contains(p) && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_millis(100)));
     for p in unfinished(&stores).iter().filter(|p| own(p)) { fs::remove_dir(p).ok(); }
@@ -593,7 +591,7 @@ fn answer(q: &str, gone: &[Item]) -> Option<&'static str> {
 }
 /// Whether a program waits for something to be typed. Then all it has said is on its way already, and the last of it is a question.
 fn waits(pid: u32) -> bool { fs::read_to_string(format!("/proc/{pid}/syscall")).is_ok_and(|s| s.starts_with(&format!("{} 0x0 ", libc::SYS_read))) }
-fn run(how: &[&str], what: &[&str], mut input: Option<&mut Input>, loads: &[(u64, String)], stores: &[PathBuf], gone: Option<&[Item]>) -> R<()> {
+fn run(how: &[&str], what: &[&str], mut input: Option<&mut Input>, loads: &[(u64, String)], (stores, old): (&[PathBuf], &[PathBuf]), gone: Option<&[Item]>) -> R<()> {
     let mut fds = [0; 2];
     // SAFETY: a new pipe, whose ends belong to nobody else.
     let (from, to) = unsafe { if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 { return no("pipe"); } (File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
@@ -609,6 +607,7 @@ fn run(how: &[&str], what: &[&str], mut input: Option<&mut Input>, loads: &[(u64
     drop(c);
     let mut tell = child.stdin.take();
     let all: u64 = loads.iter().map(|l| l.0).sum();
+    let before = there(stores, loads);
     let (mut from, mut line, mut stopped, mut locked, mut other) = (from, vec![], false, false, false);
     // All of them, as a key in a terminal would: another process does the downloading.
     let end = |pid: u32| unsafe { libc::kill(-(pid as i32), libc::SIGINT); };
@@ -635,7 +634,7 @@ fn run(how: &[&str], what: &[&str], mut input: Option<&mut Input>, loads: &[(u64
             while Instant::now() < late && unsafe { libc::poll(f.as_mut_ptr(), 1, 100) } == 0 {}
         }
         if let Some(i) = &mut input && !stopped && i.wants_out() { stopped = true; end(child.id()); }
-        if !loads.is_empty() && told.elapsed() >= Duration::from_millis(250) { told = Instant::now(); say(&format!("load {} {all}", loaded(stores, loads))); }
+        if !loads.is_empty() && told.elapsed() >= Duration::from_millis(250) { told = Instant::now(); let dirs: Vec<_> = stores.iter().cloned().chain(unfinished(stores).into_iter().filter(|d| !old.contains(d))).collect(); say(&format!("load {} {all}", loaded(&there(&dirs, loads), &before, loads))); }
     }
     if !line.is_empty() { say(&format!("say {}", String::from_utf8_lossy(&line))); }
     let ok = child.wait().is_ok_and(|s| s.success());
@@ -748,10 +747,20 @@ mod tests {
     #[test]
     fn counts_what_has_come() {
         let d = std::env::temp_dir().join(format!("simi-root-{}", std::process::id()));
-        fs::create_dir_all(d.join("download-ab")).unwrap();
-        fs::write(d.join("a"), [0; 10]).unwrap();
-        fs::write(d.join("download-ab/b.part"), [0; 7]).unwrap();
-        assert_eq!(loaded(&[d.clone()], &[(10, "a".into()), (20, "b".into()), (5, "c".into())]), 17);
+        let new = d.join("download-ab");
+        fs::create_dir_all(&new).unwrap();
+        // 20 and 9 bytes, one of them had 8 before; 6 of the next have come, and nothing of the last.
+        let loads = [(12, "a".to_owned()), (9, "b".into()), (6, "c".into()), (5, "e".into())];
+        fs::write(d.join("a.part"), [0; 8]).unwrap();
+        let before = there(&[d.clone()], &loads);
+        assert_eq!((&before[..], loaded(&before, &before, &loads)), (&[8, 0, 0, 0][..], 0));
+        fs::rename(d.join("a.part"), new.join("a.part")).unwrap();
+        fs::write(new.join("a.part"), [0; 11]).unwrap();
+        fs::write(d.join("b"), [0; 9]).unwrap();
+        fs::write(new.join("c.part"), [0; 6]).unwrap();
+        assert_eq!(loaded(&there(&[d.clone(), new.clone()], &loads), &before, &loads), 3 + 9 + 6);
+        fs::write(d.join("a"), [0; 20]).unwrap();
+        assert_eq!(loaded(&there(&[d.clone(), new], &loads), &before, &loads), 12 + 9 + 6);
         fs::remove_dir_all(d).unwrap();
     }
 }
