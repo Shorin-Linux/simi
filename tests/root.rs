@@ -38,5 +38,5 @@ fn keeps(what: &[&str]) -> Option<bool> {
 fn keeps_nothing_it_was_given() {
     let Some(other) = keeps(&["sh", "-c", "echo ready; read x; true"]) else { return };
     assert!(other, "any other program would keep it");
-    assert_eq!(keeps(&["/simi-root"]), Some(false));
+    assert_eq!(keeps(&["/simi-root", "manage"]), Some(false));
 }

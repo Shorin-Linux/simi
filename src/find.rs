@@ -23,6 +23,8 @@ pub struct Offer {
     /** From Flathub, and nothing of the above then. */ pub flat: Option<flat::Take>,
 }
 impl Offer {
+    /// What pacman is asked for, as it's in the plan.
+    pub fn wanted(&self) -> Vec<crate::check::Item> { self.plan.items.iter().filter(|i| self.targets.contains(&format!("{}/{}", i.repo, i.name))).cloned().collect() }
     /// What comes with it: what it needs itself first, then the rest, also what's only there for building.
     pub fn brings(&self) -> Vec<String> {
         if let Some(f) = &self.flat { return f.needs(&self.name); }

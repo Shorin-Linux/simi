@@ -1,6 +1,6 @@
 //! The part of simi that runs as root, started by pkexec after the password.
 //!
-//! It takes no arguments and believes nothing it's told. A job comes in as lines on stdin, an answer goes out as lines on stdout. Two jobs there are: `get`, packages from pacman's own repositories, and `put`, package files whose bytes follow the job. No path ever comes in, so there's none to swap. The files are copied to where only root gets, and their sums compared with those of what the user was shown. Before pacman may do anything, it says what it would do, and that has to be what the user was shown as well.
+//! It believes nothing it's told. Its only argument says what it was allowed to do: `install`, for the window about one file, or `manage`, for the one about all software. A job comes in as lines on stdin, an answer goes out as lines on stdout. Two jobs there always are: `get`, packages from pacman's own repositories, and `put`, package files whose bytes follow the job. Whoever may manage can also `drop` packages, and see installed ones go that a new one can't be together with. No path ever comes in, so there's none to swap. The files are copied to where only root gets, and their sums compared with those of what the user was shown. Before pacman changes anything, what it's about to do is compared with what the user has agreed to, and it's never asked to do more. That goes for what would be removed as well.
 //!
 //! Two things it does on its own. What it installed only for building goes again at the end, however that came. And what an installation left behind that was cut off is put in order, if it's about the same package.
 
@@ -36,12 +36,19 @@ fn main() {
         // Closing the window or the terminal is no reason to stop half way.
         libc::setsid();
     }
-    if std::env::args_os().len() != 1 || std::env::set_current_dir("/").is_err() { std::process::exit(1); }
+    let manages = match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() { [a] if a == "install" => false, [a] if a == "manage" => true, _ => std::process::exit(1) };
+    if std::env::set_current_dir("/").is_err() { std::process::exit(1); }
     apart();
     let (mut input, mut aside): (_, Vec<Brought>) = (Input { bytes: vec![], over: false }, vec![]);
     say("ready");
-    // After one that failed it's over. The window asks for the password again before it tries anew.
-    while let Some(j) = input.job() { match j.and_then(|j| j.run(&mut input, &mut aside)) { Ok(()) => say("done"), Err(No(e)) => { say(&e); break; } } }
+    while let Some(j) = input.job(manages) {
+        let read = j.is_ok();
+        let r = j.and_then(|j| j.run(&mut input, &mut aside));
+        let fine = r.is_ok();
+        match r { Ok(()) => say("done"), Err(No(e)) => say(&e) }
+        // About one file it's over after one that failed: the window asks for the password again before it tries anew. With many, the others were agreed to all the same. But what can't be understood is nobody's.
+        if !fine && !(manages && read) { break; }
+    }
     clear(&aside);
 }
 
@@ -85,7 +92,7 @@ impl Input {
         }
     }
     /// The next job, or None once the window's gone.
-    fn job(&mut self) -> Option<R<Job>> {
+    fn job(&mut self, manages: bool) -> Option<R<Job>> {
         let mut lines = vec![];
         loop {
             let l = self.line()?;
@@ -95,7 +102,16 @@ impl Input {
             lines.push(l);
             if lines.len() > 20_000 { return None; }
         }
-        Some(Job::read(&lines).ok_or(No("fail job".into())))
+        Some(Job::read(&lines, manages).ok_or(No("fail job".into())))
+    }
+    /// Leaves out so many bytes, so that what comes next is what it's taken for.
+    fn skip(&mut self, mut n: u64) {
+        while n > 0 {
+            if self.bytes.is_empty() && !self.more() { return; }
+            let k = (self.bytes.len() as u64).min(n);
+            self.bytes.drain(..k as usize);
+            n -= k;
+        }
     }
     /// Whether the window wants to stop, or is gone. Doesn't wait.
     fn wants_out(&mut self) -> bool {
@@ -108,19 +124,24 @@ impl Input {
 
 #[derive(Debug, PartialEq)]
 struct Sent { size: u64, sum: String, name: String, version: String }
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+enum Kind { #[default] Get, Put, Drop }
 #[derive(Debug, PartialEq, Default)]
-struct Job { /** Repository packages asked for. */ want: Vec<Item>, /** Only there for others. */ aside: bool, /** One that was cut off left its lock, and the user wants to go on. */ left: bool, /** To stay, although they were only there for others. */ keep: Vec<String>, files: Vec<Sent>, /** All that may be installed. */ plan: Vec<Item> }
+struct Job { kind: Kind, /** Packages asked for: of a repository, or to be removed. */ want: Vec<Item>, /** Installed ones that go, as they can't be together with a new one. */ gone: Vec<Item>, /** Of the files, those that are only there for others. */ deps: Vec<String>, /** Only there for others. */ aside: bool, /** One that was cut off left its lock, and the user wants to go on. */ left: bool, /** To stay, although they were only there for others. */ keep: Vec<String>, files: Vec<Sent>, /** All that may be installed, or removed. */ plan: Vec<Item> }
 impl Job {
-    fn read(lines: &[String]) -> Option<Self> {
+    fn read(lines: &[String], manages: bool) -> Option<Self> {
         let (kind, rest) = lines.split_first()?;
-        let mut j = Job { aside: kind == "get aside", ..Default::default() };
-        let put = match kind.as_str() { "get" | "get aside" => false, "put" => true, _ => return None };
+        let own = match kind.as_str() { "get" | "get aside" => Kind::Get, "put" => Kind::Put, "drop" if manages => Kind::Drop, _ => return None };
+        let mut j = Job { kind: own, aside: kind == "get aside", ..Default::default() };
+        let (put, drop) = (own == Kind::Put, own == Kind::Drop);
         for l in rest {
             if l == "left" { j.left = true; continue; }
             let (k, v) = l.split_once(' ')?;
             match k {
                 "keep" if put && check::is_name(v) => j.keep.push(v.into()),
                 "want" if !put => j.want.push(Item::read(v)?),
+                "gone" if manages && !drop && !j.aside => j.gone.push(Item::read(v).filter(|i| i.repo == "local")?),
+                "dep" if manages && put && check::is_name(v) => j.deps.push(v.into()),
                 "plan" => j.plan.push(Item::read(v)?),
                 "file" if put => {
                     let f: Vec<&str> = v.split(' ').collect();
@@ -134,26 +155,43 @@ impl Job {
         }
         // Everything asked for has to be in the plan, by its own name.
         let known = j.want.iter().all(|w| j.plan.contains(w)) && j.files.iter().all(|f| j.plan.iter().any(|p| p.repo == "local" && p.name == f.name && p.version == f.version));
-        let own = j.plan.iter().filter(|p| p.repo == "local").count() == j.files.len();
-        (known && own && (put && (1..=16).contains(&j.files.len()) || !put && !j.want.is_empty())).then_some(j)
+        let own = j.plan.iter().filter(|p| p.repo == "local").count() == if drop { j.plan.len() } else { j.files.len() };
+        // What's to be there afterwards doesn't go, and only what's installed by this is there for others.
+        let clear = j.gone.iter().all(|g| !j.plan.iter().any(|p| p.name == g.name)) && j.deps.iter().all(|d| j.files.iter().any(|f| f.name == *d));
+        (known && own && clear && (put && (1..=16).contains(&j.files.len()) || !put && !j.want.is_empty())).then_some(j)
     }
 
     /// Puts into `brought` what's only there for others and wasn't before.
     fn run(self, input: &mut Input, brought: &mut Vec<Brought>) -> R<()> {
-        let dir = if self.files.is_empty() { None } else { Some(Folder::new()?) };
-        let mut paths = vec![];
-        if let Some(d) = &dir { for (i, f) in self.files.iter().enumerate() { paths.push(take(input, &d.0.join(format!("{i}.pkg.tar")), f)?); } }
-        let (op, what): (&str, Vec<String>) = if dir.is_some() { ("-U", paths) } else { ("-S", self.want.iter().map(|w| format!("{}/{}", w.repo, w.name)).collect()) };
+        let (dir, mut paths) = (if self.files.is_empty() { None } else { Some(Folder::new()) }, vec![]);
+        // All that was sent is read, whatever becomes of it, or it would be taken for the next job.
+        let mut bad = None;
+        for (i, f) in self.files.iter().enumerate() {
+            if bad.is_some() { input.skip(f.size); continue; }
+            match &dir { Some(Ok(d)) => match take(input, &d.0.join(format!("{i}.pkg.tar")), f) { Ok(p) => paths.push(p), Err(e) => bad = Some(e) }, _ => { input.skip(f.size); bad = Some(No(String::new())); } }
+        }
+        let _dir = dir.transpose()?;
+        if let Some(e) = bad { return Err(e); }
+        let names = || self.want.iter().map(|w| w.name.clone()).collect();
+        let (op, what): (&str, Vec<String>) = match self.kind { Kind::Put => ("-U", paths), Kind::Get => ("-S", self.want.iter().map(|w| format!("{}/{}", w.repo, w.name)).collect()), Kind::Drop => ("-Rs", names()) };
         let what: Vec<&str> = what.iter().map(String::as_str).collect();
         for _ in 0..20 {
             free(input, self.left)?;
-            match self.go(op, &what, input, brought) {
+            match if self.kind == Kind::Drop { self.remove(&what, input) } else { self.go(op, &what, input, brought) } {
                 // Somebody was quicker.
                 Err(No(e)) if e == LOCKED.1 => { say("wait"); std::thread::sleep(Duration::from_millis(500)); }
                 r => return r,
             }
         }
         Err(No(LOCKED.1.into()))
+    }
+    /// With what was only there for them, as the user has seen it.
+    fn remove(&self, what: &[&str], input: &mut Input) -> R<()> {
+        let now = removed(what)?;
+        if !same(&now, &self.plan) { return no("changed"); }
+        if input.wants_out() { return Err(No("stopped".into())); }
+        say("write");
+        pacman(&["-Rs"], what, None, &[])
     }
     fn go(&self, op: &str, what: &[&str], input: &mut Input, brought: &mut Vec<Brought>) -> R<()> {
         let cut = mend(&self.plan)?;
@@ -163,6 +201,8 @@ impl Job {
         if !o.status.success() { for l in out.lines().chain(err.lines()) { say(&format!("say {l}")); } return no("pacman"); }
         let (now, loads) = planned(&out).ok_or(No("fail changed".into()))?;
         if !same(&now, &self.plan) { return no("changed"); }
+        // Those that go are the ones that were shown, and still the same.
+        if !self.gone.is_empty() { let there = entries().filter_map(|p| Some(p.file_name()?.to_str()?.to_owned())).collect::<HashSet<_>>(); if !self.gone.iter().all(|g| there.contains(&format!("{}-{}", g.name, g.version))) { return no("changed"); } }
         if loaded(&stores(), &loads) < loads.iter().map(|l| l.0).sum() { pacman(&[&format!("{op}w")], what, Some(input), &loads)?; }
         if input.wants_out() { return Err(No("stopped".into())); }
         // The packages' files are all here by now, to see what's in them.
@@ -172,23 +212,34 @@ impl Job {
         for i in &now { let f = if i.repo == "local" { self.files.iter().position(|f| f.name == i.name).map(|n| PathBuf::from(what[n])) } else { far.next().flatten() }; if cut.contains(&i.name) { files.extend(f); } }
         let over = overs(&files);
         let mut a = vec![op];
-        let had = if self.aside { asked("-Qq") } else { HashSet::new() };
+        let had = if self.aside || !self.deps.is_empty() { asked("-Qq") } else { HashSet::new() };
         if self.aside { a.push("--asdeps"); }
         for o in &over { a.extend(["--overwrite", o]); }
         say("write");
-        let r = pacman(&a, what, None, &[]);
+        let r = pacman_told(&a, what, None, &[], &self.gone);
         // Even if it failed half way. Unless it never began, as somebody else is at it then.
         if self.aside && !matches!(&r, Err(No(e)) if e == LOCKED.1) {
             let at = dates();
             brought.extend(self.plan.iter().filter(|i| !had.contains(&i.name)).filter_map(|i| Some(Brought { name: i.name.clone(), at: at.get(&i.name)?.clone() })));
         }
         r?;
+        let deps: Vec<&str> = self.deps.iter().filter(|d| !had.contains(*d)).map(String::as_str).collect();
+        // They're there and work, so it's no failure if that couldn't be noted.
+        if !deps.is_empty() { command("/usr/bin/pacman").args(["-Dq", "--asdeps", "--"]).args(&deps).output().ok(); }
         for i in &self.plan { fs::remove_dir_all(Path::new(HOME).join("left").join(&i.name)).ok(); }
         fs::remove_dir(Path::new(HOME).join("left")).ok();
         fs::remove_dir(HOME).ok();
         brought.retain(|b| !self.keep.contains(&b.name));
         Ok(())
     }
+}
+
+/// What would go with these, or an error if something else needs one of them.
+fn removed(what: &[&str]) -> R<Vec<Item>> {
+    let o = command("/usr/bin/pacman").args(["-Rsp", "--print-format", "%r %n %v", "--"]).args(what).output().map_err(|e| No(format!("fail pacman {e}")))?;
+    let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    if !o.status.success() { for l in out.lines().chain(err.lines()) { say(&format!("say {l}")); } return no("pacman"); }
+    out.lines().map(Item::read).collect::<Option<Vec<_>>>().filter(|v| !v.is_empty()).ok_or(No("fail changed".into()))
 }
 
 /// Waits while somebody else is installing something. pacman wouldn't.
@@ -324,7 +375,7 @@ fn disk(e: &std::io::Error) -> No { No(if matches!(e.raw_os_error(), Some(libc::
 
 /// Copies one file from the input and makes sure that it's the one the user was shown.
 fn take(input: &mut Input, to: &Path, f: &Sent) -> R<String> {
-    let mut o = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(to).map_err(|e| disk(&e))?;
+    let mut o = match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(to) { Ok(o) => o, Err(e) => { input.skip(f.size); return Err(disk(&e)); } };
     let (mut left, mut bad) = (f.size, None);
     while left > 0 {
         if input.bytes.is_empty() && !input.more() { return Err(No("stopped".into())); }
@@ -360,21 +411,37 @@ fn loaded(stores: &[PathBuf], loads: &[(u64, String)]) -> u64 {
 fn unfinished(stores: &[PathBuf]) -> Vec<PathBuf> { stores.iter().flat_map(|s| fs::read_dir(s).into_iter().flatten().flatten()).filter(|e| e.file_name().to_string_lossy().starts_with("download-")).map(|e| e.path()).collect() }
 
 /// Runs pacman and passes on what it says. With `input`, it can be stopped: pacman lets go of its lock then.
-fn pacman(how: &[&str], what: &[&str], input: Option<&mut Input>, loads: &[(u64, String)]) -> R<()> {
+fn pacman(how: &[&str], what: &[&str], input: Option<&mut Input>, loads: &[(u64, String)]) -> R<()> { pacman_told(how, what, input, loads, &[]) }
+/// It may also remove these if it asks.
+fn pacman_told(how: &[&str], what: &[&str], input: Option<&mut Input>, loads: &[(u64, String)], gone: &[Item]) -> R<()> {
     let stores = stores();
     let old = unfinished(&stores);
-    let r = run(how, what, input, loads, &stores);
+    let r = run(how, what, input, loads, &stores, gone);
     // It forgets an empty one whenever nothing had to be loaded. As it had the lock until now, a new one that isn't brand new is its own.
     let own = |p: &PathBuf| !old.contains(p) && fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_millis(100)));
     for p in unfinished(&stores).iter().filter(|p| own(p)) { fs::remove_dir(p).ok(); }
     r
 }
-fn run(how: &[&str], what: &[&str], mut input: Option<&mut Input>, loads: &[(u64, String)], stores: &[PathBuf]) -> R<()> {
+/// The answer to a question pacman waits with: yes if a package goes that the user has agreed to see go, and nothing to all others, which stands for what `--noconfirm` would say.
+fn answer(q: &str, gone: &[Item]) -> &'static str {
+    // ":: a-1-1 and b-2-1 are in conflict (c). Remove b? [y/N] "
+    let who = q.strip_prefix(":: ").and_then(|q| q.strip_suffix("? [y/N] ")).and_then(|q| q.split_once(" are in conflict")).and_then(|(two, q)| Some((two.split_once(" and ")?, q.rsplit_once(". Remove ")?.1)));
+    if who.is_some_and(|((a, b), n)| gone.iter().any(|g| g.name == n && [a, b].contains(&format!("{}-{}", g.name, g.version).as_str()))) { "y\n" } else { "\n" }
+}
+/// Whether a program waits for something to be typed. Then all it has said is on its way already, and the last of it is a question.
+fn waits(pid: u32) -> bool { fs::read_to_string(format!("/proc/{pid}/syscall")).is_ok_and(|s| s.starts_with(&format!("{} 0x0 ", libc::SYS_read))) }
+fn run(how: &[&str], what: &[&str], mut input: Option<&mut Input>, loads: &[(u64, String)], stores: &[PathBuf], gone: &[Item]) -> R<()> {
     let mut fds = [0; 2];
     // SAFETY: a new pipe, whose ends belong to nobody else.
     let (from, to) = unsafe { if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 { return no("pipe"); } (File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     let twin = to.try_clone().map_err(|e| No(format!("fail pipe {e}")))?;
-    let mut child = command("/usr/bin/pacman").args(how).args(["--noconfirm", "--noprogressbar", "--color", "never", "--"]).args(what).stdout(to).stderr(twin).process_group(0).spawn().map_err(|e| No(format!("fail pacman {e}")))?;
+    let mut c = command("/usr/bin/pacman");
+    c.args(how).args(if gone.is_empty() { &["--noconfirm"][..] } else { &[] }).args(["--noprogressbar", "--color", "never", "--"]).args(what).stdout(to).stderr(twin).process_group(0);
+    if !gone.is_empty() { c.stdin(Stdio::piped()); }
+    let mut child = c.spawn().map_err(|e| No(format!("fail pacman {e}")))?;
+    // Its own ends of the pipes stay with it.
+    drop(c);
+    let mut tell = child.stdin.take();
     let all: u64 = loads.iter().map(|l| l.0).sum();
     let (mut from, mut line, mut stopped, mut locked) = (from, vec![], false, false);
     let mut told = Instant::now() - Duration::from_secs(1);
@@ -382,12 +449,19 @@ fn run(how: &[&str], what: &[&str], mut input: Option<&mut Input>, loads: &[(u64
         let on = input.as_ref().is_some_and(|i| !i.over) && !stopped;
         let mut f = [libc::pollfd { fd: from.as_raw_fd(), events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: if on { 0 } else { -1 }, events: libc::POLLIN, revents: 0 }];
         // SAFETY: two descriptors of ours. One below 0 is skipped.
-        unsafe { libc::poll(f.as_mut_ptr(), 2, if loads.is_empty() { 1000 } else { 250 }); }
+        unsafe { libc::poll(f.as_mut_ptr(), 2, if !line.is_empty() && tell.is_some() { 20 } else if loads.is_empty() { 1000 } else { 250 }); }
         if f[0].revents != 0 {
             let mut b = [0u8; 4096];
             let n = from.read(&mut b).unwrap_or(0);
             if n == 0 { break; }
             for c in &b[..n] { if *c == b'\n' { let l = String::from_utf8_lossy(&line); locked |= l.contains(LOCKED.0); say(&format!("say {l}")); line.clear(); } else if line.len() < 4096 { line.push(*c); } }
+        }
+        // Looked at once more, as it may have said the rest of it just before it began to wait.
+        else if let Some(t) = &mut tell && !line.is_empty() && waits(child.id()) && unsafe { libc::poll(f.as_mut_ptr(), 1, 0) } == 0 {
+            if t.write_all(answer(&String::from_utf8_lossy(&line), gone).as_bytes()).and_then(|()| t.flush()).is_err() { tell = None; }
+            // It has got it once it says something more.
+            let end = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < end && unsafe { libc::poll(f.as_mut_ptr(), 1, 100) } == 0 {}
         }
         // All of them, as a key in a terminal would: another process does the downloading.
         if let Some(i) = &mut input && !stopped && i.wants_out() { stopped = true; unsafe { libc::kill(-(child.id() as i32), libc::SIGINT); } }
@@ -402,7 +476,8 @@ fn run(how: &[&str], what: &[&str], mut input: Option<&mut Input>, loads: &[(u64
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn job(s: &str) -> Option<Job> { Job::read(&s.lines().map(str::to_owned).collect::<Vec<_>>()) }
+    fn read(s: &str, manages: bool) -> Option<Job> { Job::read(&s.lines().map(str::to_owned).collect::<Vec<_>>(), manages) }
+    fn job(s: &str) -> Option<Job> { assert_eq!(read(s, false), read(s, true)); read(s, false) }
 
     #[test]
     fn takes_only_what_is_whole() {
@@ -421,6 +496,27 @@ mod tests {
         ];
         for b in bad { assert_eq!(job(b), None, "{b}"); }
         for f in [format!("0 {sum} a 1"), format!("-1 {sum} a 1"), format!("99999999999999999999 {sum} a 1"), format!("99999999999999 {sum} a 1"), "5 abc a 1".into(), format!("5 {sum} -a 1"), format!("5 {sum} a /1"), format!("5 {sum} a 1 x"), format!("5 {sum} b 1")] { assert_eq!(job(&format!("put\nfile {f}\nplan local a 1")), None, "{f}"); }
+    }
+    #[test]
+    fn only_who_manages_removes_anything() {
+        let f = format!("file 5 {} simv 1-1", "0f".repeat(32));
+        let only = |s: &str| { assert_eq!(read(s, false), None, "{s}"); read(s, true) };
+        let j = only("drop\nwant local a 1\nplan local a 1\nplan local b 2").unwrap();
+        assert_eq!((j.kind, j.want.len(), j.plan.len()), (Kind::Drop, 1, 2));
+        assert_eq!(only("get\nwant extra a 1\nplan extra a 1\ngone local b 2").unwrap().gone, [Item { repo: "local".into(), name: "b".into(), version: "2".into() }]);
+        assert_eq!(only(&format!("put\n{f}\ndep simv\nplan local simv 1-1")).unwrap().deps, ["simv"]);
+        for b in [
+            "drop", "drop\nplan local a 1", "drop\nwant local a 1", "drop\nwant local a 1\nplan local a 2", "drop\nwant extra a 1\nplan extra a 1", "drop\nwant local a 1\nplan local a 1\nplan extra b 1", "drop\nwant local -Rdd 1\nplan local -Rdd 1", "drop aside\nwant local a 1\nplan local a 1",
+            "drop\nwant local a 1\nplan local a 1\ngone local b 1", "get\nwant extra a 1\nplan extra a 1\ngone extra b 2", "get\nwant extra a 1\nplan extra a 1\ngone local a 0", "get aside\nwant extra a 1\nplan extra a 1\ngone local b 2", "get\nwant extra a 1\nplan extra a 1\ndep a",
+            &format!("put\n{f}\ndep other\nplan local simv 1-1"), &format!("put\n{f}\nplan local simv 1-1\ngone local simv 1-1"), &format!("drop\n{f}\nwant local simv 1-1\nplan local simv 1-1"),
+        ] { assert_eq!(only(b), None, "{b}"); }
+    }
+    #[test]
+    fn it_says_yes_to_nothing_else() {
+        let gone = [Item { repo: "local".into(), name: "b".into(), version: "2-1".into() }];
+        let yes = |q: &str| answer(q, &gone) == "y\n";
+        assert!(yes(":: a-1-1 and b-2-1 are in conflict. Remove b? [y/N] ") && yes(":: a-1-1 and b-2-1 are in conflict (c>1). Remove b? [y/N] "));
+        for no in [":: a-1-1 and c-2-1 are in conflict. Remove c? [y/N] ", ":: a-1-1 and b-3-1 are in conflict. Remove b? [y/N] ", ":: b-2-1 and c-1 are in conflict. Remove c? [y/N] ", ":: Proceed with installation? [Y/n] ", ":: b is in IgnorePkg/IgnoreGroup. Install anyway? [Y/n] ", "Remove b? [y/N] ", "", ":: Do you want to remove b? [y/N] "] { assert!(!yes(no), "{no}"); }
     }
     /// In a process of its own, as the tests have files open too.
     #[test]
