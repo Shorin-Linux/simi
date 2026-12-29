@@ -2,7 +2,7 @@
 //!
 //! It believes nothing it's told. Its only argument says what it was allowed to do: `install`, for the window about one file, or `manage`, for the one about all software. A job comes in as lines on stdin, an answer goes out as lines on stdout. Two jobs there always are: `get`, packages from pacman's own repositories, and `put`, package files whose bytes follow the job. Whoever may manage can also `drop` packages, `renew` everything the repositories have in a newer version, and see installed ones go that a new one can't be together with. No path ever comes in, so there's none to swap. The files are copied to where only root gets, and their sums compared with those of what the user was shown. Before pacman changes anything, what it's about to do is compared with what the user has agreed to, and it's never asked to do more. That goes for what would be removed as well.
 //!
-//! Updates are all or nothing: what's in pacman's own lists of the repositories always fits what's installed. The new lists are fetched into a copy, which is also what everything is downloaded by. They only take the place of pacman's when it's about to write, all of them or none, and the old ones come back if it doesn't.
+//! Updates are all or nothing: what's in pacman's own lists of the repositories always fits what's installed. The new lists are fetched into a copy, which is also what everything is downloaded by. They only take the place of pacman's when it's about to write, all of them or none, and the old ones come back if it doesn't. If it was cut off in between, they come back with the next job.
 //!
 //! Two things it does on its own. What it installed only for building goes again at the end, however that came. As long as another one of these runs, whose window may be building with it, it's only remembered, and the last of them removes it. And what an installation left behind that was cut off is put in order, if it's about the same package.
 
@@ -29,7 +29,7 @@ const TOOLS: &str = "tools";
 /// Every one of these has a share in this as long as it runs, so that the last one knows that it is.
 const RUNS: &str = "/run/simi.lock";
 const SYNC: &str = "/var/lib/pacman/sync";
-/// Beside pacman's lists while ours are in their place: ours again in `new`, and in `old` what was there before. On the same disk, so that it takes no room to put one in the other's place.
+/// Beside pacman's lists while ours are in their place: ours again in `new`, in `old` what was there before, and in `at` when anything was last installed then. On the same disk, so that it takes no room to put one in the other's place.
 const SWAP: &str = "/var/lib/pacman/sync/.simi";
 /// Where the packages that say whose signatures are good have those.
 const KEYS: &str = "usr/share/pacman/keyrings/";
@@ -219,7 +219,7 @@ impl Job {
     fn again<T>(&self, input: &mut Input, mut how: impl FnMut(&mut Input) -> R<T>) -> R<T> {
         for _ in 0..20 {
             free(input, self.left)?;
-            match how(input) {
+            match settle().and_then(|()| how(input)) {
                 Err(No(e)) if e == LOCKED.1 => { say("wait"); std::thread::sleep(Duration::from_millis(500)); }
                 r => return r,
             }
@@ -355,7 +355,7 @@ impl Lists {
 /// Puts these lists in the place of pacman's, all or none. It's ours for as long as what comes back is there.
 fn swap(from: &Path) -> R<File> {
     let _held = Held::new()?;
-    settle()?;
+    if Path::new(SWAP).exists() { return Err(No(LOCKED.1.into())); }
     let (to, part) = (Path::new(SYNC), Path::new(SYNC).join(".simi-part"));
     let (new, old) = (part.join("new"), part.join("old"));
     // Everything that needs room comes before anything is changed. The old ones get a second name.
@@ -371,9 +371,10 @@ fn swap(from: &Path) -> R<File> {
         }
         // A list that isn't signed any more.
         for f in lists(to) { if let (Some(n), Some(l)) = (f.file_name(), f.file_stem()) && f.extension().is_some_and(|x| x == "sig") && new.join(l).exists() && !from.join(n).exists() { fs::hard_link(&f, old.join(n))?; } }
+        fs::write(part.join("at"), changed()?)?;
         let d = File::open(&part)?;
         d.try_lock()?;
-        for d in [&new, &old, &part] { File::open(d)?.sync_all()?; }
+        for d in [&part.join("at"), &new, &old, &part] { File::open(d)?.sync_all()?; }
         fs::rename(&part, SWAP)?;
         File::open(to)?.sync_all()?;
         Ok(d)
@@ -388,11 +389,16 @@ fn swap(from: &Path) -> R<File> {
     if let Err(e) = lay() { fs::remove_file(&by).ok(); swap_back()?; return Err(disk(&e)); }
     Ok(d)
 }
-/// What was left of one that was cut off goes. It's only for whoever has pacman's lock.
+/// When an entry of what's installed last came or went. Every package that pacman installs, updates or removes changes that, and nobody can do so while we have its lock.
+fn changed() -> std::io::Result<String> { fs::metadata(LOCAL).map(|m| format!("{}.{:09}", m.mtime(), m.mtime_nsec())) }
+/// One that was cut off may have left its lists in the place of pacman's. The old ones come back if nothing was installed since then. If something was, by it or by anybody else, only the new ones fit.
 fn settle() -> R<()> {
+    if !Path::new(SWAP).exists() { return Ok(()); }
+    // pacman may still be at it, all by itself.
+    let _held = Held::new()?;
     let Ok(d) = File::open(SWAP) else { return Ok(()) };
     if d.try_lock().is_err() { return Err(No(LOCKED.1.into())); }
-    fs::remove_dir_all(SWAP).map_err(|e| disk(&e))
+    if fs::read_to_string(Path::new(SWAP).join("at")).is_ok_and(|a| changed().is_ok_and(|c| a == c)) { swap_back() } else { fs::remove_dir_all(SWAP).map_err(|e| disk(&e)) }
 }
 /// What was there before comes back.
 fn swap_back() -> R<()> {
