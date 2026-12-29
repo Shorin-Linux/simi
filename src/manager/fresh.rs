@@ -237,7 +237,15 @@ fn lay(d: &Path, own: &Path, names: &[String]) -> std::io::Result<()> {
 }
 
 /// What updating everything from the repositories would do now, by our lists.
-pub fn whole(cache: &Path, locals: &[Local]) -> Result<Whole, Why> { pacman::whole(&folder(cache), locals).map_err(|e| why(&e)) }
+pub fn whole(cache: &Path, locals: &[Local]) -> Result<Whole, Why> { pacman::whole(&folder(cache), locals).map_err(|e| unread(cache, &e).unwrap_or_else(|| why(&e))) }
+/// Which repositories can't be read, if others can. One whose server is gone keeps pacman from updating anything.
+pub fn unread(cache: &Path, said: &str) -> Option<Why> {
+    let all = names(&fs::read_to_string(cache.join(REPOS).join("pacman.conf")).ok()?);
+    let (fails, lists) = (said.contains("failed to synchronize all databases"), folder(cache).join("sync"));
+    if !fails && !said.contains("could not find database") { return None; }
+    let v: Vec<String> = all.iter().filter(|n| if fails { said.contains(&format!("failed retrieving file '{n}.db'")) } else { !lists.join(format!("{n}.db")).exists() }).cloned().collect();
+    (!v.is_empty() && v.len() < all.len()).then(|| Why::Say(format!("无法读取软件仓库 {}", super::jobs::some(&v))))
+}
 /// Why not all of it can be updated, from pacman's words. It's all or nothing, so one that's in the way keeps the rest from it too.
 pub fn why(said: &str) -> Why {
     let b = pacman::breaks(said);
@@ -346,6 +354,20 @@ mod tests {
         assert_eq!(why("error: failed to commit transaction (not enough free disk space)"), Why::Pacman(Trouble::Space));
     }
     /// Newer ones are ours, all others are pacman's, and what nobody wants any more goes.
+    #[test]
+    fn a_repository_that_is_gone() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join(REPOS).join("sync")).unwrap();
+        fs::write(d.path().join(REPOS).join("pacman.conf"), "[options]\n[core]\n[own]\n").unwrap();
+        let of = |s: &str| unread(d.path(), s);
+        let one = |n: &str| format!("error: failed retrieving file '{n}.db' from x : y\n");
+        let end = "error: failed to synchronize all databases (unexpected error)\n";
+        assert_eq!(of(&(one("own") + end)), Some(Why::Say("无法读取软件仓库 own".into())));
+        // Without a network it's all of them. And another server may have had it.
+        assert_eq!((of(&(one("own") + &one("core") + end)), of(&one("own"))), (None, None));
+        fs::write(d.path().join(REPOS).join("sync/core.db"), "").unwrap();
+        assert_eq!(of("error: failed to prepare transaction (could not find database)"), Some(Why::Say("无法读取软件仓库 own".into())));
+    }
     #[test]
     fn nothing_is_there_twice() {
         let (d, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

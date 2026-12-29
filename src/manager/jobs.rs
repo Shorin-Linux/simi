@@ -173,6 +173,7 @@ impl Lanes {
                     let r = root.as_mut().unwrap();
                     match r.renew(&way, &whole.items, &whole.gone.into_iter().map(|g| g.0).collect::<Vec<_>>(), [(0.0, FETCHED), (FETCHED, 1.0)]) {
                         Ok(bad) => return Ok(left_to_say(bad, kernel && !has_kernel(), r.said.lines().filter(|l| l.ends_with(NEW)).count())),
+                        Err(End::Why(_)) if let Some(w) = fresh::unread(cache, &r.said) => return Err(End::Why(w)),
                         // The servers have something else by now than what was looked up.
                         Err(End::Why(Why::Changed | Why::Late)) if n < TRIES => { tell(install::News::Now(Doing::Prepare, 0.0, true)); let c = cache.clone(); unless(&o.stop, move || fresh::refresh(&c, SystemTime::now()))?; }
                         Err(End::Why(Why::Changed | Why::Late)) => return Err(End::Why(Why::Say("软件仓库正在更新，请稍后重试".into()))),
