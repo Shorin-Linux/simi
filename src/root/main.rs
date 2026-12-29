@@ -1,17 +1,20 @@
 //! The part of simi that runs as root, started by pkexec after the password.
 //!
-//! It believes nothing it's told. Its only argument says what it was allowed to do: `install`, for the window about one file, or `manage`, for the one about all software. A job comes in as lines on stdin, an answer goes out as lines on stdout. Two jobs there always are: `get`, packages from pacman's own repositories, and `put`, package files whose bytes follow the job. Whoever may manage can also `drop` packages, and see installed ones go that a new one can't be together with. No path ever comes in, so there's none to swap. The files are copied to where only root gets, and their sums compared with those of what the user was shown. Before pacman changes anything, what it's about to do is compared with what the user has agreed to, and it's never asked to do more. That goes for what would be removed as well.
+//! It believes nothing it's told. Its only argument says what it was allowed to do: `install`, for the window about one file, or `manage`, for the one about all software. A job comes in as lines on stdin, an answer goes out as lines on stdout. Two jobs there always are: `get`, packages from pacman's own repositories, and `put`, package files whose bytes follow the job. Whoever may manage can also `drop` packages, `renew` everything the repositories have in a newer version, and see installed ones go that a new one can't be together with. No path ever comes in, so there's none to swap. The files are copied to where only root gets, and their sums compared with those of what the user was shown. Before pacman changes anything, what it's about to do is compared with what the user has agreed to, and it's never asked to do more. That goes for what would be removed as well.
+//!
+//! Updates are all or nothing: what's in pacman's own lists of the repositories always fits what's installed. The new lists are fetched into a copy, which is also what everything is downloaded by. They only take the place of pacman's when it's about to write, and the old ones come back if it doesn't.
 //!
 //! Two things it does on its own. What it installed only for building goes again at the end, however that came. If it's told that somebody else is still building, it's remembered instead, for the last of them. And what an installation left behind that was cut off is put in order, if it's about the same package.
 
 #[path = "../check.rs"]
 mod check;
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,6 +26,9 @@ const HOME: &str = "/var/cache/simi";
 const LOCAL: &str = "/var/lib/pacman/local";
 /// What was only installed for building and is still there, in `HOME`.
 const TOOLS: &str = "tools";
+const SYNC: &str = "/var/lib/pacman/sync";
+/// Where the packages that say whose signatures are good have those.
+const KEYS: &str = "usr/share/pacman/keyrings/";
 /// What pacman says, and what's said then.
 const LOCKED: (&str, &str) = ("unable to lock database", "fail locked");
 /// More than any job is.
@@ -132,21 +138,21 @@ impl Input {
 #[derive(Debug, PartialEq)]
 struct Sent { size: u64, sum: String, name: String, version: String }
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
-enum Kind { #[default] Get, Put, Drop }
+enum Kind { #[default] Get, Put, Drop, /** All of the system's packages. */ Renew }
 #[derive(Debug, PartialEq, Default)]
 struct Job { kind: Kind, /** Packages asked for: of a repository, or to be removed. */ want: Vec<Item>, /** Installed ones that go, as they can't be together with a new one. */ gone: Vec<Item>, /** Of the files, those that are only there for others. */ deps: Vec<String>, /** Only there for others. */ aside: bool, /** One that was cut off left its lock, and the user wants to go on. */ left: bool, /** To stay, although they were only there for others. */ keep: Vec<String>, files: Vec<Sent>, /** All that may be installed, or removed. */ plan: Vec<Item> }
 impl Job {
     fn read(lines: &[String], manages: bool) -> Option<Self> {
         let (kind, rest) = lines.split_first()?;
-        let own = match kind.as_str() { "get" | "get aside" => Kind::Get, "put" => Kind::Put, "drop" if manages => Kind::Drop, _ => return None };
+        let own = match kind.as_str() { "get" | "get aside" => Kind::Get, "put" => Kind::Put, "drop" if manages => Kind::Drop, "renew" if manages => Kind::Renew, _ => return None };
         let mut j = Job { kind: own, aside: kind == "get aside", ..Default::default() };
-        let (put, drop) = (own == Kind::Put, own == Kind::Drop);
+        let (put, drop, renew) = (own == Kind::Put, own == Kind::Drop, own == Kind::Renew);
         for l in rest {
             if l == "left" { j.left = true; continue; }
             let (k, v) = l.split_once(' ')?;
             match k {
                 "keep" if put && check::is_name(v) => j.keep.push(v.into()),
-                "want" if !put => j.want.push(Item::read(v)?),
+                "want" if !put && !renew => j.want.push(Item::read(v)?),
                 "gone" if manages && !drop && !j.aside => j.gone.push(Item::read(v).filter(|i| i.repo == "local")?),
                 "dep" if manages && put && check::is_name(v) => j.deps.push(v.into()),
                 "plan" => j.plan.push(Item::read(v)?),
@@ -165,11 +171,13 @@ impl Job {
         let own = j.plan.iter().filter(|p| p.repo == "local").count() == if drop { j.plan.len() } else { j.files.len() };
         // What's to be there afterwards doesn't go, and only what's installed by this is there for others.
         let clear = j.gone.iter().all(|g| !j.plan.iter().any(|p| p.name == g.name)) && j.deps.iter().all(|d| j.files.iter().any(|f| f.name == *d));
-        (known && own && clear && (put && (1..=16).contains(&j.files.len()) || !put && !j.want.is_empty())).then_some(j)
+        let some = match j.kind { Kind::Put => (1..=16).contains(&j.files.len()), Kind::Renew => !j.plan.is_empty(), _ => !j.want.is_empty() };
+        (known && own && clear && some).then_some(j)
     }
 
     /// Puts into `brought` what's only there for others and wasn't before.
     fn run(self, input: &mut Input, brought: &mut Vec<Brought>) -> R<()> {
+        if self.kind == Kind::Renew { return self.renew(input); }
         let (dir, mut paths) = (if self.files.is_empty() { None } else { Some(Folder::new()) }, vec![]);
         // All that was sent is read, whatever becomes of it, or it would be taken for the next job.
         let mut bad = None;
@@ -180,12 +188,15 @@ impl Job {
         let _dir = dir.transpose()?;
         if let Some(e) = bad { return Err(e); }
         let names = || self.want.iter().map(|w| w.name.clone()).collect();
-        let (op, what): (&str, Vec<String>) = match self.kind { Kind::Put => ("-U", paths), Kind::Get => ("-S", self.want.iter().map(|w| format!("{}/{}", w.repo, w.name)).collect()), Kind::Drop => ("-Rs", names()) };
+        let (op, what): (&str, Vec<String>) = match self.kind { Kind::Put => ("-U", paths), Kind::Get => ("-S", self.want.iter().map(|w| format!("{}/{}", w.repo, w.name)).collect()), Kind::Drop | Kind::Renew => ("-Rs", names()) };
         let what: Vec<&str> = what.iter().map(String::as_str).collect();
+        self.again(input, |input| if self.kind == Kind::Drop { self.remove(&what, input) } else { self.go(op, &what, input, brought) })
+    }
+    /// Once nobody else is at it, and once more if somebody was quicker.
+    fn again<T>(&self, input: &mut Input, mut how: impl FnMut(&mut Input) -> R<T>) -> R<T> {
         for _ in 0..20 {
             free(input, self.left)?;
-            match if self.kind == Kind::Drop { self.remove(&what, input) } else { self.go(op, &what, input, brought) } {
-                // Somebody was quicker.
+            match how(input) {
                 Err(No(e)) if e == LOCKED.1 => { say("wait"); std::thread::sleep(Duration::from_millis(500)); }
                 r => return r,
             }
@@ -200,16 +211,65 @@ impl Job {
         say("write");
         pacman(&["-Rs"], what, None, &[])
     }
-    fn go(&self, op: &str, what: &[&str], input: &mut Input, brought: &mut Vec<Brought>) -> R<()> {
-        let cut = mend(&self.plan)?;
-        // What it would do now, which may be something else than a minute ago.
-        let o = command("/usr/bin/pacman").args([&format!("{op}p"), "--print-format", "%r %n %v %s %f", "--"]).args(what).output().map_err(|e| No(format!("fail pacman {e}")))?;
+    /// What pacman would do now, which may be something else than a minute ago. Only if it's this, and with the packages that go as they were shown: what's to be downloaded for it, in the same order as `now`.
+    fn now(&self, how: &[&str], what: &[&str], plan: &[Item]) -> R<(Vec<Item>, Vec<(u64, String)>)> {
+        let o = command("/usr/bin/pacman").args(how).args(["-p", "--print-format", "%r %n %v %s %f", "--"]).args(what).output().map_err(|e| No(format!("fail pacman {e}")))?;
         let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         if !o.status.success() { for l in out.lines().chain(err.lines()) { say(&format!("say {l}")); } return no("pacman"); }
         let (now, loads) = planned(&out).ok_or(No("fail changed".into()))?;
-        if !same(&now, &self.plan) { return no("changed"); }
-        // Those that go are the ones that were shown, and still the same.
+        if !same(&now, plan) { return no("changed"); }
         if !self.gone.is_empty() { let there = entries().filter_map(|p| Some(p.file_name()?.to_str()?.to_owned())).collect::<HashSet<_>>(); if !self.gone.iter().all(|g| there.contains(&format!("{}-{}", g.name, g.version))) { return no("changed"); } }
+        Ok((now, loads))
+    }
+    /// Updates everything the repositories have in a newer version, and never less than that.
+    fn renew(&self, input: &mut Input) -> R<()> {
+        let lists = Lists::new()?;
+        let db = lists.arg();
+        let how = |op| [op, &*db];
+        pacman(&[&how("-Sy")[..], &["--logfile", "/dev/null"]].concat(), &[], Some(input), &[])?;
+        // What was cut off the last time is no longer installed as far as pacman knows, so it's asked for by its name.
+        let cut = self.again(input, |_| mend(&self.plan))?;
+        let mut rest = self.plan.clone();
+        let of = |v: &[Item]| v.iter().map(|i| format!("{}/{}", i.repo, i.name)).collect::<Vec<_>>();
+        let torn = of(&rest.iter().filter(|i| cut.contains(&i.name)).cloned().collect::<Vec<_>>());
+        let torn: Vec<&str> = torn.iter().map(String::as_str).collect();
+        let mut loads = self.now(&how("-Su"), &torn, &rest)?.1;
+        // Whose signatures are good has to be known before the others can be looked at. Nothing depends on these, and they on nothing, or they wait like all others.
+        let keys: Vec<Item> = rest.iter().filter(|i| has_keys(&i.name)).cloned().collect();
+        let names = of(&keys);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        if !keys.is_empty() && let Ok((_, l)) = self.now(&how("-S"), &names, &keys) {
+            pacman(&how("-Sw"), &names, Some(input), &l)?;
+            self.again(input, |_| lists.with(|| pacman(&["-S"], &names, None, &[])))?;
+            rest.retain(|i| !keys.contains(i));
+            if rest.is_empty() { lists.lay(); return Ok(()); }
+            loads = self.now(&how("-Su"), &torn, &rest)?.1;
+        }
+        if loaded(&stores(), &loads) < loads.iter().map(|l| l.0).sum() { pacman(&how("-Suw"), &torn, Some(input), &loads)?; }
+        self.again(input, |input| {
+            // Still what it was before all that was downloaded.
+            let (now, loads) = self.now(&how("-Su"), &torn, &rest)?;
+            if input.wants_out() { return Err(No("stopped".into())); }
+            let stores = stores();
+            let files: Vec<PathBuf> = now.iter().zip(&loads).filter(|(i, _)| cut.contains(&i.name)).filter_map(|(_, l)| stores.iter().map(|s| s.join(&l.1)).find(|p| p.exists())).collect();
+            let over = overs(&files);
+            let mut a = vec!["-Su"];
+            for o in &over { a.extend(["--overwrite", o]); }
+            say("write");
+            lists.with(|| {
+                let r = pacman_told(&a, &torn, None, &[], Some(&self.gone));
+                // Even if it failed half way, what's there now is from the new lists.
+                if r.is_ok() || are_any(&rest) { lists.stay(); }
+                r
+            })?;
+            for i in &self.plan { fs::remove_dir_all(Path::new(HOME).join("left").join(&i.name)).ok(); }
+            fs::remove_dir(Path::new(HOME).join("left")).ok();
+            Ok(())
+        })
+    }
+    fn go(&self, op: &str, what: &[&str], input: &mut Input, brought: &mut Vec<Brought>) -> R<()> {
+        let cut = mend(&self.plan)?;
+        let (now, loads) = self.now(&[op], what, &self.plan)?;
         if loaded(&stores(), &loads) < loads.iter().map(|l| l.0).sum() { pacman(&[&format!("{op}w")], what, Some(input), &loads)?; }
         if input.wants_out() { return Err(No("stopped".into())); }
         // The packages' files are all here by now, to see what's in them.
@@ -223,7 +283,7 @@ impl Job {
         if self.aside { a.push("--asdeps"); }
         for o in &over { a.extend(["--overwrite", o]); }
         say("write");
-        let r = pacman_told(&a, what, None, &[], &self.gone);
+        let r = pacman_told(&a, what, None, &[], Some(&self.gone[..]).filter(|g| !g.is_empty()));
         // Even if it failed half way. Unless it never began, as somebody else is at it then.
         if self.aside && !matches!(&r, Err(No(e)) if e == LOCKED.1) {
             let at = dates();
@@ -240,6 +300,57 @@ impl Job {
         Ok(())
     }
 }
+
+/// pacman's lists of what the repositories have, in a folder of our own, beside what's installed as it is. Only for asking and downloading: pacman doesn't write to what's installed by a link, but puts an empty folder in its place.
+struct Lists { own: Folder, /** The new ones are to stay where they are. */ stays: Cell<bool> }
+impl Lists {
+    fn new() -> R<Self> {
+        let l = Lists { own: Folder::new()?, stays: Cell::new(false) };
+        let to = l.dir();
+        // Whom pacman has download them has to get there. There's nothing to see on the way.
+        fs::create_dir_all(to.join("sync")).and_then(|()| fs::create_dir(l.was())).and_then(|()| std::os::unix::fs::symlink(LOCAL, to.join("local"))).map_err(|e| disk(&e))?;
+        // Those that are still the same aren't sent again.
+        for f in lists(Path::new(SYNC)) { copy(&f, &to.join("sync")).and_then(|()| copy(&f, &l.was())).map_err(|e| disk(&e))?; }
+        Ok(l)
+    }
+    fn dir(&self) -> PathBuf { self.own.0.join("db") }
+    fn was(&self) -> PathBuf { self.own.0.join("was") }
+    fn arg(&self) -> String { format!("--dbpath={}", self.dir().display()) }
+    /// Does something with the new ones in pacman's place. If they don't stay the old ones come back, so that nobody installs anything by lists that don't fit the system.
+    fn with<T>(&self, how: impl FnOnce() -> R<T>) -> R<T> {
+        self.stays.set(false);
+        self.lay();
+        let r = how();
+        if !self.stays.get() { self.take_back(); }
+        r
+    }
+    fn stay(&self) { self.stays.set(true); }
+    fn lay(&self) { for f in lists(&self.dir().join("sync")) { copy(&f, Path::new(SYNC)).ok(); } }
+    fn take_back(&self) {
+        for f in lists(&self.dir().join("sync")) {
+            let Some(n) = f.file_name() else { continue };
+            let (there, old) = (Path::new(SYNC).join(n), self.was().join(n));
+            // Somebody else has fetched newer ones meanwhile.
+            if !is_same(&there, &f) { continue; }
+            if old.exists() { copy(&old, Path::new(SYNC)).ok(); } else { fs::remove_file(&there).ok(); }
+        }
+    }
+}
+/// By how long they are and when they're from.
+fn is_same(a: &Path, b: &Path) -> bool { let of = |p: &Path| fs::metadata(p).ok().map(|m| (m.len(), m.mtime(), m.mtime_nsec())); of(a).is_some_and(|m| of(b) == Some(m)) }
+fn lists(d: &Path) -> Vec<PathBuf> { fs::read_dir(d).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file()) && e.file_name().to_str().is_some_and(|n| n.ends_with(".db") || n.ends_with(".db.sig"))).map(|e| e.path()).collect() }
+/// Into that folder, whole or not at all, with the time it has.
+fn copy(f: &Path, to: &Path) -> std::io::Result<()> {
+    let (Some(n), at) = (f.file_name(), fs::metadata(f)?.modified()?) else { return Ok(()) };
+    let part = to.join(format!(".simi-{}", n.display()));
+    let r = fs::copy(f, &part).and_then(|_| File::options().write(true).open(&part)?.set_modified(at)).and_then(|()| fs::rename(&part, to.join(n)));
+    if r.is_err() { fs::remove_file(&part).ok(); }
+    r
+}
+/// Whether some of these are installed, in just that version.
+fn are_any(v: &[Item]) -> bool { let there = entries().filter_map(|p| Some(p.file_name()?.to_str()?.to_owned())).collect::<HashSet<_>>(); v.iter().any(|i| there.contains(&format!("{}-{}", i.name, i.version))) }
+/// Whether what's installed under this name says whose signatures are good.
+fn has_keys(name: &str) -> bool { entries().filter(|p| check::name_of(p) == Some(name)).any(|p| fs::read_to_string(p.join("files")).is_ok_and(|s| s.lines().any(|l| l.starts_with(KEYS) && l.ends_with(".gpg")))) }
 
 /// What would go with these, or an error if something else needs one of them.
 fn removed(what: &[&str]) -> R<Vec<Item>> {
@@ -374,15 +485,18 @@ fn planned(out: &str) -> Option<(Vec<Item>, Vec<(u64, String)>)> {
     (!items.is_empty() && loads.iter().all(|l| !l.1.contains('/'))).then_some((items, loads))
 }
 
-fn made(p: &Path) -> std::io::Result<()> { fs::DirBuilder::new().mode(0o700).create(p) }
+/// Others get through it, but can't see what's in there.
+const CLOSED: u32 = 0o711;
+fn made(p: &Path) -> std::io::Result<()> { fs::DirBuilder::new().mode(CLOSED).create(p) }
 fn home() -> R<()> {
     match made(Path::new(HOME)) { Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(disk(&e)), _ => {} }
     // Whoever made it: ours, or nothing.
     let m = fs::symlink_metadata(HOME).map_err(|e| disk(&e))?;
-    if !m.is_dir() || m.uid() != 0 || m.mode() & 0o077 != 0 { return no("folder"); }
-    Ok(())
+    if !m.is_dir() || m.uid() != 0 || m.mode() & 0o066 != 0 { return no("folder"); }
+    // An older one of ours let nobody through.
+    fs::set_permissions(HOME, fs::Permissions::from_mode(CLOSED)).map_err(|e| disk(&e))
 }
-/// A folder only root can look into. Goes away with what's in it.
+/// A folder only root can look into, and change. Goes away with what's in it.
 struct Folder(PathBuf);
 impl Folder {
     fn new() -> R<Self> {
@@ -436,9 +550,9 @@ fn loaded(stores: &[PathBuf], loads: &[(u64, String)]) -> u64 {
 fn unfinished(stores: &[PathBuf]) -> Vec<PathBuf> { stores.iter().flat_map(|s| fs::read_dir(s).into_iter().flatten().flatten()).filter(|e| e.file_name().to_string_lossy().starts_with("download-")).map(|e| e.path()).collect() }
 
 /// Runs pacman and passes on what it says. With `input`, it can be stopped: pacman lets go of its lock then.
-fn pacman(how: &[&str], what: &[&str], input: Option<&mut Input>, loads: &[(u64, String)]) -> R<()> { pacman_told(how, what, input, loads, &[]) }
-/// It may also remove these if it asks.
-fn pacman_told(how: &[&str], what: &[&str], input: Option<&mut Input>, loads: &[(u64, String)], gone: &[Item]) -> R<()> {
+fn pacman(how: &[&str], what: &[&str], input: Option<&mut Input>, loads: &[(u64, String)]) -> R<()> { pacman_told(how, what, input, loads, None) }
+/// It asks before it removes anything, and may only do so with these.
+fn pacman_told(how: &[&str], what: &[&str], input: Option<&mut Input>, loads: &[(u64, String)], gone: Option<&[Item]>) -> R<()> {
     let stores = stores();
     let old = unfinished(&stores);
     let r = run(how, what, input, loads, &stores, gone);
@@ -447,28 +561,35 @@ fn pacman_told(how: &[&str], what: &[&str], input: Option<&mut Input>, loads: &[
     for p in unfinished(&stores).iter().filter(|p| own(p)) { fs::remove_dir(p).ok(); }
     r
 }
-/// The answer to a question pacman waits with: yes if a package goes that the user has agreed to see go, and nothing to all others, which stands for what `--noconfirm` would say.
-fn answer(q: &str, gone: &[Item]) -> &'static str {
+/// The answer to a question pacman waits with: yes if a package goes that the user has agreed to see go, and nothing to all others, which stands for what `--noconfirm` would say. None if another one would come in the place of what's installed and nobody has agreed to that: without it, it would only be a part of an update.
+fn answer(q: &str, gone: &[Item]) -> Option<&'static str> {
+    // ":: Replace a with extra/b? [Y/n] "
+    if let Some((n, _)) = q.strip_prefix(":: Replace ").and_then(|q| q.strip_suffix("? [Y/n] ")).and_then(|q| q.split_once(" with ")) { return gone.iter().any(|g| g.name == n).then_some("y\n"); }
     // ":: a-1-1 and b-2-1 are in conflict (c). Remove b? [y/N] "
     let who = q.strip_prefix(":: ").and_then(|q| q.strip_suffix("? [y/N] ")).and_then(|q| q.split_once(" are in conflict")).and_then(|(two, q)| Some((two.split_once(" and ")?, q.rsplit_once(". Remove ")?.1)));
-    if who.is_some_and(|((a, b), n)| gone.iter().any(|g| g.name == n && [a, b].contains(&format!("{}-{}", g.name, g.version).as_str()))) { "y\n" } else { "\n" }
+    if who.is_some_and(|((a, b), n)| gone.iter().any(|g| g.name == n && [a, b].contains(&format!("{}-{}", g.name, g.version).as_str()))) { Some("y\n") } else { Some("\n") }
 }
 /// Whether a program waits for something to be typed. Then all it has said is on its way already, and the last of it is a question.
 fn waits(pid: u32) -> bool { fs::read_to_string(format!("/proc/{pid}/syscall")).is_ok_and(|s| s.starts_with(&format!("{} 0x0 ", libc::SYS_read))) }
-fn run(how: &[&str], what: &[&str], mut input: Option<&mut Input>, loads: &[(u64, String)], stores: &[PathBuf], gone: &[Item]) -> R<()> {
+fn run(how: &[&str], what: &[&str], mut input: Option<&mut Input>, loads: &[(u64, String)], stores: &[PathBuf], gone: Option<&[Item]>) -> R<()> {
     let mut fds = [0; 2];
     // SAFETY: a new pipe, whose ends belong to nobody else.
     let (from, to) = unsafe { if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 { return no("pipe"); } (File::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     let twin = to.try_clone().map_err(|e| No(format!("fail pipe {e}")))?;
     let mut c = command("/usr/bin/pacman");
-    c.args(how).args(if gone.is_empty() { &["--noconfirm"][..] } else { &[] }).args(["--noprogressbar", "--color", "never", "--"]).args(what).stdout(to).stderr(twin).process_group(0);
-    if !gone.is_empty() { c.stdin(Stdio::piped()); }
+    c.args(how).args(if gone.is_none() { &["--noconfirm"][..] } else { &[] }).args(["--noprogressbar", "--color", "never", "--"]).args(what).stdout(to).stderr(twin).process_group(0);
+    if gone.is_some() { c.stdin(Stdio::piped()); }
+    // If nobody listens any more, whatever has ended us, it still finishes what it has begun. What it runs itself gets this back as it's meant to be.
+    // SAFETY: only a system call, which may be made between fork and exec.
+    unsafe { c.pre_exec(|| { libc::signal(libc::SIGPIPE, libc::SIG_IGN); Ok(()) }); }
     let mut child = c.spawn().map_err(|e| No(format!("fail pacman {e}")))?;
     // Its own ends of the pipes stay with it.
     drop(c);
     let mut tell = child.stdin.take();
     let all: u64 = loads.iter().map(|l| l.0).sum();
-    let (mut from, mut line, mut stopped, mut locked) = (from, vec![], false, false);
+    let (mut from, mut line, mut stopped, mut locked, mut other) = (from, vec![], false, false, false);
+    // All of them, as a key in a terminal would: another process does the downloading.
+    let end = |pid: u32| unsafe { libc::kill(-(pid as i32), libc::SIGINT); };
     let mut told = Instant::now() - Duration::from_secs(1);
     loop {
         let on = input.as_ref().is_some_and(|i| !i.over) && !stopped;
@@ -483,18 +604,21 @@ fn run(how: &[&str], what: &[&str], mut input: Option<&mut Input>, loads: &[(u64
         }
         // Looked at once more, as it may have said the rest of it just before it began to wait.
         else if let Some(t) = &mut tell && !line.is_empty() && waits(child.id()) && unsafe { libc::poll(f.as_mut_ptr(), 1, 0) } == 0 {
-            if t.write_all(answer(&String::from_utf8_lossy(&line), gone).as_bytes()).and_then(|()| t.flush()).is_err() { tell = None; }
+            match answer(&String::from_utf8_lossy(&line), gone.unwrap_or(&[])) {
+                Some(a) => if t.write_all(a.as_bytes()).and_then(|()| t.flush()).is_err() { tell = None; },
+                None => { (other, tell) = (true, None); end(child.id()); continue; }
+            }
             // It has got it once it says something more.
-            let end = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < end && unsafe { libc::poll(f.as_mut_ptr(), 1, 100) } == 0 {}
+            let late = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < late && unsafe { libc::poll(f.as_mut_ptr(), 1, 100) } == 0 {}
         }
-        // All of them, as a key in a terminal would: another process does the downloading.
-        if let Some(i) = &mut input && !stopped && i.wants_out() { stopped = true; unsafe { libc::kill(-(child.id() as i32), libc::SIGINT); } }
+        if let Some(i) = &mut input && !stopped && i.wants_out() { stopped = true; end(child.id()); }
         if !loads.is_empty() && told.elapsed() >= Duration::from_millis(250) { told = Instant::now(); say(&format!("load {} {all}", loaded(stores, loads))); }
     }
     if !line.is_empty() { say(&format!("say {}", String::from_utf8_lossy(&line))); }
     let ok = child.wait().is_ok_and(|s| s.success());
     if stopped { return Err(No("stopped".into())); }
+    if other { return no("changed"); }
     if ok { Ok(()) } else if locked { Err(No(LOCKED.1.into())) } else { no("pacman") }
 }
 
@@ -537,10 +661,19 @@ mod tests {
         ] { assert_eq!(only(b), None, "{b}"); }
     }
     #[test]
+    fn only_who_manages_updates_everything() {
+        let j = read("renew\nleft\nplan extra a 2\nplan core b 1:3-1\ngone local c 1", true).unwrap();
+        assert_eq!((j.kind, j.want.len(), j.plan.len(), j.gone.len(), j.left), (Kind::Renew, 0, 2, 1, true));
+        assert_eq!(read("renew\nplan extra a 2", false), None);
+        let f = format!("file 5 {} simv 1-1", "0f".repeat(32));
+        for b in ["renew", "renew\ngone local c 1", "renew aside\nplan extra a 2", "renew\nwant extra a 2\nplan extra a 2", "renew\nplan local a 2", "renew\nplan extra a 2\ngone local a 1", "renew\nplan extra a 2\ngone extra c 1", "renew\nplan extra a 2\nkeep a", "renew\nplan extra a 2\ndep a", &format!("renew\n{f}\nplan local simv 1-1"), "renew\nplan extra --root=/x 2"] { assert_eq!(read(b, true), None, "{b}"); }
+    }
+    #[test]
     fn it_says_yes_to_nothing_else() {
         let gone = [Item { repo: "local".into(), name: "b".into(), version: "2-1".into() }];
-        let yes = |q: &str| answer(q, &gone) == "y\n";
+        let yes = |q: &str| answer(q, &gone) == Some("y\n");
         assert!(yes(":: a-1-1 and b-2-1 are in conflict. Remove b? [y/N] ") && yes(":: a-1-1 and b-2-1 are in conflict (c>1). Remove b? [y/N] "));
+        assert!(yes(":: Replace b with extra/n? [Y/n] ") && answer(":: Replace c with extra/n? [Y/n] ", &gone).is_none() && answer(":: Replace c with extra/b? [Y/n] ", &[]).is_none() && answer(":: Proceed with installation? [Y/n] ", &gone) == Some("\n"));
         for no in [":: a-1-1 and c-2-1 are in conflict. Remove c? [y/N] ", ":: a-1-1 and b-3-1 are in conflict. Remove b? [y/N] ", ":: b-2-1 and c-1 are in conflict. Remove c? [y/N] ", ":: Proceed with installation? [Y/n] ", ":: b is in IgnorePkg/IgnoreGroup. Install anyway? [Y/n] ", "Remove b? [y/N] ", "", ":: Do you want to remove b? [y/N] "] { assert!(!yes(no), "{no}"); }
     }
     /// In a process of its own, as the tests have files open too.
