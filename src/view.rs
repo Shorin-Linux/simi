@@ -90,7 +90,7 @@ pub fn words(t: &Trouble) -> String {
 }
 pub fn why(w: &Why) -> String {
     match w {
-        Why::Late => "下载失败，请先更新系统".into(), Why::NoAgent => "无法显示密码窗口".into(), Why::Changed => "软件包已有变化，请重新打开".into(), Why::Build => "构建失败".into(), Why::Flat => "Flatpak 出错".into(), Why::Say(s) => s.clone(),
+        Why::Late => "下载失败，请先更新系统".into(), Why::NoAgent => "无法显示密码窗口".into(), Why::Changed => "软件包已有变化，请重新打开".into(), Why::Build => "构建失败".into(), Why::Flat => "Flatpak 出错".into(), Why::Say(s) | Why::Never(s) => s.clone(),
         // The log says it all.
         Why::Pacman(Trouble::Other(_)) => "pacman 出错".into(), Why::Pacman(t) => words(t),
     }

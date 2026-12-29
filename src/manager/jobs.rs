@@ -253,7 +253,7 @@ fn agreed(p: &pacman::Plan, asked: &[&str], gone: &[Item], l: &[pacman::Local]) 
 }
 /// Of those, what's still there to go.
 fn going(gone: &[Item], hit: &[String], l: &[pacman::Local]) -> Vec<Item> { gone.iter().filter(|g| hit.contains(&g.name) && l.iter().any(|l| l.name == g.name)).cloned().collect() }
-pub fn stays(s: Stays) -> Why { Why::Say(match s { Stays::Needed(v) => crate::view::join(&some(&v), "需要它"), Stays::Held => "系统需要它".into(), Stays::Other(e) => return Why::Pacman(Trouble::Other(e)) }) }
+pub fn stays(s: Stays) -> Why { Why::Never(match s { Stays::Needed(v) => crate::view::join(&some(&v), "需要它"), Stays::Held => "系统需要它".into(), Stays::Other(e) => return Why::Pacman(Trouble::Other(e)) }) }
 /// A few names, and how many there are.
 pub fn some(v: &[String]) -> String { if v.len() <= 3 { v.join("、") } else { format!("{} 等 {} 个", v[..2].join("、"), v.len()) } }
 

@@ -11,6 +11,7 @@ use super::state::{self, Act, Manager, Strip};
 use super::tasks::{At, Decide, Found, Said, Task, What};
 use super::tone::Tone;
 use super::view::{El, HEAD, Kindly, LINE, Rect, SAFE, button, alarm, danger, ends, face, facts, files, flat, said, scroll_bar, sign, small, t, title, turning};
+use crate::install::Why;
 use crate::view::join;
 
 /// How wide the line around the icon is, and how much smaller that is meanwhile.
@@ -63,7 +64,7 @@ pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<E
             }
             At::Review(_) => done(e.child(name(s, l, t)).child(row().gap(8.0).center_y().child(turning(s, l)).child(self::t("正在审查", l.mute).line(LINE))), vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))]),
             At::Decide(d) => done(decide(s, l, e, t, d), [d.has_failed().then(|| one("again", "重试", Kindly::Plain, Act::Judge(t.id))), Some(if d.is_calm() { one("yes", "安装", Kindly::Main, Act::Agree(t.id)) } else { one("yes", "仍然安装", Kindly::Red, Act::Agree(t.id)) })].into_iter().flatten().collect()),
-            At::Failed(w) => done(middle(s, l, e, t, format!("{} {}", t.title, t.what.failed()), crate::view::why(w)), [t.log_file().map(|_| one("log", "查看日志", Kindly::Plain, Act::Log(t.id))), Some(one("again", "重试", Kindly::Main, Act::Again(t.id)))].into_iter().flatten().collect()),
+            At::Failed(w) => done(middle(s, l, e, t, format!("{} {}", t.title, t.what.failed()), crate::view::why(w)), [t.log_file().map(|_| one("log", "查看日志", Kindly::Plain, Act::Log(t.id))), Some(if matches!(w, Why::Never(_)) { one("no", "关闭", Kindly::Plain, Act::Stop(t.id)) } else { one("again", "重试", Kindly::Main, Act::Again(t.id)) })].into_iter().flatten().collect()),
             _ => done(middle(s, l, e, t, if t.has_begun() { format!("{} {}", t.what.doing(), t.title) } else { t.title.clone() }, t.phase(false)), if can_stop(t) { vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))] } else { vec![] }),
         });
     }
@@ -184,4 +185,38 @@ pub fn panel(s: &Manager, l: &Tone, (w, h): (f32, f32)) -> El {
 pub fn many(s: &Manager, l: &Tone, h: f32, c: El) -> El {
     let Some(m) = &s.many else { return c };
     c.child(text(format!("卸载 {} 个软件？", m.count()), HEAD, l.ink).bold().line(21.6)).child(facts(l, vec![("一同卸载", names(&m.along, (((h - REST) / LINE) as usize).max(3), l).grow(1.0))])).child(ends(s, l, vec![("close", "取消", Kindly::Plain, Act::Close), ("gone", "卸载", Kindly::Red, Act::AllGone)]))
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use super::super::input::tests::manager;
+    use super::super::state::Job;
+    use super::super::stock::View;
+    use super::super::tasks::Looked;
+
+    /// All that can be pressed at the right, and whether there's a log.
+    pub fn there(s: &Manager) -> (Vec<String>, bool) {
+        fn all<'a>(e: &'a El, v: &mut Vec<&'a El>) { v.push(e); for k in &e.kids { all(k, v); } }
+        let Some(e) = page(s, &mut Painter::new("sans-serif"), 1.0, &s.tone, [0.0, 0.0, 300.0, 600.0]) else { return Default::default() };
+        let mut v = vec![];
+        all(&e, &mut v);
+        (v.iter().filter(|e| e.action.is_some() && !matches!(e.action, Some(Act::Nothing))).map(|e| e.label.clone()).collect(), v.iter().any(|e| e.text.as_ref().is_some_and(|t| t.mono)))
+    }
+    #[test]
+    fn nobody_tries_again_what_cant_be() {
+        let mut s = manager(View::List);
+        let i = s.stock.find(false, "alpha").unwrap();
+        s.pick(i, i);
+        for (why, want) in [(Why::Never("x 需要它".into()), "关闭"), (Why::Say("x".into()), "重试")] {
+            s.start(Job::Remove(vec![i]));
+            let id = s.tasks[0].id;
+            s.looked(Looked::Many(Default::default(), vec![(id, why)]));
+            assert_eq!(there(&s), (vec![want.to_owned()], false));
+            // Enter does the same as the button.
+            s.again(id);
+            assert!(s.tasks.is_empty());
+            s.shut();
+        }
+    }
 }

@@ -97,6 +97,7 @@ impl Found {
     pub fn along(&self, name: &str) -> Vec<String> { self.plan.iter().flatten().filter(|i| i.name != name).map(|i| i.name.clone()).collect() }
 }
 /// Several that are to be removed, and take others along.
+#[derive(Default)]
 pub struct Many { /** Their jobs, in the order they have to go in. */ tasks: Vec<u64>, may: Vec<Item>, pub along: Vec<String>, pub flats: usize }
 impl Many { pub fn count(&self) -> usize { self.tasks.len() + self.flats } }
 
@@ -273,6 +274,8 @@ impl Manager {
     /// Tries one that failed once more. Whoever does so knows by then that the last time was cut off.
     pub fn again(&mut self, id: u64) {
         let Some(i) = self.tasks.iter().position(|t| t.id == id && matches!(t.at, At::Failed(_))) else { return };
+        // It would only come to the same.
+        if matches!(self.tasks[i].at, At::Failed(Why::Never(_))) { return self.drop_task(id); }
         let t = self.tasks.remove(i);
         let anyway = matches!(t.at, At::Failed(Why::Pacman(Trouble::Left)));
         match (t.what, t.again) {
@@ -467,7 +470,7 @@ fn may_go(p: &pacman::Plan, names: &[&str], l: &[pacman::Local]) -> Result<Vec<I
     let stay: Vec<&pacman::Local> = l.iter().filter(|o| !p.conflicts.contains(&o.name)).collect();
     let mut hurt: Vec<String> = stay.iter().filter(|o| o.depends.iter().any(|d| { let has = |v: &pacman::Local| crate::versions::fits(&v.name, &v.version, &v.provides, d); l.iter().any(has) && !stay.iter().any(|v| has(v)) && !p.new.iter().any(has) })).map(|o| o.name.clone()).collect();
     hurt.sort();
-    if hurt.is_empty() { Ok(go) } else { Err(Why::Say(format!("与 {} 冲突，而 {} 需要它", jobs::some(&p.conflicts), jobs::some(&hurt)))) }
+    if hurt.is_empty() { Ok(go) } else { Err(Why::Never(format!("与 {} 冲突，而 {} 需要它", jobs::some(&p.conflicts), jobs::some(&hurt)))) }
 }
 
 fn found(n: &Name, no: &AtomicBool) -> Found {
