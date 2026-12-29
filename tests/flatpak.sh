@@ -1,7 +1,8 @@
 #!/bin/bash
-# Stands in for flatpak in the tests, with what's in the folder it's called from: `remotes`, `ls.<remote>`, `info.<remote>`, `plan`, `user` and `system` for what's installed there, and `does` for what installing does.
+# Stands in for flatpak in the tests, with what's in the folder it's called from: `remotes`, `ls.<remote>`, `info.<remote>`, `plan`, `user` and `system` for what's installed there, `does` for what installing does and `asks` for what asking for the password does, as pkcheck.
 cd "$(dirname "$0")" || exit
 echo "$*" >> asked
+[[ $0 != *pkcheck ]] || . ./asks
 case $1 in
     remotes) cat remotes ;;
     list) [[ $* == *--system* ]] || cat user/refs; [[ $* == *--user* ]] || cat system/refs ;;

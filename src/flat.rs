@@ -1,7 +1,7 @@
 //! Programs from Flathub, with the flatpak that's installed. Where there's none, or Flathub isn't set up in it, nothing of this ever shows.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -95,7 +95,7 @@ fn speak(c: &mut Command) -> &mut Command {
 struct Said { out: String, err: String, fine: bool }
 /// It ends with the window.
 fn ask(a: &[&str]) -> Said {
-    let mut c = Command::new(flatpak());
+    let mut c = Command::new(program("flatpak"));
     bowu_core::process::die_with_us(speak(c.args(a).stdout(Stdio::piped()).stderr(Stdio::piped())));
     let Ok(mut c) = c.spawn() else { return Said { out: String::new(), err: String::new(), fine: false } };
     let all = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || { let mut b = vec![]; if let Some(mut r) = r { r.read_to_end(&mut b).ok(); } String::from_utf8_lossy(&b).into_owned() });
@@ -107,9 +107,9 @@ fn ask(a: &[&str]) -> Said {
 #[cfg(test)]
 thread_local! { /** For a test: a folder with another flatpak in it, and all that one has. */ static STAND: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) }; }
 fn stand() -> Option<PathBuf> { #[cfg(test)] return STAND.with_borrow(Clone::clone); #[cfg(not(test))] None }
-fn flatpak() -> PathBuf { stand().map_or("/usr/bin/flatpak".into(), |d| d.join("flatpak")) }
+fn program(n: &str) -> PathBuf { stand().unwrap_or("/usr/bin".into()).join(n) }
 /// Whether there's a flatpak at all.
-pub fn is_there() -> bool { flatpak().exists() }
+pub fn is_there() -> bool { program("flatpak").exists() }
 
 /// Flathub as it's set up here.
 #[derive(Clone, PartialEq, Debug)]
@@ -322,9 +322,12 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
     tell(News::Begun);
     tell(News::Now(Doing::Prepare, 0.0, true));
     let before = refs(None).ok_or(Some(Why::Flat))?;
-    let mut c = Command::new(flatpak());
-    c.args(["install", side(t.remote.user), "-y", &t.remote.name, &t.what]).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut c = speak(&mut c).spawn().map_err(|_| Some(Why::Flat))?;
+    // It waits until it may, and it's this one that may then.
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", "read -r _ && exec \"$@\"", "sh"]).arg(program("flatpak")).args(["install", side(t.remote.user), "-y", &t.remote.name, &t.what]).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut c = speak(&mut c).stdin(Stdio::piped()).spawn().map_err(|_| Some(Why::Flat))?;
+    if !t.remote.user && let Err(w) = allow(c.id(), stop) { c.kill().ok(); c.wait().ok(); return Err(w); }
+    c.stdin.take().unwrap().write_all(b"\n").ok();
     let (to, from) = mpsc::channel::<(String, bool)>();
     let hear = |r: Box<dyn Read + Send>, bad: bool| { let to = to.clone(); std::thread::spawn(move || { let (mut r, mut b) = (BufReader::new(r), vec![]); while r.read_until(b'\n', &mut b).is_ok_and(|n| n > 0) { if to.send((String::from_utf8_lossy(&b).trim_end().to_owned(), bad)).is_err() { break; } b.clear(); } }); };
     hear(Box::new(c.stdout.take().unwrap()), false);
@@ -347,7 +350,7 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
                 if let Some(mut p) = self::part(&l) { if let Some(o) = t.parts.iter().find(|o| (&o.id, &o.branch) == (&p.id, &p.branch)) { p.load = o.load; } parts.push(p); }
                 let l = formats::clean(&crate::tongue::bare(&l));
                 log(&l, bad);
-                // It would ask again for each part, and fetch all of them all the same.
+                // It would go on with the next part, and fetch all of them all the same.
                 refused |= l.contains("not allowed for user");
                 if bad { err += &l; err.push('\n'); }
             },
@@ -371,9 +374,22 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
     parts.truncate(at);
     tell(News::Now(Doing::Clean, part, false));
     clean(t.remote.user, id, &parts, &before, late.as_deref());
-    // No password: that's as if nothing had been asked, unless nobody could have asked for it.
-    if stop.is_on() || refused && is_asked() { return Err(None); }
-    Err(Some(if refused { Why::NoAgent } else { trouble(&err).map_or(Why::Flat, Why::Pacman) }))
+    if stop.is_on() { return Err(None); }
+    Err(Some(trouble(&err).map_or(Why::Flat, Why::Pacman)))
+}
+/// Asks for the password, if it takes one to install for all users. Flatpak itself never does if it's not to ask anything else either.
+fn allow(id: u32, stop: &Stop) -> Result<(), Option<Why>> {
+    let mut c = Command::new(program("pkcheck"));
+    bowu_core::process::die_with_us(c.args(["-u", "--action-id", "org.freedesktop.Flatpak.app-install", "--process", &id.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()));
+    let Ok(mut c) = c.spawn() else { return Ok(()) };
+    loop {
+        if stop.is_on() { c.kill().ok(); c.wait().ok(); return Err(None); }
+        match c.try_wait() {
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Ok(Some(s)) if !s.success() => return Err(if s.code() == Some(2) { Some(Why::NoAgent) } else { None }),
+            _ => return Ok(()),
+        }
+    }
 }
 /// Takes away what came for it. What something else may need by now stays, and so does what would take a password. `parts` are those that it got to.
 fn clean(user: bool, id: &str, parts: &[Part], before: &[String], late: Option<&str>) {
@@ -394,15 +410,6 @@ fn clean(user: bool, id: &str, parts: &[Part], before: &[String], late: Option<&
         if !ask(&[&["uninstall", side(user), "-y", "--noninteractive"][..], &new].concat()).fine && n > 2 { return; }
     }
 }
-/// Whether there's somebody to ask for the password. There can be only one of them, so it's enough to offer to be the one for a moment.
-fn is_asked() -> bool {
-    if let Some(d) = stand() { return d.join("agent").exists(); }
-    let bus = |a: &[&str]| Command::new("/usr/bin/busctl").arg("--system").args(a).stdin(Stdio::null()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    let Some(id) = bus(&["get-property", "org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session", "Id"]) else { return true };
-    let Some(id) = id.trim().strip_prefix("s \"").and_then(|i| i.strip_suffix('"')) else { return true };
-    bus(&["call", "org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority", "RegisterAuthenticationAgent", "(sa{sv})ss", "unix-session", "1", "session-id", "s", id, "C", "/simi"]).is_none()
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -460,7 +467,7 @@ pub mod tests {
         for p in ["user/repo", "system/repo"] { fs::create_dir_all(d.path().join(p)).unwrap(); }
         for p in ["user/refs", "system/refs"] { fs::write(d.path().join(p), "").unwrap(); }
         for (n, t) in files { fs::write(d.path().join(n), t).unwrap(); }
-        std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/flatpak.sh"), d.path().join("flatpak")).unwrap();
+        for n in ["flatpak", "pkcheck"] { std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/flatpak.sh"), d.path().join(n)).unwrap(); }
         STAND.set(Some(d.path().into()));
         d
     }
@@ -504,6 +511,23 @@ pub mod tests {
         assert_eq!((ask(&[("ls.copy", &other)]), ask(&[("ls.own", &other), ("ls.copy", &other)]), ask(&[("ls.own", &other)])), (Err(No::Offline), Err(No::Gone), Err(No::Offline)));
         for (says, no) in [("Info: app org.example.App branch stable is end-of-life, with reason:\n   Gone.\n", No::Old), ("Info: app org.example.App branch stable is end-of-life, in favor of org.example.New branch stable\n", No::Renamed)] { let _d = stand_in(&[("ls.own", &ls), ("plan", &format!("{says}{PLAN}"))]); assert_eq!(first(&r, vec![of(None, "own")]).map(|t| t.remote.name), Err(no)); }
     }
+    /// The password, for all users.
+    #[test]
+    fn who_may() {
+        let t = Take { remote: Remote { name: "flathub".into(), user: false, at: None }, ..take() };
+        let run = |asks: &str, stop: Stop| {
+            let d = stand_in(&[("does", "echo began >> asked; exit 1"), ("asks", asks)]);
+            let r = install(&t, "org.example.App", &stop, &|_, _| {}, &|_| {});
+            let asked = fs::read_to_string(d.path().join("asked")).unwrap();
+            (r, asked.contains("app-install --process"), asked.contains("began"))
+        };
+        for (asks, r) in [("exit 1", None), ("exit 2", Some(Why::NoAgent)), ("exit 3", None)] { assert_eq!(run(asks, Stop::default()), (Err(r), true, false), "{asks}"); }
+        assert_eq!(run("exit 0", Stop::default()), (Err(Some(Why::Flat)), true, true));
+        let (stop, now) = (Stop::default(), Instant::now());
+        stop.stop();
+        assert_eq!((run("exec sleep 20", stop).0, now.elapsed() < Duration::from_secs(5)), (Err(None), true));
+        STAND.set(None);
+    }
     /// How it ends, and what's installed then.
     #[test]
     fn what_stays_if_it_fails() {
@@ -531,12 +555,10 @@ pub mod tests {
         assert_eq!(run(&format!("echo '{other}' >> system/refs; {}{}exec sleep 20", comes(&app, 6), comes(&gl, 1)), "", &[], true).1, [gl.clone()]);
         // It's something else that brought this one, as it didn't get there.
         assert_eq!(run(&format!("echo '{base}' >> user/refs; {slow}"), "", &[], true).1, [gl.clone(), base.clone()]);
-        // It asks for each part again, and nobody gives the password, or nobody can.
-        let refused = "echo 'Warning: Flatpak system operation GetRevokefsFd not allowed for user' >&2; exec sleep 20";
+        // It goes on with each part, though it may not.
         let t = Instant::now();
-        assert_eq!(run(refused, "", &[("agent", "")], false), (Err(None), none.clone(), true));
-        assert_eq!(run(refused, "", &[], false), (Err(Some(Why::NoAgent)), none.clone(), true));
-        assert!(t.elapsed() < Duration::from_secs(20));
+        assert_eq!(run("echo 'Warning: Flatpak system operation Deploy not allowed for user' >&2; exec sleep 20", "", &[], false), (Err(Some(Why::Flat)), none.clone(), true));
+        assert!(t.elapsed() < Duration::from_secs(10));
         for (says, why) in [("Could not resolve hostname", Why::Pacman(Trouble::Offline)), ("min-free-space-size 500MB would be exceeded", Why::Pacman(Trouble::Space)), ("something", Why::Flat)] {
             let plan: String = [&gl, &base, &own, &app].iter().enumerate().map(|(i, r)| { let v: Vec<&str> = r.split('/').collect(); format!(" {}.\t   \t{}\t{}\ti\tflathub\t< 1 MB\n", i + 1, v[0], v[2]) }).collect();
             let fails = format!("cat plan; {}{}{}echo 'error: {says}' >&2; exit 1", comes(&gl, 1), comes(&base, 2), comes(&own, 3));
