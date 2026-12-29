@@ -161,17 +161,19 @@ fn answer(s: &str) -> Option<Json> {
     let a = s.find('{')?;
     s.rmatch_indices('}').map(|e| e.0).take_while(|e| *e > a).take(200).find_map(|e| fits(&s[a..=e]))
 }
-/// The names of the categories, however they're written.
-fn plain(category: &str) -> String { category.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join("_").to_ascii_lowercase() }
-/// What a category is about, and whether it's bad. None if there's no such one.
-fn kind(category: &str) -> Option<Kind> {
-    Some(match category {
-        "remote_code_exec" | "obfuscated_exec" | "credential_access" | "data_exfiltration" | "persistence" | "install_script_exec" | "privilege_abuse" | "backdoor_other" => Kind::Bad,
-        "impersonation" | "upstream_mismatch" | "srcinfo_mismatch" | "suspicious_host" | "risky_recent_change" | "reviewer_manipulation" | "hidden_logic" => Kind::Odd,
-        "binary_repack" => Kind::Built, "weak_integrity" => Kind::Loose, "unpinned_build_fetch" => Kind::Fetches, "system_change" => Kind::Changes,
-        _ => return None,
-    })
-}
+/// What a category is about, and whether it's bad, by its name without what separates words.
+const KINDS: [(&str, Kind); 19] = [
+    ("remotecodeexec", Kind::Bad), ("obfuscatedexec", Kind::Bad), ("credentialaccess", Kind::Bad), ("dataexfiltration", Kind::Bad), ("persistence", Kind::Bad), ("installscriptexec", Kind::Bad), ("privilegeabuse", Kind::Bad), ("backdoor", Kind::Bad),
+    ("impersonation", Kind::Odd), ("upstreammismatch", Kind::Odd), (HIDES, Kind::Odd), ("suspicioushost", Kind::Odd), ("riskyrecentchange", Kind::Odd), ("reviewermanipulation", Kind::Odd), ("hiddenlogic", Kind::Odd),
+    ("binaryrepack", Kind::Built), ("weakintegrity", Kind::Loose), ("unpinnedbuildfetch", Kind::Fetches), ("systemchange", Kind::Changes),
+];
+const HIDES: &str = "srcinfomismatch";
+/// How some say that there was nothing to say.
+const NOTHING: [&str; 13] = ["none", "na", "nothing", "nofinding", "nofindings", "noissue", "noissues", "info", "informational", "note", "ok", "safe", "benign"];
+/// The names, however they're written.
+fn plain(category: &str) -> String { category.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase() }
+/// One of those we know, which may only be part of what it's called. The worst if it's several. None if there's no such one.
+fn kind(category: &str) -> Option<(Kind, &'static str)> { KINDS.iter().find(|k| category.contains(k.0)).map(|k| (k.1, k.0)) }
 fn flat(s: &str) -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") }
 /// The names of the servers in it.
 fn hosts(s: &str) -> Vec<String> {
@@ -201,17 +203,17 @@ fn judge(a: &Json, r: &Recipe, about: &Json, partly: &[String], trust: Trust) ->
     let is_there = |e: &str| { let e = flat(e); let h = hosts(&e); e.len() >= SHORT && there.contains(&e) || !h.is_empty() && h.iter().all(|h| low.contains(h)) };
     // Of what's said twice only one counts.
     let mut v: Vec<(Kind, String, String)> = vec![];
-    let mut all: Vec<_> = a.list("findings").iter().map(|f| { let c = plain(f.text("category").unwrap_or("")); (kind(&c), c, f) }).collect();
+    let mut all: Vec<_> = a.list("findings").iter().map(|f| { let c = plain(f.text("category").unwrap_or("")); match kind(&c) { Some((k, n)) => (Some(k), n.to_owned(), f), None => (None, c, f) } }).collect();
     // The worst first. What nobody knows is at least odd.
     all.sort_by_key(|f| f.0.unwrap_or(Kind::Odd));
     for (k, c, f) in all.into_iter().take(MOST) {
         let say = short(f.text("summary").unwrap_or(""));
         let real = is_there(f.text("evidence").unwrap_or(""));
-        let k = match k { Some(k) if real => k, None | Some(Kind::Bad) => Kind::Odd, _ => continue };
+        let k = match k { Some(k) if real => k, None if !real && NOTHING.contains(&&*c) => continue, None | Some(Kind::Bad) => Kind::Odd, _ => continue };
         if !v.iter().any(|o| o.0 == k && o.2 == say) { v.push((k, c, say)); }
     }
     let h = hidden(r);
-    if !h.is_empty() && !v.iter().any(|f| f.1 == "srcinfo_mismatch") { v.push((Kind::Odd, "srcinfo_mismatch".into(), short(&format!(".SRCINFO 中没有这些下载地址：{}", h.join("、"))))); }
+    if !h.is_empty() && !v.iter().any(|f| f.1 == HIDES) { v.push((Kind::Odd, HIDES.into(), short(&format!(".SRCINFO 中没有这些下载地址：{}", h.join("、"))))); }
     if !partly.is_empty() { v.push((Kind::Partly, "partial_review".into(), short(&partly.join("、")))); }
     let has = |k: Kind| v.iter().any(|f| f.0 == k);
     let mut odd: Vec<&str> = v.iter().filter(|f| f.0 == Kind::Odd).map(|f| &*f.1).collect();
@@ -272,6 +274,10 @@ mod tests {
             (&[("suspicious_host", "never.example", "x"), ("binary_repack", "no such line", "x")], Weak, Low, &[]),
             // However it's written, and if nobody knows what it is, it may be anything.
             (&[("Remote_Code_Exec", real, "x")], Strong, High, &[Bad]), (&[(" remote-code exec.", real, "x")], Strong, High, &[Bad]), (&[("Remote_Code_Exec", "nothing", "x")], Strong, Medium, &[Odd]),
+            (&[("remote_code_execution", real, "x")], Strong, High, &[Bad]), (&[("RemoteCodeExec", real, "x")], Strong, High, &[Bad]), (&[("malicious: remote_code_exec", real, "x")], Strong, High, &[Bad]), (&[("1. remote_code_exec", real, "x")], Strong, High, &[Bad]), (&[("system_change / backdoor", real, "x")], Strong, High, &[Bad]), (&[("SystemChange", real, "x")], Strong, Low, &[Changes]),
+            (&[("suspicious_host", real, "x"), ("2. SuspiciousHost", real, "y")], Strong, Medium, &[Odd, Odd]),
+            // Nothing to say isn't odd, but what it's said about is.
+            (&[("none", "", "x"), ("Info", "N/A", "x"), ("no_findings", "", "x"), ("No issues.", "none", "x")], Weak, Low, &[]), (&[("info", real, "x")], Strong, Medium, &[Odd]), (&[("information_leak", "", "x")], Strong, Medium, &[Odd]),
             (&[("rce", real, "x")], Strong, Medium, &[Odd]), (&[("", "nothing", "x")], Strong, Medium, &[Odd]), (&[("rce", real, "x"), ("malware", real, "y")], Strong, High, &[Odd, Odd]),
             // The server is, if it isn't quoted to the letter.
             (&[("suspicious_host", "GET https://EVIL.example", "x")], Strong, Medium, &[Odd]),
