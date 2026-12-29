@@ -83,6 +83,8 @@ impl Ui {
         Self::on_menu(r, e.hit(mx, my, &want)?)
     }
     fn on_menu(r: &[f32; 4], e: &El) -> Option<About> { About::of(e).map(|a| About { at: [e.rect[0] - AROUND + r[0], e.rect[1] - AROUND + r[1], e.rect[2], e.rect[3]], within: Some(*r), ..a }) }
+    /// Once there's no menu any more, nothing of it's left either, nor what was said about it.
+    fn tidy(&mut self, menu: bool) { if !menu && !self.menus.is_empty() { self.menus.clear(); self.hint.enough(); } }
     /// Puts the light there, or nowhere.
     pub fn light(&mut self, key: Option<String>) { self.hot = key.unwrap_or_default(); self.keyed = None; }
 }
@@ -351,8 +353,8 @@ impl Program for Manager {
             Event::Down { button, x, y, clicks } => { self.ui.mouse = Some((x, y)); self.down(button, x, y, clicks, w); }
             Event::Up { button: Button::Left, x, y } => { self.ui.mouse = Some((x, y)); self.up(x, y, w); }
             Event::Key(k) => { if !matches!(self.ui.held, Held::None | Held::On(_)) { return; } self.key(k, w); }
-            Event::Preedit(t) => { if self.words.preedit == t || self.dialog.is_some() { return; } if !t.is_empty() { self.menu = None; self.finding = true; } self.words.preedit = t; }
-            Event::Commit(t) => { if self.dialog.is_some() || self.words.text.is_empty() && t.trim().is_empty() { return; } self.menu = None; self.words.insert(&t); self.typed(); }
+            Event::Preedit(t) => { if self.words.preedit == t || self.dialog.is_some() { return; } self.ui.hint.enough(); if !t.is_empty() { self.menu = None; self.finding = true; } self.words.preedit = t; }
+            Event::Commit(t) => { if self.dialog.is_some() || self.words.text.is_empty() && t.trim().is_empty() { return; } self.ui.hint.enough(); self.menu = None; self.words.insert(&t); self.typed(); }
             Event::Erase(a, b) => { let c = self.words.sel.1; self.words.set_selection(c.saturating_sub(a), c + b); self.words.insert(""); self.typed(); }
             Event::Data(_, Some(d)) => { let t = String::from_utf8_lossy(&d); let t = t.lines().next().unwrap_or("").trim(); if t.is_empty() || self.dialog.is_some() { return; } self.words.insert(t); self.typed(); }
             Event::DragOver(..) => { if self.dropping { return; } self.menu = None; self.dropping = true; }
@@ -362,7 +364,7 @@ impl Program for Manager {
             Event::Close => return w.close(),
             Event::Up { .. } | Event::Mods(_) | Event::Released | Event::Focus(_) | Event::Data(..) | Event::DragEnd => return,
         }
-        if self.menu.is_none() && !self.ui.menus.is_empty() { self.ui.menus.clear(); }
+        self.ui.tidy(self.menu.is_some());
         self.later(w);
         w.redraw();
     }
@@ -627,6 +629,19 @@ mod tests {
         s.go(Tab::Has);
         s.settle();
         assert_eq!((s.items.len(), at(&s)), (1, "mine"));
+    }
+    #[test]
+    fn what_was_said_about_a_menu_goes_with_it() {
+        let mut s = manager(View::Cards);
+        let about = || Some(About { key: "entry-true-1".into(), text: "about it".into(), at: [0.0; 4], within: Some([0.0; 4]) });
+        s.ui.menus.push((1, [0.0; 4], bowu_ui::el::el()));
+        s.ui.hint.over(about());
+        assert!(s.ui.hint.due(s.ui.hint.next().unwrap()));
+        s.ui.tidy(true);
+        assert!(!s.ui.hint.over(about()) && s.ui.hint.text().is_some());
+        s.ui.tidy(false);
+        // It isn't wanted any more, and doesn't come again for the same.
+        assert!(s.ui.menus.is_empty() && s.ui.hint.text().is_none() && !s.ui.hint.over(about()) && s.ui.hint.next().is_none());
     }
     #[test]
     fn a_file_that_is_none() {
