@@ -210,6 +210,11 @@ pub fn version_in(name: &str) -> Option<String> {
 /// A file's name without its end.
 pub fn bare(name: &str) -> &str { let n = name.len().wrapping_sub(9); if name.get(n..).is_some_and(|e| e.eq_ignore_ascii_case(".appimage")) { &name[..n] } else { name } }
 
+/// Everything in one that can be read whole.
+pub fn all(f: &File, each: impl FnMut(String, Result<Vec<u8>, String>)) {
+    let at = f.metadata().ok().and_then(|m| folder(f, front(f)?.end, m.len()));
+    if let Some(mut s) = at.filter(|a| a.0 == Kind::Squash).and_then(|a| Squash::open(f, a.1)) { s.all(each); }
+}
 /// Reads one, or says that it's something else. `say` gets what it is and then its icon, if there is one.
 pub fn tell(f: &File, name: &str, lib: &Lib, mut say: impl FnMut(Result<&Image, &[u8]>)) -> Result<bool, Broken> {
     let len = f.metadata().map_err(|_| Broken)?.len();

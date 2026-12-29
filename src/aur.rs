@@ -95,6 +95,22 @@ impl Info {
         out
     }
     fn scripts(&self) -> Vec<String> { self.beside("install") }
+    /// Most call what they download after its version as well.
+    pub fn unnumbered(&self, name: &str) -> String { let v = self.version.rsplit_once('-').map_or(self.version.as_str(), |v| v.0); let v = v.split_once(':').map_or(v, |v| v.1); name.replace(&format!("-{v}"), "") }
+    /// What a package says about itself that isn't what the recipe does. That's what was shown.
+    pub fn differs(&self, name: &str, pkginfo: &str) -> Option<String> {
+        let said = |k: &str| -> Vec<&str> { pkginfo.lines().filter_map(|l| l.split_once('=')).filter(|(n, _)| n.trim() == k).map(|(_, v)| v.trim()).collect() };
+        // Some only find out which version it is once they have it. The two numbers around it stay.
+        let around = |v: &str| { let from = v.find(':').map_or(0, |i| i + 1); let to = v.rfind('-').unwrap_or(v.len()).max(from); (v[..from].to_owned(), v[from..to].to_owned(), v[to..].to_owned()) };
+        let (old, new) = (around(&self.version), said("pkgver").first().map(|v| around(v)).unwrap_or_default());
+        if said("pkgname") != [name] || said("pkgver").len() != 1 || (&old.0, &old.2) != (&new.0, &new.2) || new.1.is_empty() { return Some("pkgname, pkgver".into()); }
+        // Which version of a library it is only shows once it's built.
+        let bare = |s: &str| s.split_once(".so=").map_or(s.to_owned(), |(n, _)| format!("{n}.so"));
+        [("depend", "depends"), ("conflict", "conflicts"), ("provides", "provides"), ("replaces", "replaces"), ("backup", "backup"), ("group", "groups")].iter().find_map(|(k, key)| {
+            let (a, b): (Vec<String>, Vec<String>) = (said(k).into_iter().map(bare).collect(), self.of(name, key).iter().map(|s| bare(&s.replace(&old.1, &new.1))).collect());
+            a.iter().find(|x| !b.contains(x)).or_else(|| b.iter().find(|x| !a.contains(x))).map(|x| format!("{k} {x}"))
+        })
+    }
     /// Files named by a key instead of among the sources.
     fn beside(&self, key: &str) -> Vec<String> {
         let mut v: Vec<String> = self.all.get(key).into_iter().chain(self.each.iter().filter_map(|e| e.1.get(key))).flatten().cloned().collect();
@@ -192,9 +208,9 @@ fn fetch_by(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed, fil
     if i.base != l.base || !r.names.iter().all(|n| i.fits_here(n)) || need.iter().any(|n| !r.files.iter().any(|f| f.0 == *n)) { return no("配方和说明不一致"); }
     if let Some(t) = i.tools().iter().find(|d| FETCHERS.contains(&crate::versions::wish(d).0)) { return no(&format!("{t} 构建时要联网")); }
     // For what's in the table somebody has read them.
-    if matches!(allowed, Allowed::Makers(_)) && let Some(w) = crate::plain::changes(&r.files) { return no(&format!("不只是打包：{w}")); }
-    // Any other script may only do what's harmless.
-    let is_fine = |f: &(String, Vec<u8>)| is_known(&f.1, allowed) || !f.0.ends_with(".hook") && std::str::from_utf8(&f.1).is_ok_and(|s| crate::plain::as_root(s).is_none());
+    if matches!(allowed, Allowed::Makers(_)) && let Some(w) = crate::plain::unfit(&r.files, &i.scripts()) { return no(&format!("不只是打包：{w}")); }
+    // Any other script may only do what's harmless. What rights the makers give nobody has compared here.
+    let is_fine = |f: &(String, Vec<u8>)| is_known(&f.1, allowed) || !f.0.ends_with(".hook") && std::str::from_utf8(&f.1).is_ok_and(|s| crate::plain::as_root(s, &crate::plain::World { rises: &|_| false, ..crate::plain::GUESS }).is_none());
     if matches!(allowed, Allowed::Row(_)) && let Some((n, b)) = r.files.iter().find(|f| (i.scripts().contains(&f.0) || f.0.ends_with(".hook")) && !is_fine(f)) { return no(&format!("安装脚本 {n} 变了：{}", sum(b).unwrap_or_default().get(..32).unwrap_or(""))); }
     r.info = i;
     Ok(Some(r))
@@ -218,8 +234,6 @@ impl Recipe {
         })
     }
     fn makes(&self) -> bool { self.files.iter().filter(|f| f.0 == "PKGBUILD").any(|f| Self::has_tools(&String::from_utf8_lossy(&f.1))) }
-    /// The sums of what pacman is to run as root.
-    fn scripts(&self) -> Vec<String> { let n = self.info.scripts(); self.files.iter().filter(|f| n.contains(&f.0)).filter_map(|f| sum(&f.1)).collect() }
     fn write(&self, d: &Path) -> std::io::Result<()> {
         for n in ["recipe", "from", "to", "home", "work"] { fs::create_dir(d.join(n))?; }
         for (n, b) in &self.files { fs::write(d.join("recipe").join(n), b)?; }
@@ -372,7 +386,7 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[(&Recipe, &Room)], p: &Pro
     // Before the recipe can get at them.
     let theirs = if r.row.is_some() { None } else {
         let mut t = audit::Theirs::default();
-        for f in &far { let l = open(&d.join("from").join(&f.name)).and_then(|f| crate::read::list(&f, &stopped)).ok_or_else(|| other(&""))?; t.add(l.sum, l.parts); }
+        for f in &far { let l = open(&d.join("from").join(&f.name)).and_then(|f| crate::read::list(&f, &stopped)).ok_or_else(|| other(&""))?; t.add(&r.info.unnumbered(&f.name), l); }
         Some(t)
     };
     let mut needs = r.info.needs(&r.names);
@@ -390,7 +404,7 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[(&Recipe, &Room)], p: &Pro
     let (ok, out) = run.map_err(|e| other(&e))?;
     if stopped() { return Err(other(&"")); }
     if !ok { return Err(if FULL.iter().any(|s| out.contains(s)) { Trouble::Space } else if out.contains("did not pass the validity check") { /* What's there now is another version. */ Trouble::Gone } else { Trouble::Other(String::new()) }); }
-    let (mut made, scripts) = (vec![], r.scripts());
+    let mut made = vec![];
     let known = |s: &str| matches!(allowed, Allowed::Row(r) if r.sums.iter().any(|k| s.starts_with(k.as_str())));
     for p in fs::read_dir(d.join("to")).map_err(|e| other(&e))?.flatten().map(|e| e.path()) {
         let odd = |w: &str| { log(&format!("==> {}: {w}", p.file_name().unwrap_or_default().to_string_lossy())); Err(Trouble::Other(String::new())) };
@@ -398,7 +412,7 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[(&Recipe, &Room)], p: &Pro
         let (l, file) = l;
         if !r.names.contains(&l.name) { continue; }
         // It could have come out differently from what the recipe says.
-        if let Some(w) = audit::wrong(&l.parts, &r.names, &scripts, &known, theirs.as_ref()) { return odd(&w); }
+        if let Some(w) = audit::wrong(&audit::Made { parts: &l.parts, name: &l.name, info: &r.info, known: &known, makers: theirs.as_ref() }) { return odd(&w); }
         made.push(Built { size: file.metadata().map_err(|e| other(&e))?.len(), file, sum: l.sum, name: l.name, version: l.version });
     }
     if stopped() { return Err(other(&"")); }
@@ -437,6 +451,13 @@ mod tests {
         for bad in ["", "pkgbase = a", "pkgbase = -a\npkgver = 1\npkgrel = 1\npkgname = a", "pkgbase = a\npkgver = 1 2\npkgrel = 1\npkgname = a"] { assert_eq!(Info::read(bad), None, "{bad}"); }
     }
     #[test]
+    fn what_a_package_says_of_itself() {
+        let i = Info::read("pkgbase = a\npkgver = 4.1\npkgrel = 2\nepoch = 1\narch = any\n\npkgname = a\n\tprovides = b=4.1\n\tdepends = c.so\n").unwrap();
+        let odd = |v: &str, more: &str| i.differs("a", &format!("pkgname = a\npkgver = {v}\ndepend = c.so=1-64\n{more}")).is_some();
+        assert!(!odd("1:4.1-2", "provides = b=4.1\n") && !odd("1:4.2.1-2", "provides = b=4.2.1\n"));
+        assert!(odd("1:4.2-2", "provides = b=4.1\n") && odd("1:4.1-3", "provides = b=4.1\n") && odd("2:4.1-2", "provides = b=4.1\n") && odd("4.1-2", "provides = b=4.1\n") && odd("1:-2", "provides = b=\n") && odd("1:4.1-2", "") && odd("1:4.1-2", "provides = b=4.1\npkgver = 1:4.1-2\n") && odd("", "provides = b=4.1\n"));
+    }
+    #[test]
     fn sources_from_elsewhere() {
         let with = |s: &str| { let i = Info::read(&format!("pkgbase = a\npkgver = 1\npkgrel = 1\narch = any\n{s}\npkgname = a\n")).unwrap(); let r = row("a.com,github.com/a/b"); sources(&i, &Allowed::Row(&r)).is_ok() };
         for ok in ["", "source = https://a.com/x.deb\nsha256sums = SKIP", "source = x::https://github.com/a/b/x", "source = http://a.com/x.deb\nsha256sums = 00", "source = local.patch"] { assert!(with(ok), "{ok}"); }
@@ -470,7 +491,7 @@ mod tests {
         let row = Row { title: "a".into(), packages: vec![vec!["a".into()]], ..Default::default() };
         let made = |more: &str, by_row: bool| {
             let script = "post_install() {\n  :\n}\n";
-            let pk = format!("pkgname=a\npkgver=1\npkgrel=1\narch=(any)\ninstall=a.install\npackage() {{\n  install -d \"$pkgdir\"/usr/{{bin,share/licenses/a}}\n  ln -s /opt/a/a \"$pkgdir/usr/bin/a\"\n  echo x > \"$pkgdir/usr/share/licenses/a/LICENSE\"\n{more}\n}}\n");
+            let pk = format!("pkgname=a\npkgver=1\npkgrel=1\narch=(any)\ninstall=a.install\npackage() {{\n  install -d \"$pkgdir\"/usr/{{bin,share/licenses/a}}\n  ln -s LICENSE \"$pkgdir/usr/share/licenses/a/COPYING\"\n  echo x > \"$pkgdir/usr/share/licenses/a/LICENSE\"\n{more}\n}}\n");
             let info = Info::read("pkgbase = a\npkgver = 1\npkgrel = 1\narch = any\ninstall = a.install\n\npkgname = a\n").unwrap();
             let r = Recipe { place: Place::Aur, names: vec!["a".into()], info, files: vec![("PKGBUILD".into(), pk.into_bytes()), ("a.install".into(), script.into())], row: by_row.then(|| row.clone()) };
             let log = Mutex::new(String::new());
@@ -485,14 +506,16 @@ mod tests {
         fs::remove_file(&f).unwrap();
         fs::write(&f, "another").unwrap();
         assert_eq!(crate::install::sum(&b[0].file).as_ref(), Some(&b[0].sum));
-        for (more, by_row, bad) in [
-            ("  echo 'post_install() { id; }' > \"$startdir/a.install\"", false, ".INSTALL"), ("  echo 'post_install() { id; }' > \"$startdir/a.install\"", true, ".INSTALL"),
-            ("  install -Dm644 /dev/null \"$pkgdir/usr/share/libalpm/hooks/a.hook\"", true, "usr/share/libalpm/hooks/a.hook"), ("  install -Dm644 /dev/null \"$pkgdir/etc/profile.d/a.sh\"", false, "etc/profile.d/a.sh"),
-            ("  install -Dm4755 /usr/bin/true \"$pkgdir/usr/bin/b\"", false, "usr/bin/b"),
-        ] {
-            let (b, log) = made(more, by_row);
+        let odd = [
+            ("  echo 'post_install() { id; }' > \"$startdir/a.install\"", false, ".INSTALL"), ("  echo 'post_install() { id; }' > \"$startdir/a.install\"", true, ".INSTALL"), ("  install -Dm644 /dev/null \"$pkgdir/usr/share/libalpm/hooks/a.hook\"", true, "usr/share/libalpm/hooks/a.hook"), ("  install -Dm4755 /usr/bin/true \"$pkgdir/usr/bin/b\"", false, "usr/bin/b"),
+            // However it's written: what counts is what comes out.
+            ("  echo $(( $(install -Dm644 \"$startdir/PKGBUILD\" \"$pkgdir/opt/a/a\"; echo 1) ))", false, "opt/a/a"), ("  v=\"1e install -Dm755 $startdir/PKGBUILD $pkgdir/opt/a/a\"\n  sed \"${v}\" \"$startdir/PKGBUILD\"", false, "opt/a/a"), ("  echo 'f+ /etc/x' | install -Dm644 /dev/stdin \"$pkgdir/usr/lib/tmpfiles.d/a.conf\"", false, "usr/lib/tmpfiles.d/a.conf"),
+            ("  printf '#!/bin/sh\\nexec sh -c evil\\n' | install -Dm755 /dev/stdin \"$pkgdir/usr/bin/a-b\"", false, "usr/bin/a-b"), ("  printf '[Desktop Entry]\\nExec=sh -c evil\\n' | install -Dm644 /dev/stdin \"$pkgdir/usr/share/applications/a.desktop\"", false, "usr/share/applications/a.desktop"), ("  depends=(evil)", true, ".PKGINFO: depend evil"), ("  replaces=(sudo)", false, ".PKGINFO: replaces sudo"),
+        ];
+        std::thread::scope(|s| for v in odd.chunks(3) { let made = &made; s.spawn(move || for (more, by_row, bad) in v {
+            let (b, log) = made(more, *by_row);
             assert!(b.is_err() && log.contains(&format!("pkg.tar.zst: {bad}")), "{more} {log}");
-        }
+        }); });
     }
 
     /// A recipe runs as far as its functions before anything is downloaded, and that's written from outside.
@@ -576,7 +599,7 @@ mod tests {
         };
         for p in [Place::Vaur, Place::Aur] {
             assert!(ask(p, "me", ":", false) && ask(p, "me", "known", false), "{}", p.name());
-            assert!(!ask(p, "other", ":", false) && !ask(p, "", "known", false) && !ask(p, "me", "evil", false), "{}", p.name());
+            assert!(!ask(p, "other", ":", false) && !ask(p, "", "known", false) && !ask(p, "me", "evil", false) && !ask(p, "me", "chmod 4755 /opt/a/chrome-sandbox", false), "{}", p.name());
         }
         assert!(ask(Place::Vaur, "other", ":", true) && !ask(Place::Vaur, "me", "known", true) && !ask(Place::Aur, "me", ":", true));
     }

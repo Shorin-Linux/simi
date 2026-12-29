@@ -51,14 +51,14 @@ fn start(args: &[&str], file: &File) -> Option<(Option<Child>, ChildStdout)> {
 
 /// All that's in a package or whatever else somebody has packed.
 #[derive(Default, PartialEq, Debug)]
-pub struct List { /** Of the file itself. */ pub sum: String, /** For one of pacman's. */ pub name: String, pub version: String, pub parts: Vec<Part> }
+pub struct List { /** Of the file itself. */ pub sum: String, /** What a deb or an rpm has root run. */ pub script: String, /** For one of pacman's. */ pub name: String, pub version: String, pub parts: Vec<Part> }
 /// Lists `file` in a helper. Without parts if it isn't an archive. None if some of it is missing, or it was stopped.
 pub fn list(file: &File, stopped: &dyn Fn() -> bool) -> Option<List> {
     let mut h = Helper::new(&["--list"], file, REST)?;
     let (mut l, mut whole) = (List::default(), false);
     while let Some((tag, b)) = piece(&mut h.1).filter(|_| !stopped()) {
         match tag {
-            b'h' => l.sum = String::from_utf8(b).ok()?, b'n' => l.name = String::from_utf8(b).ok()?, b'v' => l.version = String::from_utf8(b).ok()?,
+            b'h' => l.sum = String::from_utf8(b).ok()?, b'n' => l.name = String::from_utf8(b).ok()?, b'v' => l.version = String::from_utf8(b).ok()?, b's' => l.script = String::from_utf8_lossy(&b).into_owned(),
             b'f' => l.parts.push(unpacked(&b)?), b'=' => { whole = true; break; }
             _ => break,
         }
@@ -75,21 +75,21 @@ fn one_file(parts: &mut [Part]) -> Option<()> {
         if parts[i].kind != Sort::File { continue; }
         let at = if parts[i].to.is_empty() { i } else { *first.get(&parts[i].to)? };
         first.insert(parts[i].path.clone(), at);
-        if at != i && !parts[i].sum.is_empty() { let (sum, text) = (parts[i].sum.clone(), parts[i].text.clone()); (parts[at].sum, parts[at].text) = (sum, text); }
+        if at != i && !parts[i].sum.is_empty() { let (sum, text, cut) = (parts[i].sum.clone(), parts[i].text.clone(), parts[i].cut); (parts[at].sum, parts[at].text, parts[at].cut) = (sum, text, cut); }
     }
-    for i in 0..parts.len() { if let Some(at) = first.get(&parts[i].path).copied().filter(|at| *at != i && parts[i].kind == Sort::File) { let p = parts[at].clone(); (parts[i].sum, parts[i].text) = (p.sum, p.text); } }
+    for i in 0..parts.len() { if let Some(at) = first.get(&parts[i].path).copied().filter(|at| *at != i && parts[i].kind == Sort::File) { let p = parts[at].clone(); (parts[i].sum, parts[i].text, parts[i].cut) = (p.sum, p.text, p.cut); } }
     Some(())
 }
 /// How much is kept of a file, for those that start a program or stand in a menu.
 const SHORT: usize = 1 << 16;
-fn packed(p: &Part) -> Vec<u8> { [format!("{} {} {:o} {} {}\0{}\0{}\0", match p.kind { Sort::File => 'f', Sort::Folder => 'd', Sort::Link => 'l', Sort::Odd => 'x' }, u8::from(p.root), p.mode, u8::from(p.more), p.sum, p.path, p.to).as_bytes(), &p.text].concat() }
+fn packed(p: &Part) -> Vec<u8> { [format!("{} {} {:o} {} {} {}\0{}\0{}\0", match p.kind { Sort::File => 'f', Sort::Folder => 'd', Sort::Link => 'l', Sort::Odd => 'x' }, u8::from(p.root), p.mode, u8::from(p.more), u8::from(p.cut), p.sum, p.path, p.to).as_bytes(), &p.text].concat() }
 fn unpacked(b: &[u8]) -> Option<Part> {
     let mut s = b.splitn(4, |c| *c == 0);
     let mut text = || s.next().and_then(|t| String::from_utf8(t.to_vec()).ok());
     let (head, path, to) = (text()?, text()?, text()?);
     let h: Vec<&str> = head.split(' ').collect();
-    let [kind, root, mode, more, sum] = h[..] else { return None };
-    Some(Part { path, to, kind: match kind { "f" => Sort::File, "d" => Sort::Folder, "l" => Sort::Link, _ => Sort::Odd }, root: root == "1", mode: u32::from_str_radix(mode, 8).ok()?, more: more == "1", sum: sum.into(), text: s.next()?.to_vec() })
+    let [kind, root, mode, more, cut, sum] = h[..] else { return None };
+    Some(Part { path, to, kind: match kind { "f" => Sort::File, "d" => Sort::Folder, "l" => Sort::Link, _ => Sort::Odd }, root: root == "1", mode: u32::from_str_radix(mode, 8).ok()?, more: more == "1", cut: cut == "1", sum: sum.into(), text: s.next()?.to_vec() })
 }
 /// The helper's side of it.
 pub fn serve_list() {
@@ -104,11 +104,24 @@ fn tell_all(file: &File, mut say: impl FnMut(u8, &[u8])) -> Option<()> {
     say(b'h', unpack::sum(&lib, file)?.as_bytes());
     let mut head = [0u8; 8];
     let n = file.read_at(&mut head, 0).ok()?;
-    if n < 8 || image::is_program(&head) { return Some(()); }
+    if n < 8 { return Some(()); }
+    if image::is_program(&head) {
+        // Some are taken apart by what builds them.
+        image::all(file, |path, b| say(b'f', &packed(&match b {
+            Ok(b) => Part { path, kind: Sort::File, sum: unpack::sum_of(&lib, &b).unwrap_or_default(), cut: b.len() > SHORT, text: b[..b.len().min(SHORT)].to_vec(), ..Default::default() },
+            Err(to) => Part { path, kind: Sort::Link, to, ..Default::default() },
+        })));
+        return Some(());
+    }
     // What a deb and an rpm install, and otherwise everything.
-    let (at, end) = if head == *b"!<arch>\n" { let v = formats::ar(file, len)?; let (_, at, end) = v.iter().find(|p| p.0.split_once(".tar").is_some_and(|(n, _)| n == "data"))?; (*at, *end) } else if head[..4] == [0xed, 0xab, 0xee, 0xdb] { (formats::rpm(file, len)?.2, len) } else { (0, len) };
+    let (at, end) = if head == *b"!<arch>\n" {
+        let v = formats::ar(file, len)?;
+        let of = |what: &str| v.iter().find(|p| p.0.split_once(".tar").is_some_and(|(n, _)| n == what)).map(|p| (p.1, p.2));
+        if let Some(mut a) = of("control").and_then(|(at, end)| Archive::open(&lib, file, at, end)) { while let Ok(Some((n, _))) = a.next() { if n == "postinst" { say(b's', &a.read(SMALL).ok()?); } } }
+        of("data")?
+    } else if head[..4] == [0xed, 0xab, 0xee, 0xdb] { let (_, script, at) = formats::rpm(file, len)?; say(b's', script.as_bytes()); (at, len) } else { (0, len) };
     let a = if head.starts_with(b"PK\x03\x04") { Archive::zip(&lib, file, end) } else { Archive::open(&lib, file, at, end) };
-    let Some(mut a) = a else { return Some(()) };
+    let Some(mut a) = a.or_else(|| Archive::alone(&lib, file, len)) else { return Some(()) };
     let mut any = false;
     loop {
         // Not an archive at all, or one that ends too early.
@@ -359,6 +372,7 @@ mod tests {
             let (ok, sum, l) = of(&p("a.pkg"));
             let get = |n: &str| l.iter().find(|p| p.path.trim_end_matches('/') == n).unwrap();
             assert!(ok && sum.len() == 64 && l.len() == 7);
+            assert!(get("usr/bin/z z").cut && get("usr/bin/z z").text.len() == SHORT && !get("usr/bin/a").cut);
             // What a second name has to say comes from the first, whichever that is.
             let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
             assert!([get("usr/bin/a"), get("usr/bin/b")].iter().any(|p| p.sum == abc && p.text == b"abc" && p.to.is_empty()) && [get("usr/bin/a"), get("usr/bin/b")].iter().any(|p| p.to.starts_with("usr/bin/") && p.kind == Sort::File));
@@ -375,11 +389,19 @@ mod tests {
         let (_, _, l) = of(&p("newc"));
         let get = |n: &str| l.iter().find(|p| p.path == n).unwrap();
         assert!(get("usr/bin/a").sum == get("usr/bin/b").sum && get("usr/bin/a").text == b"abc" && get("usr/bin/b").text == b"abc", "{l:?}");
+        // A program that's only made smaller.
+        for (n, c) in [("gzip", "gz"), ("xz", "xz"), ("zstd", "zst"), ("bzip2", "bz2")] {
+            std::fs::write(p("alone"), &large).unwrap();
+            assert!(Command::new(n).args(["-kfq"]).arg(p("alone")).status().unwrap().success());
+            let (ok, _, l) = of(&p(&format!("alone.{c}")));
+            assert!(ok && l.len() == 1 && l[0].kind == Sort::File && l[0].sum == unpack::sum(&unpack::lib().unwrap(), &File::open(p("alone")).unwrap()).unwrap(), "{n} {ok} {}", l.len());
+        }
         // One that ends too early, and what isn't an archive.
         let b = std::fs::read(p("a.pkg")).unwrap();
         std::fs::write(p("half"), &b[..b.len() / 2]).unwrap();
         assert!(!of(&p("half")).0);
         std::fs::write(p("text"), "just some text, and nothing that's packed").unwrap();
-        assert_eq!((of(&p("text")).0, of(&p("text")).2), (true, vec![]));
+        let (ok, sum, l) = of(&p("text"));
+        assert!(ok && l.len() == 1 && l[0].sum == sum && l[0].path == "data");
     }
 }

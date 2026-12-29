@@ -165,6 +165,22 @@ pub trait Tree {
     fn is_over(&self) -> bool;
 }
 impl Squash<'_> {
+    /// Every file, and where every link leads. What it can't read is left out.
+    pub fn all(&mut self, mut each: impl FnMut(String, Result<Vec<u8>, String>)) {
+        self.limit = Limit(Duration::MAX);
+        let mut todo = vec![(String::new(), self.root, 0)];
+        let mut n = 0;
+        while let Some((path, at, deep)) = todo.pop() {
+            n += 1;
+            if n > 1 << 17 { break; }
+            match self.node(at) {
+                Some(d @ Node::Folder { .. }) if deep < 40 => todo.extend(self.list(&d).unwrap_or_default().into_iter().map(|(n, p)| (format!("{path}{}{n}", if path.is_empty() { "" } else { "/" }), p, deep + 1))),
+                Some(f @ Node::File { size, .. }) => if let Some(b) = self.read(&f, 1 << 30).filter(|b| b.len() as u64 == size) { each(path, Ok(b)); },
+                Some(Node::Link(to)) => each(path, Err(to)),
+                _ => {}
+            }
+        }
+    }
     fn walk(&self, path: &str) -> Option<Node> {
         let mut n = self.node(self.root)?;
         for p in path.split('/').filter(|p| !p.is_empty()) { let at = self.list(&n)?.into_iter().find(|e| e.0 == p)?.1; n = self.node(at)?; }

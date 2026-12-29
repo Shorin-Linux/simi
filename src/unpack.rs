@@ -41,7 +41,7 @@ unsafe extern "C" fn seek(_: P, data: *mut c_void, by: i64, from: c_int) -> i64 
 
 /// One thing in an archive, with all that decides what it could do.
 #[derive(Clone, PartialEq, Debug, Default)]
-pub struct Part { pub path: String, pub kind: Sort, pub mode: u32, /** It belongs to root. */ pub root: bool, /** It has more rights than its mode says. */ pub more: bool, /** Where it leads. */ pub to: String, /** What's in it, by its SHA-256. */ pub sum: String, /** The start of it, if it's a short one. */ pub text: Vec<u8> }
+pub struct Part { pub path: String, pub kind: Sort, pub mode: u32, /** It belongs to root. */ pub root: bool, /** It has more rights than its mode says. */ pub more: bool, /** Where it leads. */ pub to: String, /** What's in it, by its SHA-256. */ pub sum: String, /** The start of it. */ pub text: Vec<u8>, /** There's more of it than that. */ pub cut: bool }
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum Sort { #[default] File, Folder, Link, Odd }
 /// Takes sums with what libarchive has for itself.
@@ -59,6 +59,7 @@ impl<'a> Sum<'a> {
     }
 }
 impl Drop for Sum<'_> { fn drop(&mut self) { /* SAFETY: made in `new`, and nothing uses it again. */ unsafe { if let Some(f) = self.lib.get::<unsafe extern "C" fn(P)>(c"EVP_MD_CTX_free") { f(self.c); } } } }
+pub fn sum_of(lib: &Lib, b: &[u8]) -> Option<String> { let mut s = Sum::new(lib)?; s.add(b)?; s.end() }
 /// All of a file.
 pub fn sum(lib: &Lib, f: &File) -> Option<String> {
     let (mut s, mut b, mut at) = (Sum::new(lib)?, vec![0u8; 1 << 20], 0);
@@ -79,6 +80,8 @@ impl<'a> Archive<'a> {
         // Not all there are: some run other programs.
         Self::with(lib, file, at, end, &[c"archive_read_support_filter_gzip", c"archive_read_support_filter_bzip2", c"archive_read_support_filter_xz", c"archive_read_support_filter_lzma", c"archive_read_support_filter_zstd", c"archive_read_support_filter_lz4", c"archive_read_support_filter_lzip", c"archive_read_support_filter_compress", c"archive_read_support_format_tar", c"archive_read_support_format_cpio"])
     }
+    /// A single file that's only made smaller.
+    pub fn alone(lib: &'a Lib, file: &'a File, end: u64) -> Option<Self> { Self::with(lib, file, 0, end, &[c"archive_read_support_filter_gzip", c"archive_read_support_filter_bzip2", c"archive_read_support_filter_xz", c"archive_read_support_filter_zstd", c"archive_read_support_format_raw"]) }
     pub fn zip(lib: &'a Lib, file: &'a File, end: u64) -> Option<Self> { Self::with(lib, file, 0, end, &[c"archive_read_support_format_zip_seekable"]) }
     /// A CD's contents.
     pub fn disc(lib: &'a Lib, file: &'a File, end: u64) -> Option<Self> { Self::with(lib, file, 0, end, &[c"archive_read_support_format_iso9660"]) }
@@ -142,7 +145,7 @@ impl<'a> Archive<'a> {
         // SAFETY: as above, with the buffer's own length.
         let f = unsafe { self.lib.get::<unsafe extern "C" fn(P, *mut u8, usize) -> isize>(c"archive_read_data") }.ok_or(Broken)?;
         loop {
-            match unsafe { f(self.a, b.as_mut_ptr(), b.len()) } { 0 => break, n if n > 0 => { let b = &b[..n as usize]; s.add(b).ok_or(Broken)?; any = true; p.text.extend_from_slice(&b[..b.len().min(short.saturating_sub(p.text.len()))]); } _ => return Err(Broken) }
+            match unsafe { f(self.a, b.as_mut_ptr(), b.len()) } { 0 => break, n if n > 0 => { let b = &b[..n as usize]; s.add(b).ok_or(Broken)?; any = true; p.cut |= b.len() > short.saturating_sub(p.text.len()); p.text.extend_from_slice(&b[..b.len().min(short.saturating_sub(p.text.len()))]); } _ => return Err(Broken) }
         }
         // Some have it with the first of its names, and an rpm with the last.
         if any || p.to.is_empty() { p.sum = s.end().ok_or(Broken)?; }
