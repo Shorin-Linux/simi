@@ -33,6 +33,10 @@ const DEEP: usize = 4;
 /// How much there is to know of what was changed before, in bytes: a line about each, and the last few as they are.
 const PAST: usize = 2 << 20;
 const LAST: (&str, usize) = ("3", 48 << 10);
+const SINCE: usize = 48 << 10;
+/// So many states are looked through for the one that's installed, and what all their .SRCINFO may have, in bytes.
+const STATES: usize = 1000;
+const INFOS: usize = 8 << 20;
 /// How long the servers may take for a repository and for a question, in seconds, and reading one that's here.
 const LONG: &str = "120";
 const SHORT: u32 = 20;
@@ -70,7 +74,10 @@ impl File {
 pub struct Recipe { pub base: String, pub files: Vec<File>, pub info: Info, pub known: Known, /** For one the installer knows, which it builds in a way that allows less. */ pub strict: Option<aur::Recipe>, /** What the AUR says about it. */ pub about: String, pub past: Past }
 /// What was changed in its repository, for whoever looks through it. Everybody can put there whatever name and time they like.
 #[derive(Clone, Default, PartialEq, Debug)]
-pub struct Past { /** All of it, the last one first. */ pub all: Vec<Change>, /** The last few as they are, or as much of them as there's room for. */ pub last: String }
+pub struct Past { /** All of it, the last one first. */ pub all: Vec<Change>, /** The last few as they are, or as much of them as there's room for. */ pub last: String, /** All that's different from what's installed, if that's another state of it. */ pub since: Option<Since> }
+/// From which version, and whether its state was found by that. Otherwise it's the one from when the package was built, by what the changes say about their time.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Since { pub version: String, pub sure: bool, pub what: String, /** There's more than that. */ pub cut: bool }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Change { pub id: String, pub time: i64, pub mail: String, pub name: String, pub what: String }
 impl Recipe {
@@ -132,7 +139,7 @@ pub fn resolve(w: &Wish, p: &Progress) -> Result<Make, Why> {
         let mut new: Vec<Found> = vec![];
         for (_, f) in &far { if !new.iter().any(|n| n.base == f.base) { new.push(f.clone()); } }
         if make.parts.len() + new.len() > MANY { return Err(say("需要的 AUR 软件包过多")); }
-        let got = each(&new, &|f| fetch(f, p).map(Arc::new))?;
+        let got = each(&new, &|f| fetch(f, &l, p).map(Arc::new))?;
         for (n, f) in far { if let Some(r) = got.iter().find(|r| r.base == f.base) { take(&mut make.parts, r, n); } }
         if p.cancel.load(Relaxed) { return Err(say("")); }
         want = lacks(&mut make, &l, &mut served)?;
@@ -148,7 +155,7 @@ pub fn resolve(w: &Wish, p: &Progress) -> Result<Make, Why> {
 /// The recipe of one program, to read it.
 pub fn read(name: &str, from: Aur, cache: &Path, p: &Progress) -> Result<Arc<Recipe>, Why> {
     let w = Wish { names: vec![name.into()], from, cache: cache.into(), seen: vec![] };
-    let mut r = fetch(&find(name, &w, true)?, p)?;
+    let mut r = fetch(&find(name, &w, true)?, &pacman::locals(), p)?;
     strictly(&mut r, &[name.to_owned()]);
     Ok(Arc::new(r))
 }
@@ -293,9 +300,41 @@ fn past(d: &Path, at: &str) -> Past {
     let all = git_at(d, &["log", "--no-show-signature", "-z", "--format=%H%x09%at%x09%ae%x09%an%x09%s", at, "--"], None).and_then(|c| helper::begins(c, PAST, HERE)).unwrap_or_default();
     let all = String::from_utf8_lossy(&all).split('\0').filter_map(|l| { let mut v = l.splitn(5, '\t').map(crate::formats::clean); Some(Change { id: v.next().filter(|i| is_commit(i))?, time: v.next()?.parse().ok()?, mail: v.next()?, name: v.next()?, what: v.next()? }) }).collect();
     let last = git_at(d, &["log", "--no-show-signature", "-n", LAST.0, "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--format=commit %H%nAuthor: %an <%ae>%nDate: %aI%n%n    %s%n", at, "--"], None).and_then(|c| helper::begins(c, LAST.1, HERE)).unwrap_or_default();
-    Past { all, last: String::from_utf8_lossy(&last).into_owned() }
+    Past { all, last: String::from_utf8_lossy(&last).into_owned(), since: None }
 }
-fn fetch(f: &Found, p: &Progress) -> Result<Recipe, Why> {
+/// What's different from the state that's installed.
+fn since(d: &Path, at: &str, all: &[Change], names: &[String], l: &[Local]) -> Option<Since> {
+    let own = l.iter().find(|l| names.contains(&l.name))?;
+    let built = pacman::said(own, "BUILDDATE").and_then(|t| t.parse::<i64>().ok()).unwrap_or(0);
+    since_then(d, at, all, &own.version, built)
+}
+fn since_then(d: &Path, at: &str, all: &[Change], version: &str, built: i64) -> Option<Since> {
+    // The first change of those that have that version, as anyone of them may be the one that was built.
+    let v = versions(d, all).unwrap_or_default();
+    let first = v.iter().position(|v| v.as_deref() == Some(version)).map(|a| a + v[a..].iter().take_while(|v| v.as_deref() == Some(version)).count() - 1);
+    let from = first.or_else(|| all.iter().position(|c| c.time <= built))?;
+    let what = helper::begins(git_at(d, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", &all[from].id, at, "--"], None)?, SINCE, HERE)?;
+    if what.is_empty() { return None; }
+    Some(Since { version: version.into(), sure: first.is_some(), cut: what.len() == SINCE, what: String::from_utf8_lossy(&what).into_owned() })
+}
+/// Which version each of these states says it has.
+fn versions(d: &Path, all: &[Change]) -> Option<Vec<Option<String>>> {
+    let list = d.join("states");
+    std::fs::write(&list, all.iter().take(STATES).map(|c| format!("{}:.SRCINFO\n", c.id)).collect::<String>()).ok()?;
+    let b = helper::begins(git_at(d, &["cat-file", "--batch"], Some(&list))?, INFOS, HERE)?;
+    let (mut rest, mut out) = (&b[..], vec![]);
+    while let Some(i) = rest.iter().position(|b| *b == b'\n') {
+        let head = String::from_utf8_lossy(&rest[..i]).into_owned();
+        rest = &rest[i + 1..];
+        let Some(n) = head.rsplit_once(" blob ").and_then(|h| h.1.parse::<usize>().ok()) else { out.push(None); continue };
+        let Some(s) = rest.get(..n) else { break };
+        out.push(Info::read(&String::from_utf8_lossy(s)).map(|i| i.version));
+        rest = rest.get(n + 1..).unwrap_or(&[]);
+    }
+    Some(out)
+}
+/// `l`: what's installed.
+fn fetch(f: &Found, l: &[Local], p: &Progress) -> Result<Recipe, Why> {
     let room = aur::room().map_err(|e| Why::Pacman(aur::disk(&e)))?;
     let d = room.path();
     for n in ["recipe", "from"] { std::fs::create_dir(d.join(n)).map_err(|e| Why::Pacman(aur::disk(&e)))?; }
@@ -312,7 +351,8 @@ fn fetch(f: &Found, p: &Progress) -> Result<Recipe, Why> {
     let info = files.iter().find(|f| f.path == ".SRCINFO").and_then(|f| Info::read(&String::from_utf8_lossy(&f.bytes))).filter(|i| i.base == f.base && i.packages().all(is_name));
     let (Some(info), true) = (info, files.iter().any(|f| f.path == "PKGBUILD")) else { return Err(say("无法读取构建文件")) };
     // Only those that somebody may still have to look through.
-    let past = if f.known == Known::New || info.packages().any(|n| table::of(n).is_some()) { past(d, at) } else { Past::default() };
+    let mut past = if f.known == Known::New || info.packages().any(|n| table::of(n).is_some()) { past(d, at) } else { Past::default() };
+    if !past.all.is_empty() { past.since = since(d, at, &past.all, &info.packages().map(str::to_owned).collect::<Vec<_>>(), l); }
     Ok(Recipe { base: f.base.clone(), files, info, known: f.known.clone(), strict: None, about: f.about.clone(), past })
 }
 /// All files of one state. None if there's something among them that no recipe has.
@@ -393,6 +433,26 @@ pub mod tests {
         assert_eq!(v.iter().map(|f| (f.path.as_str(), f.bytes.as_slice(), f.runs)).collect::<Vec<_>>(), [("PKGBUILD", b"a\nb".as_slice(), true), ("keys/pgp/k.asc", b"\0\x01", false), ("none", b"", false), ("with space", b"x", false)]);
         assert!(files(d, &"0".repeat(40)).is_none());
         for odd in ["mkdir -p a/b/c/d && : > a/b/c/d/e", "rm -rf a && : > \"$(printf 'x\\ny')\"", "rm -f x* && : > -rf", "rm -f ./-rf && head -c 5000000 /dev/zero > large", "rm large PKGBUILD none 'with space' && rm -r keys"] { sh(&format!("{odd} && {commit}")); assert!(files(d, "refs/heads/simi").is_none(), "{odd}"); }
+    }
+    /// The version it says it has counts, and if none does then when it was built.
+    #[test]
+    fn what_has_changed_since() {
+        let room = aur::room().unwrap();
+        let d = room.path();
+        for n in ["recipe", "from", "from/w", "home"] { std::fs::create_dir(d.join(n)).unwrap(); }
+        let info = |v: &str| format!("pkgbase = a\\n\\tpkgver = {}\\n\\tpkgrel = {}\\n\\tarch = any\\n\\npkgname = a\\n", v.split('-').next().unwrap(), v.split('-').nth(1).unwrap());
+        let mut all = "git init -q .".to_owned();
+        for (n, (v, line)) in [("1-1", "one"), ("2-1", "two"), ("2-1", "three"), ("3-1", "four"), ("4-1", "five")].iter().enumerate() { let (t, i) = (1_000_000_000 + n * 1_000_000, info(v)); all += &format!(" && printf '{i}' > .SRCINFO && printf '%s\\n' {line} >> PKGBUILD && git add -A && GIT_AUTHOR_DATE='{t} +0000' GIT_COMMITTER_DATE='{t} +0000' git -c user.name=x -c user.email=x@x commit -qm {line}"); }
+        all += " && git clone -q --bare . ../r.git && git -C ../r.git update-ref refs/heads/simi HEAD";
+        let o = std::process::Command::new("sh").args(["-ec", &all]).current_dir(d.join("from/w")).env("HOME", d.join("home")).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let at = "refs/heads/simi";
+        let p = past(d, at);
+        assert_eq!(p.all.len(), 5);
+        let of = |v: &str, built: i64| since_then(d, at, &p.all, v, built).map(|s| (s.sure, s.cut, s.what.lines().filter(|l| l.starts_with('+') && !l.contains("pkg") && !l.starts_with("+++")).map(|l| l[1..].to_owned()).collect::<Vec<_>>().join(" ")));
+        assert_eq!((of("3-1", 0), of("2-1", 0), of("1-1", 0)), (Some((true, false, "five".into())), Some((true, false, "three four five".into())), Some((true, false, "two three four five".into()))));
+        // It's what's there already, or nobody knows what it was.
+        assert_eq!((of("4-1", 0), of("9-1", 5), of("9-1", p.all[2].time + 5), of("9-1", i64::MAX)), (None, None, Some((false, false, "four five".into())), None));
     }
     /// Asks the real servers: `T=name[,name…] cargo test … asks_for -- --ignored --nocapture`.
     #[test]
