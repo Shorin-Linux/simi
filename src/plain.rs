@@ -165,7 +165,7 @@ fn starts_in(s: &str) -> impl Iterator<Item = &str> { s.lines().flat_map(|l| l.m
 
 /// One command: its words without quotes, and the files it writes to.
 #[derive(Default, Debug, Clone, PartialEq)]
-struct Command { /** Something was set before it, and a word like `if` means nothing special any more. */ led: bool, words: Vec<String>, /** Those words that have a variable without quotes, which may become several or none. */ loose: Vec<String>, /** Every variable in it has a value now. */ settled: bool, /** What it sets. */ sets: Vec<String>, /** What has a value by then, whatever ran before. */ sure: Arc<Vec<String>>, to: Vec<String>, /** Where it adds something to a file. */ more: Vec<String>, /** The text it gets, by its number. */ text: Option<usize>, /** The file it gets. */ input: Option<String>, /** What it gets something from. */ from: Option<Box<Command>> }
+struct Command { /** Those that stand for files' names. */ wild: Vec<String>, /** Something was set before it, and a word like `if` means nothing special any more. */ led: bool, words: Vec<String>, /** Those words that have a variable without quotes, which may become several or none. */ loose: Vec<String>, /** Every variable in it has a value now. */ settled: bool, /** What it sets. */ sets: Vec<String>, /** What has a value by then, whatever ran before. */ sure: Arc<Vec<String>>, to: Vec<String>, /** Where it adds something to a file. */ more: Vec<String>, /** The text it gets, by its number. */ text: Option<usize>, /** The file it gets. */ input: Option<String>, /** What it gets something from. */ from: Option<Box<Command>> }
 impl Command { fn steps(&self) -> usize { std::iter::successors(self.from.as_deref(), |c| c.from.as_deref()).count() } }
 /// The commands of a shell script: those of each function, and the others under "". A `(` and a `)` are commands of their own.
 struct Script { all: HashMap<String, Vec<Command>>, /** Everything a variable is ever set to, a `?` for what's not known. */ sets: HashMap<String, Vec<String>>, /** Those that may lose their value again. */ unsure: HashSet<String>, texts: Vec<String>, /** So much is looked at. One made to take for ever isn't. */ left: std::cell::Cell<u32> }
@@ -181,9 +181,13 @@ const SIGN: char = '\x04';
 fn is_list(w: &str) -> bool { w.contains("$@") || w.contains("${@") || w.contains('$') && w.contains("[@]") }
 /// Before a `$` that isn't within quotes.
 const BARE: char = '\x05';
+/// What's before a sign that stands for files' names.
+const WILD: char = '\x06';
+/// Whether what comes of a word with such a sign may be an option.
+fn is_any(w: &str) -> bool { w.starts_with(['*', '?', '[']) || w.starts_with('-') && w.contains(['*', '?', '[']) }
 /// The text as it is once the shell is through with it.
 fn plainly(s: &str) -> String { s.replace(SIGN, "$") }
-fn unmarked(s: &str) -> String { braces(s).replace(BARE, "") }
+fn unmarked(s: &str) -> String { braces(s).replace([BARE, WILD], "") }
 fn braces(s: &str) -> String { s.replace(OPEN, "{").replace(OR, ",").replace(CLOSE, "}") }
 /// The words that `a{b,c}` gives. None if they can't be told.
 fn several(s: &str) -> Option<Vec<String>> {
@@ -214,7 +218,11 @@ impl Reader<'_> {
         const NAMED: [&str; 11] = ["local", "declare", "export", "readonly", "typeset", "unset", "read", "mapfile", "readarray", "getopts", "printf"];
         let named = c.words.first().and_then(|w| NAMED.iter().position(|n| n == w));
         let mut new = if c.words.is_empty() { std::mem::take(&mut c.sets) } else { vec![] };
-        for w in c.words.iter().skip(1).filter(|_| named.is_some()) { let n = w.split(['=', '[', '+']).next().unwrap_or(w).to_owned(); if named < Some(5) && w.contains('=') { new.push(n); } else { self.unsure.insert(n); } }
+        // Outside of a function that one only complains.
+        let from = if self.outside.is_empty() { 1 } else { 0 };
+        for w in c.words.iter().skip(1).filter(|_| named.is_some()) { let n = w.split(['=', '[', '+']).next().unwrap_or(w).to_owned(); if named >= Some(from) && named < Some(5) && w.contains('=') { new.push(n); } else { self.unsure.insert(n); } }
+        // The shell has its own way with those.
+        new.retain(|n| !["_", "FUNCNAME", "GROUPS", "DIRSTACK", "PIPESTATUS", "LINENO", "RANDOM", "SECONDS", "HISTCMD", "UID", "EUID", "PPID", "SHELLOPTS"].contains(&n.as_str()) && !["BASH", "EPOCH", "SRANDOM", "COMP_"].iter().any(|b| n.starts_with(b)));
         c.sure = self.sure.clone();
         // Of more than anybody has, those after them just aren't sure.
         if self.maybe == 0 && !self.chain && !new.is_empty() && self.sure.len() < 300 { Arc::make_mut(&mut self.sure).extend(new); }
@@ -316,7 +324,7 @@ fn named(&mut self, w: &str) {
                         }
                         // What's in it was read as part of the word.
                         _ if c.words.is_empty() && is_set(&w) => { self.learn(&w); self.named(&w); c.led = true; c.sets.push(w.split(['=', '[', '+']).next().unwrap_or("").to_owned()); }
-                        _ => for m in several(&marked)?.into_iter().filter(|w| !w.is_empty() || !marked.contains(OPEN)) { let w = unmarked(&m); if m.contains(BARE) || is_list(&w) { c.loose.push(w.clone()); } c.words.push(w); },
+                        _ => for m in several(&marked)?.into_iter().filter(|w| !w.is_empty() || !marked.contains(OPEN)) { let w = unmarked(&m); if m.contains(BARE) || is_list(&w) { c.loose.push(w.clone()); } if m.contains(WILD) { c.wild.push(w.clone()); } c.words.push(w); },
                     }
                     // A number that says what's redirected.
                     if matches!(self.at(0), b'<' | b'>') && c.words.last().is_some_and(|w| w.len() == 1 && w.as_bytes()[0].is_ascii_digit()) { c.words.pop(); }
@@ -453,7 +461,7 @@ fn named(&mut self, w: &str) {
                 b',' => { w.push(OR as u8); self.i += 1; }
                 b'}' => { w.push(CLOSE as u8); self.i += 1; }
                 0 | b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>' => break,
-                _ => { if self.at(0) == b'$' { w.push(BARE as u8); } self.inner(&mut w)? }
+                _ => { match self.at(0) { b'$' => w.push(BARE as u8), b'*' | b'?' | b'[' => w.push(WILD as u8), _ => {} } self.inner(&mut w)? }
             }
         }
         self.deep -= 1;
@@ -652,7 +660,10 @@ impl Script {
         let (risky, says, asks) = (RISKY.contains(&first), first == "printf", ["test", "["].contains(&first));
         if c.settled || !(risky || says || asks || root && !LOOKS.contains(&first)) { return None; }
         let bad = |w: &str| Some(format!("{first} {w}"));
-        for (i, w) in c.words.iter().enumerate().take(if says { 2 } else { usize::MAX }).skip(1).filter(|w| w.1.contains('$')) {
+        let any = |w: &str, v: &str| (c.wild.iter().any(|x| x == w) || c.loose.iter().any(|x| x == w)) && is_any(v);
+        for (i, w) in c.words.iter().enumerate().take(if says { 2 } else { usize::MAX }).skip(1) {
+            if (root || first != "install") && c.wild.contains(w) && is_any(w) { return bad(w); }
+            if !w.contains('$') { continue; }
             let loose = c.loose.contains(w);
             let begin = if ["srcdir", "pkgdir", "startdir"].iter().any(|d| w.strip_prefix('$').is_some_and(|w| w.trim_start_matches('{').strip_prefix(d).is_some_and(|w| w.trim_start_matches('}').starts_with('/')))) { "/" } else { w.split('$').next().unwrap_or("") };
             if says || asks {
@@ -661,7 +672,7 @@ impl Script {
                 let op = |k: usize, o: &[&str]| c.words.get(k).is_some_and(|w| o.contains(&w.as_str()));
                 let value = !loose && if says { !tail.ends_with(']') && tail.contains(|c: char| !c.is_ascii_alphanumeric() && !"_[]".contains(c)) } else { op(i + 1, &BOTH) || op(i - 1, &BOTH) || op(i - 1, &ONE) || c.words.len() == if first == "[" { 3 } else { 2 } };
                 if value || !loose && !begin.is_empty() && !begin.starts_with('-') { continue; }
-                if self.may_be(w, &c.sure, 0).is_none_or(|v| v.iter().flat_map(|v| if loose { v.split_whitespace().collect() } else { vec![v.as_str()] }).any(|v| v.starts_with("-v") || v.starts_with("-R"))) { return bad(w); }
+                if self.may_be(w, &c.sure, 0).is_none_or(|v| v.iter().flat_map(|v| if loose { v.split_whitespace().collect() } else { vec![v.as_str()] }).any(|v| v.starts_with("-v") || v.starts_with("-R") || any(w, v))) { return bad(w); }
                 continue;
             }
             let Some(mut may) = self.may_be(w, &c.sure, 0) else {
@@ -676,6 +687,7 @@ impl Script {
             may.dedup();
             for m in may {
                 let v: Vec<String> = if loose { m.split_whitespace().map(str::to_owned).collect() } else { vec![m] };
+                if (root || first != "install") && v.iter().any(|v| any(w, v)) { return bad(w); }
                 // Where it leads is looked at for all of them together.
                 if !root && !v.iter().any(|v| v.starts_with('-')) { continue; }
                 let words = c.words[..i].iter().cloned().chain(v).chain(c.words[i + 1..].iter().cloned()).collect();
@@ -685,7 +697,7 @@ impl Script {
         None
     }
     /// What runs if the variable that has the program in it turns out to have none.
-    fn without(&self, n: &str, c: &Command) -> Option<Command> { (c.words.len() > 1 && (self.unsure.contains(n) || !c.sure.iter().any(|s| s == n))).then(|| Command { words: c.words[1..].to_vec(), loose: c.loose.clone(), sure: c.sure.clone(), ..Default::default() }) }
+    fn without(&self, n: &str, c: &Command) -> Option<Command> { (c.words.len() > 1 && (self.unsure.contains(n) || !c.sure.iter().any(|s| s == n))).then(|| Command { words: c.words[1..].to_vec(), loose: c.loose.clone(), wild: c.wild.clone(), sure: c.sure.clone(), ..Default::default() }) }
     /// A path as seen from a folder, always written in the same way.
     fn at(&self, folder: &str, p: &str) -> String {
         let p = self.full(p, 0);
@@ -953,14 +965,14 @@ impl Script {
         if let Some(n) = first.strip_prefix('$').map(|n| n.trim_matches(['{', '}'])) && let Some(v) = self.sets.get(n) {
             if let Some(x) = self.without(n, c).and_then(|c| self.wrong(&c, at, ours, deep + 1)) { return Some(x); }
             const SETS: [&str; 10] = ["local", "declare", "export", "read", "unset", "test", "[", "set", "shopt", "cd"];
-            return v.iter().find_map(|v| if v.trim().is_empty() || v.starts_with('$') || SETS.contains(&v.split_whitespace().next().unwrap_or("")) { Some(first.into()) } else { self.wrong(&Command { words: v.split_whitespace().map(str::to_owned).chain(c.words[1..].iter().cloned()).collect(), loose: c.loose.clone(), sure: c.sure.clone(), ..Default::default() }, at, ours, deep + 1) });
+            return v.iter().find_map(|v| if v.trim().is_empty() || v.starts_with('$') || SETS.contains(&v.split_whitespace().next().unwrap_or("")) { Some(first.into()) } else { self.wrong(&Command { words: v.split_whitespace().map(str::to_owned).chain(c.words[1..].iter().cloned()).collect(), loose: c.loose.clone(), wild: c.wild.clone(), sure: c.sure.clone(), ..Default::default() }, at, ours, deep + 1) });
         }
         if !TOOLS.contains(&first) {
             return Some(first.into());
         }
         // Those with an option that runs something or writes elsewhere.
         if let Some(x) = self.turns(c, false, &|c| self.wrong(c, at, ours, deep + 1)) { return Some(x); }
-        let within = |i: usize| self.wrong(&Command { words: c.words[i..].to_vec(), loose: c.loose.clone(), sure: c.sure.clone(), settled: c.settled, ..Default::default() }, at, ours, deep + 1);
+        let within = |i: usize| self.wrong(&Command { words: c.words[i..].to_vec(), loose: c.loose.clone(), wild: c.wild.clone(), sure: c.sure.clone(), settled: c.settled, ..Default::default() }, at, ours, deep + 1);
         let bad = |w: &str| Some(format!("{first} {w}"));
         match first {
             "sed" => {
@@ -1458,7 +1470,12 @@ package() { cp -r usr "$pkgdir"; }
             let b = if k == 1 { b.replace("-exec", "-v") } else if k == 2 { b.replace("-exec", "-Ievil") } else { b.clone() };
             assert!(of(&format!("pkgname=a\npackage() {{\n{b}{l}\n}}\n"), &[]).is_some() && of("pkgname=a\n", &[("a.install", &format!("post_install() {{\n{b}{l}\n}}\n"))]).is_some(), "{b}{l}");
         } }
-        for ok in ["for f in *.png; do install -Dm644 \"$f\" -t \"$pkgdir/usr/share/pixmaps\"; done", "_n=a\ntar -xf \"$_n-$pkgver.tar\" -C \"$pkgdir/opt\"", "[ -n \"$x\" ] || :", "[ \"$CARCH\" = x86_64 ] && _a=b", "find \"$pkgdir\" -name \"$pkgname*\" -exec chmod 644 {} +", "sed -i \"s/@v@/$pkgver/\" a.desktop"] { assert_eq!(of(&format!("pkgname=a\npkgver=1\npackage() {{\n{ok}\n}}\n"), &[("a.desktop", ""), ("a.png", "")]), None, "{ok}"); }
+        // Files can have such names, and not everything that's set has its value then.
+        for b in ["X", "z=X; Y", "local x=1\nx-X", "FUNCNAME=a; x=$FUNCNAME; x-X", "GROUPS=a; g-X"] { for w in ["*-exec", "-*exec", "-?xec", "\"-\"*c", "[-]exec", "*", "?exec", "${x}*exec"] {
+            let l = b.replace("x-X", "find /etc/passwd $x-exec evil \\;").replace("g-X", "find /etc/passwd $GROUPS-exec evil \\;").replace('X', &if b == "X" { format!("find /etc/passwd {w} evil \\;") } else { w.into() }).replace('Y', "find /etc/passwd $z evil \\;");
+            assert!(of(&format!("pkgname=a\n{l}\n"), &[]).is_some() && of("pkgname=a\n", &[("a.install", &format!("{l}\npost_install() {{\n  :\n}}\n"))]).is_some(), "{l}");
+        } }
+        for ok in ["install -Dm644 *.desktop -t \"$pkgdir/usr/share/applications\"", "chmod 644 \"$pkgdir\"/opt/a/*", "tar -xf \"$srcdir\"/data.tar.* -C \"$pkgdir/opt\"", "sed -i 's/a*b/c/' a.desktop", "for f in *.png; do install -Dm644 \"$f\" -t \"$pkgdir/usr/share/pixmaps\"; done", "_n=a\ntar -xf \"$_n-$pkgver.tar\" -C \"$pkgdir/opt\"", "[ -n \"$x\" ] || :", "[ \"$CARCH\" = x86_64 ] && _a=b", "find \"$pkgdir\" -name \"$pkgname*\" -exec chmod 644 {} +", "sed -i \"s/@v@/$pkgver/\" a.desktop"] { assert_eq!(of(&format!("pkgname=a\npkgver=1\npackage() {{\n{ok}\n}}\n"), &[("a.desktop", ""), ("a.png", "")]), None, "{ok}"); }
     }
     /// Where others would find them: root, every login, or pacman.
     #[test]
