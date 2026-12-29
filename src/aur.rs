@@ -55,7 +55,8 @@ impl Info {
     pub fn read(s: &str) -> Option<Self> {
         let mut i = Info::default();
         for l in lines(s) {
-            let l = bare(l);
+            // Some are written on Windows.
+            let l = bare(l.trim_end_matches('\r'));
             let Some((k, v)) = l.split_once('=').map(|(k, v)| (bare(k), bare(v))).filter(|(k, _)| !k.starts_with('#')) else { continue };
             match k {
                 "pkgbase" => i.base = v.into(),
@@ -486,6 +487,7 @@ pub mod tests {
         assert_eq!(i.as_local("wps-office-cn").conflicts, ["wps-office"]);
         let r = row("wps-linux-personal.wpscdn.cn");
         assert_eq!(sources(&i, &Allowed::Row(&r)).unwrap(), (vec![Far { name: "wps.deb".into(), url: "https://wps-linux-personal.wpscdn.cn/wps/x.deb?t=1".into(), at: None }], vec!["wps-office-cn.install".into()]));
+        assert_eq!(Info::read(&WPS.replace('\n', "\r\n")), Some(i));
         for bad in ["", "pkgbase = a", "pkgbase = -a\npkgver = 1\npkgrel = 1\npkgname = a", "pkgbase = a\npkgver = 1 2\npkgrel = 1\npkgname = a"] { assert_eq!(Info::read(bad), None, "{bad}"); }
     }
     /// Before anything's downloaded.
