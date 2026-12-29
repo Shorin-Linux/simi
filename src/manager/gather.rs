@@ -318,6 +318,9 @@ pub fn variants(title: &str, id: &str) -> Vec<String> {
     v.iter().flat_map(|n| std::iter::once("").chain(ENDINGS).map(move |e| format!("{n}{e}"))).collect()
 }
 
+/// How a package ends that isn't built from its sources, and one with the window of what's a server or for the terminal without it.
+const PACKED: [&str; 2] = ["-bin", "-appimage"];
+const WINDOWS: [&str; 3] = ["-client", "-desktop", "-gui"];
 /// With as many votes a package of the AUR is what it says it is.
 pub const KNOWN: u32 = 30;
 
@@ -417,23 +420,33 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
             if !d.id.is_empty() && d.rec.flags & PROGRAM != 0 && let Some(f) = ids.get(&d.id.to_ascii_lowercase()) { g.join(i as u32, *f); }
         }
         let homes = |i: u32| -> Option<String> { site(&v[i as usize].url) };
+        let packed = |n: &str| PACKED.iter().find_map(|e| n.strip_suffix(e)).map(str::to_owned);
+        let repo = |i: u32| i < flat && sources[v[i as usize].rec.source as usize].kind == Kind::Repo;
+        // What a repository has the window of in another package is the server, or for the terminal.
+        let window = |n: &str| -> Option<&Vec<u32>> {
+            let n = packed(n).unwrap_or_else(|| n.to_owned());
+            if by.get(n.as_str()).is_some_and(|l| l.iter().any(|i| *i < flat && v[*i as usize].rec.flags & PROGRAM != 0)) { return None; }
+            WINDOWS.iter().find_map(|e| by.get(format!("{n}{e}").as_str())).filter(|l| l.iter().any(|i| repo(*i)))
+        };
         // The same name and the same site.
         for (k, f) in v[flat as usize..].iter().enumerate().filter(|f| f.1.rec.flags & PROGRAM != 0) {
             let full = slug(&f.alias);
+            // Two programs may share one word, but hardly a longer name, unless somebody means to. So many people have to know the one from the AUR.
+            let is_it = |n: &str, i: u32| {
+                let d = &v[i as usize];
+                d.rec.flags & PROGRAM != 0 && d.alias.eq_ignore_ascii_case(&f.alias) && d.rec.cat == f.rec.cat || full.contains('-') && n.starts_with(&full) && (repo(i) || d.rec.votes >= KNOWN) || homes(i).is_some_and(|h| sites[k].contains(&h) || owns(&h, &f.name))
+            };
             for n in variants(&f.alias, &f.name) {
-                for i in by.get(n.as_str()).into_iter().flatten().filter(|i| **i < flat) {
-                    let d = &v[*i as usize];
-                    // Two programs may share one word, but hardly a longer name, unless somebody means to. So many people have to know the one from the AUR.
-                    let sure = d.rec.flags & PROGRAM != 0 && d.alias.eq_ignore_ascii_case(&f.alias) && d.rec.cat == f.rec.cat || full.contains('-') && n.starts_with(&full) && (sources[d.rec.source as usize].kind == Kind::Repo || d.rec.votes >= KNOWN);
-                    let same = homes(*i).is_some_and(|h| sites[k].contains(&h) || owns(&h, &f.name));
-                    if sure || same { g.join(*i, flat + k as u32); }
-                }
+                let fits = |l: Option<&Vec<u32>>| l.into_iter().flatten().copied().filter(|i| *i < flat && is_it(&n, *i)).collect::<Vec<_>>();
+                // Something else entirely may be called like that.
+                let l = Some(fits(window(&n))).filter(|l| !l.is_empty()).unwrap_or_else(|| fits(by.get(n.as_str())));
+                for i in l { g.join(i, flat + k as u32); }
             }
         }
         // What's built and what's only packed.
         for (i, d) in v[..flat as usize].iter().enumerate() {
-            let Some(n) = ["-bin", "-appimage"].iter().find_map(|e| d.name.strip_suffix(e)) else { continue };
-            for o in by.get(n).into_iter().flatten().filter(|o| **o < flat) { if homes(i as u32).is_some_and(|h| homes(*o) == Some(h)) { g.join(i as u32, *o); } }
+            let Some(n) = packed(&d.name) else { continue };
+            for o in by.get(n.as_str()).into_iter().flatten().filter(|o| **o < flat) { if homes(i as u32).is_some_and(|h| homes(*o) == Some(h)) { g.join(i as u32, *o); } }
         }
     }
 
@@ -612,6 +625,19 @@ mod tests {
         let mut v = vec![d("gimp", "GNU 图像处理程序", "GNU Image Manipulation Program", 0), d("konsole", "Konsole 命令行终端", "Konsole", 0), d("org.onlyoffice.desktopeditors", "ONLYOFFICE Desktop Editors", "ONLYOFFICE Desktop Editors", 1)];
         arrange(&from, &mut v, 2, &[vec![]]);
         assert_eq!(v.iter().map(|d| (d.title.as_str(), d.alias.as_str())).collect::<Vec<_>>(), [("GIMP", "GNU Image Manipulation Program GNU 图像处理程序"), ("Konsole", "Konsole Konsole 命令行终端"), ("ONLYOFFICE", "ONLYOFFICE Desktop Editors")]);
+    }
+    /// nextcloud is the server, whether or not anything says which one is the program.
+    #[test]
+    fn a_server_isnt_its_program() {
+        let from = [(Kind::Repo, "extra"), (Kind::Repo, "other"), (Kind::Aur, "AUR"), (Kind::Flat, "Flathub")].map(|(kind, n)| Source { kind, name: n.into() });
+        let d = |source: u8, name: &str, id: &str| Draft { name: name.into(), id: id.into(), title: if id.is_empty() { String::new() } else { "Nextcloud".into() }, alias: if id.is_empty() { String::new() } else { "Nextcloud".into() }, url: "https://nextcloud.com".into(), rec: Rec { source, next: NONE, flags: if id.is_empty() { 0 } else { PROGRAM }, ..Default::default() }, ..Default::default() };
+        let id = "com.nextcloud.desktopclient.nextcloud";
+        let with = |v: Vec<Draft>| { let mut v = v; let n = v.len() as u32 - 1; arrange(&from, &mut v, n, &[vec!["nextcloud.com".into()]]); sources(&v, id).join(" ") };
+        assert_eq!(with(vec![d(0, "nextcloud", ""), d(0, "nextcloud-client", id), d(1, "nextcloud", ""), d(1, "nextcloud-client", ""), d(2, "nextcloud-client", ""), d(3, id, id)]), format!("nextcloud-client nextcloud-client {id} nextcloud-client"));
+        assert_eq!(with(vec![d(0, "nextcloud", ""), d(0, "nextcloud-client", ""), d(2, "nextcloud-bin", ""), d(3, id, id)]), format!("nextcloud-client {id}"));
+        assert_eq!(with(vec![d(0, "nextcloud", ""), d(3, id, id)]), format!("nextcloud {id}"));
+        // It's the program itself, with something else beside it.
+        assert_eq!(with(vec![d(0, "nextcloud", "x"), d(0, "nextcloud-gui", ""), d(3, id, id)]), format!("nextcloud {id}"));
     }
     #[test]
     fn nobody_pushes_in_before_flathub() {
