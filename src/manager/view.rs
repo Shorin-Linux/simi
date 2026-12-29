@@ -287,7 +287,8 @@ fn line(s: &Manager, p: &mut Painter, k: f32, l: &Tone, i: u32, low: bool, from:
     let job = s.task(i);
     let (say, ink) = match job { Some(t) => (t.phase(true), if t.is_on() { l.mute } else { l.red }), None => (say, ink) };
     let gap = if low { 8.0 } else { 10.0 };
-    let most: f32 = if low { 92.0 } else { 190.0 };
+    // Two versions take more than one.
+    let most: f32 = match (low, s.step(i).is_some()) { (true, false) => 92.0, (true, true) => 150.0, _ => 190.0 };
     let end = wide(p, k, &say, SMALL, false).ceil().min(most);
     let ticked = matches!(s.tab, Tab::Get(_) | Tab::Hot) && has;
     let marks = if s.sought.is_empty() { vec![] } else { seek::marks(name, &s.sought) };
