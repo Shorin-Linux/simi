@@ -142,6 +142,11 @@ fn state(url: &str) -> Option<(String, String)> {
     Some((at.to_owned(), get))
 }
 
+/// Whether it's called like something that's only looked at.
+fn is_small_thing(url: &str) -> bool {
+    let n = url.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    n.rsplit_once('.').is_some_and(|(_, e)| ["png", "svg", "xpm", "ico", "xml", "desktop", "md", "txt", "html", "pdf", "rtf", "1", "asc", "sig", "license"].contains(&e)) || !n.contains('.') && ["licen", "copying", "notice", "readme", "authors"].iter().any(|w| n.contains(w))
+}
 /// What to download, and what comes with the recipe. Or which of them comes from elsewhere, or in a way that isn't checked.
 fn sources(i: &Info, allowed: &Allowed) -> Result<(Vec<Far>, Vec<String>), String> {
     let (mut far, mut near) = (vec![], [i.scripts(), i.beside("changelog")].concat());
@@ -162,6 +167,8 @@ fn sources(i: &Info, allowed: &Allowed) -> Result<(Vec<Far>, Vec<String>), Strin
         if !makers::address(&url).is_some_and(|a| a.0 || summed) { return no(); }
         let ok = match allowed { Allowed::Row(r) => makers::is_at(&url, &r.hosts), Allowed::Makers(m) => makers::maker(&url).is_some_and(|w| m.contains(&w)) };
         if !ok { return no(); }
+        // What isn't sure to be theirs counts as the recipe's own, and that may only be a picture or something to read.
+        if matches!(allowed, Allowed::Makers(_)) && !makers::is_owners(&url) && !is_small_thing(&url) { return no(); }
         far.push(Far { name, url, at: None });
     }
     if let Some(n) = near.iter().find(|n| !is_file_name(n)) { return Err(n.clone()); }
@@ -462,6 +469,13 @@ mod tests {
         let r = row("wps-linux-personal.wpscdn.cn");
         assert_eq!(sources(&i, &Allowed::Row(&r)).unwrap(), (vec![Far { name: "wps.deb".into(), url: "https://wps-linux-personal.wpscdn.cn/wps/x.deb?t=1".into(), at: None }], vec!["wps-office-cn.install".into()]));
         for bad in ["", "pkgbase = a", "pkgbase = -a\npkgver = 1\npkgrel = 1\npkgname = a", "pkgbase = a\npkgver = 1 2\npkgrel = 1\npkgname = a"] { assert_eq!(Info::read(bad), None, "{bad}"); }
+    }
+    /// Before anything's downloaded.
+    #[test]
+    fn what_may_be_a_strangers() {
+        let of = |u: &str| { let i = Info::read(&format!("pkgbase = a\npkgver = 1\npkgrel = 1\narch = any\nsource = https://{u}\nsha256sums = 00\n\npkgname = a\n")).unwrap(); sources(&i, &Allowed::Makers(&["github.com/a/b".into(), "a.com".into()])).is_ok() };
+        for ok in ["github.com/a/b/releases/download/20240101/a", "github.com/a/b/archive/refs/tags/20240101.tar.gz", "github.com/a/b/archive/v1.zip", "raw.githubusercontent.com/a/b/145f6b3a1f9239e82e587ad60a17290227ae1b55/a.png", "raw.githubusercontent.com/a/b/v1/LICENSE", "a.com/a.bin"] { assert!(of(ok), "{ok}"); }
+        for no in ["github.com/a/b/archive/20240101.tar.gz", "github.com/a/b/archive/pull/1/head.tar.gz", "github.com/a/b/files/1/a.zip", "raw.githubusercontent.com/a/b/145f6b3a1f9239e82e587ad60a17290227ae1b55/a", "raw.githubusercontent.com/a/b/v1/a.service", "github.com/evil/b/releases/download/1/a"] { assert!(!of(no), "{no}"); }
     }
     /// As pacman reads it.
     #[test]

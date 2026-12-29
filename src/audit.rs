@@ -129,7 +129,7 @@ pub fn wrong(m: &Made) -> Option<String> {
         let place = ["usr/bin/", "usr/share/applications/", "usr/share/icons/", "usr/share/pixmaps/", "usr/share/licenses/", "usr/share/doc/", "usr/share/man/", "usr/share/metainfo/", "usr/share/appdata/", "usr/share/fonts/", "usr/share/mime/packages/", "usr/share/locale/"].iter().any(|d| path.starts_with(d)) || own(path) || completes(path).is_some() || path.starts_with("usr/share/terminfo/") && named(base(path));
         // Or else only where the makers have it. A library may be called like the program it's for.
         let library = path.strip_prefix("usr/lib/").is_some_and(|n| !n.contains('/') && n.contains(".so") && free && plain_name(short).len() > 3 && plain_name(n).contains(&plain_name(short)));
-        let same = |theirs: &str| place || theirs == path || base(theirs) == base(path) && (library || path.strip_prefix("etc/").is_some_and(|n| !n.contains('/') && n.strip_suffix(".conf").is_some_and(named)) || SYSTEM.iter().any(|(d, e)| path.rsplit_once('/').is_some_and(|p| p.0 == *d && p.1.ends_with(e))));
+        let same = |theirs: &str| place || theirs == path || base(theirs) == base(path) && (library || path.strip_prefix("etc/").is_some_and(|n| !n.contains('/') && n != "doas.conf" && n.strip_suffix(".conf").is_some_and(named)) || SYSTEM.iter().any(|(d, e)| path.rsplit_once('/').is_some_and(|p| p.0 == *d && p.1.ends_with(e))));
         if p.kind == Sort::Link {
             // To what's theirs, or to what was looked at for a place like this one.
             let there = |p: &str| place || file(p).is_some_and(|f| t.files[&f.sum].1.iter().any(|a| same(a)));
@@ -250,13 +250,15 @@ mod tests {
     #[test]
     fn called_like_something_else() {
         let mut t = Theirs::default();
-        t.add(List { sum: "bare".into(), parts: vec![file("opt/a/lib/x/prog", "prog"), file("opt/a/resources/app/index.js", "code"), file("etc/a.conf", "conf"), Part { mode: 0o755, ..file("bin/tool", "tool") }], ..Default::default() });
+        t.add(List { sum: "bare".into(), parts: vec![file("opt/a/lib/x/prog", "prog"), file("opt/a/resources/app/index.js", "code"), file("etc/a.conf", "conf"), Part { mode: 0o755, ..file("bin/tool", "tool") }, Part { mode: 0o755, ..file("bin/doas", "tool") }, file("x/doas.conf", "rule"), file("x/tool.conf", "rule")], ..Default::default() });
         let ask = |p: &[Part], others: &[&str]| among(p, ABOUT, Some(&t), others).is_none();
         let start = text("usr/bin/a", "#!/bin/sh\nexec /opt/a/a\n");
         for (p, others) in [(vec![file("usr/lib/a/x.conf", "code")], "usr/lib/a"), (vec![file("usr/lib/a/x.conf", "code")], "a"), (vec![file("usr/bin/a", "bare")], "a"), (vec![start.clone()], "a"), (vec![start.clone()], "usr/bin/a"), (vec![file("usr/bin/a", "bare"), file("usr/share/a/x", "code")], "usr/share/a"), (vec![file("etc/a.conf", "conf")], "etc")] {
             // The makers' own path is theirs all the same.
             assert!(ask(&p, &[]) && ask(&p, &[others]) == (others == "etc"), "{p:?} {others}");
         }
+        // Who may become root isn't up to a program, and nobody has that file, so that pacman would mind.
+        assert!(ask(&[file("etc/tool.conf", "rule")], &[]) && !ask(&[file("etc/doas.conf", "rule")], &[]));
         // What the makers call so themselves is no gain.
         assert!(ask(&[file("usr/bin/tool", "tool"), text("usr/share/applications/tool.desktop", "[Desktop Entry]\nExec=/opt/a/a\n")], &["a"]));
     }
