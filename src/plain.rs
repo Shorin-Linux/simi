@@ -559,6 +559,11 @@ impl Reader<'_> {
 fn sign(b: u8) -> u8 { if b == b'$' { SIGN as u8 } else { b } }
 /// The first `=` is a sum's, in the brackets.
 fn half(w: &str) -> bool { w.split('=').next().is_some_and(|n| n.contains('[') && !n.trim_end_matches('+').ends_with(']')) }
+/// Whether what sets a variable does only that, to one that's named there. Written in any other way it isn't read at all.
+fn sets_only(how: &str, w: &[&str]) -> bool {
+    let options = match how { "read" => "rd", "export" => "", _ => "aArgx" };
+    w.iter().all(|w| if let Some(o) = w.strip_prefix('-') { !o.is_empty() && o.chars().all(|c| options.contains(c)) && (how != "read" || o.len() == 1) } else { how != "read" || w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') })
+}
 fn is_set(w: &str) -> bool { w.split_once('=').is_some_and(|(n, _)| { let n = n.strip_suffix('+').unwrap_or(n); let n = n.split('[').next().unwrap_or(""); !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') }) }
 
 impl Script {
@@ -929,7 +934,7 @@ impl Script {
         let at = |d: &[&str]| rest.iter().all(|p| !format!("{p}/").contains("/../") && !p.contains(['*', '?', '[', '{']) && d.iter().any(|d| p.len() > d.len() && p.starts_with(d)));
         let fine = match first {
             "printf" => !options.iter().any(|o| o.starts_with("-v")),
-            "local" | "declare" => !options.iter().any(|o| o.contains(['n', 'i', 'x'])),
+            "local" | "declare" | "read" | "readonly" => sets_only(first, &w[1..]) && !options.iter().any(|o| o.contains('x')),
             "export" => rest.iter().all(|w| w.starts_with("LC_") || w.starts_with("LANG")),
             "set" => only(&["-e", "+e", "-u", "+u", "-f"]) && rest.is_empty(),
             "sort" => options.iter().all(|o| !o.starts_with("--co") && !o.starts_with("--o") && (o.starts_with("--") || !o.contains(['o', 'T']))) && !rest.iter().any(|w| w.contains('$')),
@@ -1004,7 +1009,7 @@ impl Script {
             }
             // They set a variable that's written somewhere else, or let one stand for another.
             "printf" => if let Some(o) = w.get(1).filter(|w| w.starts_with("-v")) { return bad(o); },
-            "local" | "declare" => if let Some(o) = w[1..].iter().find(|w| w.starts_with('-') && w.contains(['n', 'i'])) { return bad(o); },
+            "local" | "declare" | "export" | "readonly" | "read" => if !sets_only(first, &w[1..]) { return bad(&w[1..].join(" ")); },
             "set" => if let Some(o) = w[1..].iter().find(|w| !matches!(**w, "-e" | "+e" | "-u" | "+u" | "-f" | "+f" | "-o" | "+o" | "pipefail" | "-eu" | "-euo")) { return bad(o); },
             "shopt" => if let Some(o) = w[1..].iter().find(|w| !matches!(**w, "-s" | "-u" | "-q" | "nullglob" | "extglob" | "dotglob" | "globstar" | "nocaseglob" | "failglob")) { return bad(o); },
             "desktop-file-edit" | "desktop-file-install" => if let Some(x) = w.iter().find_map(|w| Trail::default().starts(&plainly(w.split_once('=').map_or(w, |w| w.1)))) { return Some(x); },
@@ -1492,7 +1497,7 @@ package() { cp -r usr "$pkgdir"; }
             assert!(of(&format!("pkgname=a\npackage() {{\n{b}{l}\n}}\n"), &[]).is_some() && of("pkgname=a\n", &[("a.install", &format!("post_install() {{\n{b}{l}\n}}\n"))]).is_some(), "{b}{l}");
         } }
         // Files can have such names, and not everything that's set has its value then.
-        for b in ["X", "z=X; Y", "local x=1\nx-X", "FUNCNAME=a; x=$FUNCNAME; x-X", "GROUPS=a; g-X", "IFS=1; x=1; x-X", "IFS=,; read -r IFS; x-X", "x[3]=1; x-X", "x=1; x[x=0]=; x-X", "declare -Z x=1; x-X", "\\x=1; x-X", "x\\=1; x-X", "\"x\"=1; x-X", "x=1; y=x; unset $y; x-X", "z=$x-exec; x=1; Y", "export x=1 z=$x-exec; Y", "z=$x-exec; f() { x=1; Y; }; f"] { for w in ["*-exec", "-*exec", "-?xec", "\"-\"*c", "[-]exec", "*", "?exec", "${x}*exec"] {
+        for b in ["X", "z=X; Y", "local x=1\nx-X", "FUNCNAME=a; x=$FUNCNAME; x-X", "GROUPS=a; g-X", "IFS=1; x=1; x-X", "IFS=,; read -r IFS; x-X", "x[3]=1; x-X", "x=1; x[x=0]=; x-X", "x=1; read -rax <<< ''; x-X", "x=1; read -r -a x <<< ''; x-X", "declare -l x=1; x-X", "declare -Z x=1; x-X", "\\x=1; x-X", "x\\=1; x-X", "\"x\"=1; x-X", "x=1; y=x; unset $y; x-X", "z=$x-exec; x=1; Y", "export x=1 z=$x-exec; Y", "z=$x-exec; f() { x=1; Y; }; f"] { for w in ["*-exec", "-*exec", "-?xec", "\"-\"*c", "[-]exec", "*", "?exec", "${x}*exec"] {
             let l = b.replace("x-X", "find /etc/passwd $x-exec evil \\;").replace("g-X", "find /etc/passwd $GROUPS-exec evil \\;").replace('X', &if b == "X" { format!("find /etc/passwd {w} evil \\;") } else { w.into() }).replace('Y', "find /etc/passwd $z evil \\;");
             assert!(of(&format!("pkgname=a\n{l}\n"), &[]).is_some() && of("pkgname=a\n", &[("a.install", &format!("{l}\npost_install() {{\n  :\n}}\n"))]).is_some(), "{l}");
         } }
