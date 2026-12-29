@@ -176,7 +176,7 @@ impl Command { fn steps(&self) -> usize { std::iter::successors(self.from.as_der
 /// The commands of a shell script: those of each function, and the others under "". A `(` and a `)` are commands of their own.
 struct Script { all: HashMap<String, Vec<Command>>, /** Everything a variable is ever set to, a `?` for what's not known. */ sets: HashMap<String, Vec<String>>, /** Those that may lose their value again. */ unsure: HashSet<String>, /** None of them can be told. */ lost: bool, texts: Vec<String>, /** So much is looked at. One made to take for ever isn't. */ left: std::cell::Cell<u32> }
 
-struct Reader<'a> { s: &'a [u8], i: usize, out: HashMap<String, Vec<Command>>, within: Vec<(String, usize)>, depth: usize, /** How many a `case` is within. */ cases: usize, /** Brackets within brackets. */ deep: usize, /** The texts that come after this line. */ here: Vec<Here>, sets: HashMap<String, Vec<String>>, texts: Vec<String>, /** What the shell calculates. That may run commands too, in the brackets behind a name. */ sums: Vec<String>, /** Variables that have another one's name. */ names: Vec<String>, /** How many brackets and words like `if` it's within, which may be left out. */ maybe: usize, /** It depends on the command before. */ chain: bool, /** What has a value here, whatever runs. */ sure: Arc<Vec<String>>, /** Those that may lose their value again. */ unsure: HashSet<String>, /** Those that something was made of so far. */ used: HashSet<String>, /** None of them can be told. */ lost: bool, /** As it was before a function began. */ outside: Vec<(usize, bool, Arc<Vec<String>>)>, /** A function begins. */ body: bool }
+struct Reader<'a> { s: &'a [u8], i: usize, out: HashMap<String, Vec<Command>>, within: Vec<(String, usize)>, depth: usize, /** How many a `case` is within. */ cases: usize, /** Brackets within brackets. */ deep: usize, /** The texts that come after this line. */ here: Vec<Here>, sets: HashMap<String, Vec<String>>, texts: Vec<String>, /** What the shell calculates. That may run commands too, in the brackets behind a name. */ sums: Vec<String>, /** Variables that have another one's name. */ names: Vec<String>, /** How many brackets and words like `if` it's within, which may be left out. */ maybe: usize, /** It depends on the command before. */ chain: bool, /** What has a value here, whatever runs. */ sure: Arc<Vec<String>>, /** Those that may lose their value again. */ unsure: HashSet<String>, /** Those that something was made of so far. */ used: HashSet<String>, /** None of them can be told. */ lost: bool, /** The last word has a quote before its first `=`, so it sets nothing. */ odd: bool, /** As it was before a function began. */ outside: Vec<(usize, bool, Arc<Vec<String>>)>, /** A function begins. */ body: bool }
 /// A text within the script: the line it ends with, its number, whether variables and commands in it mean nothing, and whether tabs before it don't count.
 struct Here { end: String, n: usize, plain: bool, tabs: bool }
 /// A `{`, a `,` and a `}` that give several words, which only those without quotes do.
@@ -335,7 +335,7 @@ fn named(&mut self, w: &str) {
                             for w in &v[1..] { self.learn(&format!("{n}={w}")); }
                         }
                         // What's in it was read as part of the word.
-                        _ if c.words.is_empty() && is_set(&w) => { self.learn(&w); self.named(&w); c.led = true; c.sets.push(w.split(['=', '+']).next().unwrap_or("").to_owned()); }
+                        _ if c.words.is_empty() && is_set(&w) => { if self.odd { return None; } self.learn(&w); self.named(&w); c.led = true; c.sets.push(w.split(['=', '+']).next().unwrap_or("").to_owned()); }
                         _ => for m in several(&marked)?.into_iter().filter(|w| !w.is_empty() || !marked.contains(OPEN)) { let w = unmarked(&m); if m.contains(BARE) || is_list(&w) { c.loose.push(w.clone()); } if m.contains(WILD) { c.wild.push(w.clone()); } c.words.push(w); },
                     }
                     // A number that says what's redirected.
@@ -438,10 +438,11 @@ fn named(&mut self, w: &str) {
     fn word(&mut self) -> Option<(String, bool)> { let (w, plain) = self.marked()?; Some((unmarked(&w), plain)) }
     /// The same, with a sign for each that gives several words.
     fn marked(&mut self) -> Option<(String, bool)> {
-        let (mut w, mut plain, from) = (vec![], true, self.i);
+        let (mut w, mut plain, mut odd, from) = (vec![], true, false, self.i);
         self.deep += 1;
         if self.deep > 80 { return None; }
         loop {
+            odd |= matches!(self.at(0), b'\'' | b'"' | b'\\') && !w.contains(&b'=');
             match self.at(0) {
                 b'\'' => { plain = false; self.i += 1; while self.at(0) != b'\'' { if self.at(0) == 0 { return None; } w.push(sign(self.at(0))); self.i += 1; } self.i += 1; }
                 b'"' => { plain = false; self.i += 1; while self.at(0) != b'"' { self.inner(&mut w)?; } self.i += 1; }
@@ -477,6 +478,7 @@ fn named(&mut self, w: &str) {
             }
         }
         self.deep -= 1;
+        self.odd = odd;
         (self.i > from).then(|| (String::from_utf8_lossy(&w).into_owned(), plain))
     }
     /// What means the same within double quotes and without any.
@@ -561,7 +563,7 @@ impl Script {
     /// None if it's written in a way that isn't understood here. A shell goes on after a 0, which is the end here.
     fn read(s: &str) -> Option<Self> {
         if s.contains(['\0', '\r', OPEN, OR, CLOSE, SIGN]) { return None; }
-        let mut r = Reader { s: s.as_bytes(), i: 0, out: HashMap::new(), within: vec![], depth: 0, cases: 0, deep: 0, here: vec![], sets: HashMap::new(), texts: vec![], sums: vec![], names: vec![], maybe: 0, chain: false, sure: Arc::default(), unsure: HashSet::new(), used: HashSet::new(), lost: false, outside: vec![], body: false };
+        let mut r = Reader { s: s.as_bytes(), i: 0, out: HashMap::new(), within: vec![], depth: 0, cases: 0, deep: 0, here: vec![], sets: HashMap::new(), texts: vec![], sums: vec![], names: vec![], maybe: 0, chain: false, sure: Arc::default(), unsure: HashSet::new(), used: HashSet::new(), lost: false, odd: false, outside: vec![], body: false };
         r.commands(0)?;
         if !(r.within.is_empty() && r.depth == 0 && r.cases == 0 && r.here.is_empty()) { return None; }
         // They may be set in there too, to a number.
@@ -1488,7 +1490,7 @@ package() { cp -r usr "$pkgdir"; }
             assert!(of(&format!("pkgname=a\npackage() {{\n{b}{l}\n}}\n"), &[]).is_some() && of("pkgname=a\n", &[("a.install", &format!("post_install() {{\n{b}{l}\n}}\n"))]).is_some(), "{b}{l}");
         } }
         // Files can have such names, and not everything that's set has its value then.
-        for b in ["X", "z=X; Y", "local x=1\nx-X", "FUNCNAME=a; x=$FUNCNAME; x-X", "GROUPS=a; g-X", "IFS=1; x=1; x-X", "IFS=,; read -r IFS; x-X", "x[3]=1; x-X", "declare -Z x=1; x-X", "x=1; y=x; unset $y; x-X", "z=$x-exec; x=1; Y", "export x=1 z=$x-exec; Y", "z=$x-exec; f() { x=1; Y; }; f"] { for w in ["*-exec", "-*exec", "-?xec", "\"-\"*c", "[-]exec", "*", "?exec", "${x}*exec"] {
+        for b in ["X", "z=X; Y", "local x=1\nx-X", "FUNCNAME=a; x=$FUNCNAME; x-X", "GROUPS=a; g-X", "IFS=1; x=1; x-X", "IFS=,; read -r IFS; x-X", "x[3]=1; x-X", "declare -Z x=1; x-X", "\\x=1; x-X", "x\\=1; x-X", "\"x\"=1; x-X", "x=1; y=x; unset $y; x-X", "z=$x-exec; x=1; Y", "export x=1 z=$x-exec; Y", "z=$x-exec; f() { x=1; Y; }; f"] { for w in ["*-exec", "-*exec", "-?xec", "\"-\"*c", "[-]exec", "*", "?exec", "${x}*exec"] {
             let l = b.replace("x-X", "find /etc/passwd $x-exec evil \\;").replace("g-X", "find /etc/passwd $GROUPS-exec evil \\;").replace('X', &if b == "X" { format!("find /etc/passwd {w} evil \\;") } else { w.into() }).replace('Y', "find /etc/passwd $z evil \\;");
             assert!(of(&format!("pkgname=a\n{l}\n"), &[]).is_some() && of("pkgname=a\n", &[("a.install", &format!("{l}\npost_install() {{\n  :\n}}\n"))]).is_some(), "{l}");
         } }
