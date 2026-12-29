@@ -1,7 +1,7 @@
 //! Programs from Flathub, with the flatpak that's installed. Where there's none, or Flathub isn't set up in it, nothing of this ever shows.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::PathBuf;
@@ -174,7 +174,7 @@ struct Part { id: String, branch: String, load: u64, size: u64 }
 impl Part { fn full(&self) -> String { format!("{}/{ARCH}/{}", self.id, self.branch) } }
 /// What installing a program takes.
 #[derive(Clone, Debug)]
-pub struct Take { remote: Remote, what: String, /** What it runs on. */ base: String, parts: Vec<Part> }
+pub struct Take { remote: Remote, what: String, /** What it runs on. */ base: String, /** That in full, if it isn't there yet. */ runs: Option<String>, parts: Vec<Part> }
 impl Take {
     pub fn load(&self) -> u64 { loads(&self.parts).iter().sum() }
     pub fn size(&self) -> u64 { self.parts.iter().enumerate().map(|(i, p)| p.size / share(&self.parts, i)).sum() }
@@ -261,9 +261,10 @@ fn plan(r: &Ref, remote: Remote) -> Result<Take, No> {
     // A copy may be one of what's only for trying, which has the same key.
     if remote.at.is_some() { let i = ask(&["remote-info", at, &remote.name, &what]); if !i.fine { return Err(no(&i.err)); } if value(&i.out, "Collection") != Some(STABLE) { return Err(No::Gone); } }
     // It would have to be asked about before it says anything of the rest.
-    let runs = format!("runtime/{base}");
-    let mut a = vec!["install", at, &remote.name, &what];
-    if !ask(&["list", "--runtime", "--columns=ref"]).out.lines().any(|l| bare(l) == base) { a.push(&runs); }
+    // For all users only what all have will do.
+    let there = ask(&["list", "--runtime", "--columns=ref", if remote.user { "--all" } else { at }]);
+    let runs = (!there.out.lines().any(|l| bare(l) == base)).then(|| format!("runtime/{base}"));
+    let a: Vec<&str> = ["install", at, &remote.name, &what].into_iter().chain(runs.as_deref()).collect();
     // Without a terminal it says what it would do, and does nothing.
     let said = ask(&a);
     if let Some(l) = said.out.lines().chain(said.err.lines()).find(|l| l.contains("is end-of-life") && l.contains(&format!(" {} ", r.id))) { return Err(if l.contains("in favor of") { No::Renamed } else { No::Old }); }
@@ -276,7 +277,7 @@ fn plan(r: &Ref, remote: Remote) -> Result<Take, No> {
         // What it fetches from its makers isn't in there.
         if p.load > p.size { p.size += p.load; }
     }
-    Ok(Take { remote, what, base: on, parts })
+    Ok(Take { remote, what, base: on, runs, parts })
 }
 
 /// For a program from the table, when nobody else has it. None if there's no trace of Flathub here, or of the program there.
@@ -321,6 +322,10 @@ fn alone() -> Option<File> {
     Some(f)
 }
 
+/// What it may ask, with yes for an answer. Everything else is about something nobody has seen here, such as another program in this one's place.
+const ASKS: [&str; 3] = ["Do you want to install it? [Y/n]: ", "Proceed with these changes to the user installation? [Y/n]: ", "Proceed with these changes to the system installation? [Y/n]: "];
+/// A line that doesn't end for so long is a question.
+const WAITS: Duration = Duration::from_secs(2);
 /// The two ends of a terminal nobody sees, ours first.
 fn terminal() -> Option<(File, File)> {
     let a = File::options().read(true).write(true).custom_flags(libc::O_NOCTTY).open("/dev/ptmx").ok()?;
@@ -349,23 +354,41 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
     let (mut to_it, its) = terminal().ok_or(Some(Why::Flat))?;
     let mut c = {
         let mut c = Command::new("/bin/sh");
-        c.args(["-c", "read -r _ && exec \"$@\"", "sh"]).arg(program("flatpak")).args(["install", side(t.remote.user), &t.remote.name, &t.what]).env("FLATPAK_FANCY_OUTPUT", "0");
+        c.args(["-c", "read -r _ && exec \"$@\"", "sh"]).arg(program("flatpak")).args(["install", side(t.remote.user), "--no-auto-pin", &t.remote.name, &t.what]).args(&t.runs).env("FLATPAK_FANCY_OUTPUT", "0");
         bowu_core::process::die_with_us(speak(&mut c).stdin(its.try_clone().map_err(|_| Some(Why::Flat))?).stdout(its).stderr(Stdio::piped()));
         c.spawn().map_err(|_| Some(Why::Flat))?
     };
     if !t.remote.user && let Err(w) = allow(c.id(), stop, log) { c.kill().ok(); c.wait().ok(); return Err(w); }
-    // Yes to all, as `-y` would.
-    to_it.write_all(format!("\n{}", "y\n".repeat(99)).as_bytes()).ok();
-    let (to, from) = mpsc::channel::<(String, bool)>();
-    // The answer to what it asks isn't there to see, so the next line stands behind that.
-    let hear = |r: Box<dyn Read + Send>, bad: bool| { let to = to.clone(); std::thread::spawn(move || { let (mut r, mut b) = (BufReader::new(r), vec![]); while r.read_until(b'\n', &mut b).is_ok_and(|n| n > 0) { if to.send((String::from_utf8_lossy(&b).rsplit("[Y/n]: ").next().unwrap_or("").trim_end().to_owned(), bad)).is_err() { break; } b.clear(); } }); };
-    hear(Box::new(to_it), false);
+    to_it.write_all(b"\n").ok();
+    let (to, from) = mpsc::channel::<(String, bool, bool)>();
+    // Each line, and what there is of one that hasn't ended. The answer to a question isn't there to see, and the next line goes on behind that.
+    let hear = |mut r: Box<dyn Read + Send>, bad: bool| { let to = to.clone(); std::thread::spawn(move || {
+        let (mut b, mut line) = ([0; 4096], vec![]);
+        while let Ok(n @ 1..) = r.read(&mut b) {
+            for c in b[..n].split_inclusive(|c| *c == b'\n') {
+                line.extend_from_slice(c);
+                if !line.ends_with(b"\n") { continue; }
+                if to.send((String::from_utf8_lossy(&line).trim_end().to_owned(), bad, true)).is_err() { return; }
+                line.clear();
+            }
+            if line.is_empty() { continue; }
+            let l = String::from_utf8_lossy(&line).into_owned();
+            if ASKS.contains(&l.as_str()) { line.clear(); }
+            if to.send((l, bad, false)).is_err() { return; }
+        }
+    }); };
+    hear(Box::new(to_it.try_clone().map_err(|_| Some(Why::Flat))?), false);
     hear(Box::new(c.stderr.take().unwrap()), true);
     drop(to);
     let (mut parts, mut err, mut at, mut now, mut full, mut part, mut asked, mut refused): (Vec<Part>, String, usize, Doing, Option<Instant>, f32, Option<Instant>, bool) = (vec![], String::new(), 0, Doing::Prepare, None, 0.0, None, false);
+    let (mut open, mut odd): (Option<(String, Instant)>, bool) = (None, false);
     loop {
-        match from.recv_timeout(Duration::from_millis(100)) {
-            Ok((l, bad)) => if let Some((i, n, of, speed)) = step(&l).filter(|_| !bad) {
+        let heard = from.recv_timeout(Duration::from_millis(100));
+        if let Ok((_, false, _)) = heard { open = None; }
+        match heard {
+            Ok((_, true, false)) => {}
+            Ok((l, _, false)) => if ASKS.contains(&l.as_str()) { to_it.write_all(b"y\n").ok(); } else { open = Some((l, Instant::now())); },
+            Ok((l, bad, true)) => if let Some((i, n, of, speed)) = step(&l).filter(|_| !bad) {
                 let v = if parts.len() == n { &parts } else { &t.parts };
                 if i != at { at = i; if let Some(p) = v.get(i - 1) { log(&format!("Installing {}", p.full()), true); } }
                 let l = loads(v);
@@ -389,7 +412,8 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
         }
         // It takes a moment to put away what has come.
         if full.is_some_and(|f| f.elapsed() > Duration::from_millis(600)) && now != Doing::Install { now = Doing::Install; tell(News::Now(Doing::Install, part, true)); }
-        if stop.is_on() || refused { match asked {
+        if !odd && let Some((q, _)) = open.as_ref().filter(|o| o.1.elapsed() > WAITS) { log(&formats::clean(&crate::tongue::bare(q)), true); odd = true; }
+        if stop.is_on() || refused || odd { match asked {
             // SAFETY: a child of ours that hasn't been collected.
             None => { asked = Some(Instant::now()); unsafe { libc::kill(c.id() as i32, libc::SIGTERM); } }
             Some(t) => if t.elapsed() > Duration::from_secs(5) { c.kill().ok(); },
@@ -405,7 +429,7 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
     if parts.iter().take(at).any(|p| own(&p.full())) { tell(News::Now(Doing::Clean, part, false)); clean(t.remote.user, &own, &before, late.filter(|l| own(l))); }
     // Asked again, and closed.
     if stop.is_on() || refused { return Err(None); }
-    Err(Some(trouble(&err).map_or(Why::Flat, Why::Pacman)))
+    Err(Some(trouble(&err).filter(|_| !odd).map_or(Why::Flat, Why::Pacman)))
 }
 /// Asks for the password, if it takes one to install for all users. Flatpak itself never does if it's not to ask anything else either.
 fn allow(id: u32, stop: &Stop, log: &dyn Fn(&str, bool)) -> Result<(), Option<Why>> {
@@ -533,6 +557,12 @@ pub mod tests {
         // One that doesn't answer may have it.
         assert_eq!((ask(&[("ls.copy", &other)]), ask(&[("ls.own", &other), ("ls.copy", &other)]), ask(&[("ls.own", &other)])), (Err(No::Offline), Err(No::Gone), Err(No::Offline)));
         for (says, no) in [("Info: app org.example.App branch stable is end-of-life, with reason:\n   Gone.\n", No::Old), ("Info: app org.example.App branch stable is end-of-life, in favor of org.example.New branch stable\n", No::Renamed)] { let _d = stand_in(&[("ls.own", &ls), ("plan", &format!("{says}{PLAN}"))]); assert_eq!(first(&r, vec![of(None, "own")]).map(|t| t.remote.name), Err(no)); }
+        // What it runs on comes from there as well, unless all who get the program have it.
+        let base = format!("org.freedesktop.Platform/{ARCH}/26.08");
+        for (user, at, has) in [(true, "none", false), (true, "user/refs", true), (true, "system/refs", true), (false, "user/refs", false), (false, "system/refs", true)] {
+            let _d = stand_in(&[("ls.own", &ls), ("plan", PLAN), (at, &base)]);
+            assert_eq!(first(&r, vec![Remote { user, ..of(None, "own") }]).unwrap().runs, (!has).then(|| format!("runtime/{base}")), "{user} {at}");
+        }
     }
     /// The password, for all users.
     #[test]
@@ -560,6 +590,24 @@ pub mod tests {
         STAND.set(None);
     }
     /// How it ends, and what's installed then.
+    #[test]
+    fn what_it_may_ask() {
+        // It has to be able to ask. Without a yes it goes no further, and says what it got.
+        let run = |asks: &[&str]| {
+            let asks: String = asks.iter().map(|q| format!("printf '%s' '{q}'; read -r a; echo \"$a\" >> got; [ \"$a\" = y ] || exit 1; ")).collect();
+            let d = stand_in(&[("does", &format!("[ -t 0 ] && [ -t 1 ] || exit 1; {asks}echo 'Installing 6/6…'; mkdir -p user/app/org.example.App/current/active")), ("got", "")]);
+            let (log, t) = (std::sync::Mutex::new(vec![]), Instant::now());
+            let r = install(&take(), "org.example.App", &Stop::default(), &|l, _| log.lock().unwrap().push(l.to_owned()), &|_| {});
+            assert!(t.elapsed() < Duration::from_secs(10));
+            let read = |f: &str| fs::read_to_string(d.path().join(f)).unwrap();
+            assert!(read("asked").contains(&format!("install --user --no-auto-pin flathub app/org.example.App/x86_64/stable runtime/org.freedesktop.Platform/{ARCH}/26.08\n")), "{}", read("asked"));
+            (r, read("got"), log.into_inner().unwrap())
+        };
+        assert_eq!(run(&ASKS), (Ok("1".into()), "y\n".repeat(3), vec![format!("Installing org.example.App/{ARCH}/stable")]));
+        std::thread::scope(|s| for q in ["Replace? [Y/n]: ", "Replace it with org.example.New? [Y/n]: ", "Which do you want to use (0 to abort)? [0-2]: ", "Open browser? [Y/n]: ", "Username: ", "Password: ", "Proceed with these changes to the user installation? [y/n]: ", "x Do you want to install it? [Y/n]: ", "Do you want to install it? [Y/n]: Really? [Y/n]: ", "?"] {
+            s.spawn(move || assert_eq!(run(&[ASKS[0], q]), (Err(Some(Why::Flat)), "y\n".into(), vec![q.trim_end().to_owned()]), "{q}"));
+        });
+    }
     #[test]
     fn what_stays_if_it_fails() {
         let base = format!("org.freedesktop.Platform/{ARCH}/26.08");
@@ -592,9 +640,6 @@ pub mod tests {
             let fails = format!("cat plan; {}{}{}echo 'error: {says}' >&2; exit 1", comes(&gl, 1), comes(&base, 2), comes(&own, 3));
             assert_eq!(run(&fails, &format!("{base}\n"), &[("plan", &plan)], false), (Err(Some(why)), vec![gl.clone(), base.clone()], true), "{says}");
         }
-        // It has to be able to ask, and yes is the answer.
-        let asks = format!("[ -t 0 ] && [ -t 1 ] || exit 1; for i in 1 2 3; do printf 'Sure? [Y/n]: '; read -r a; [ \"$a\" = y ] || exit 1; done; {}mkdir -p user/app/org.example.App/current/active", comes(&app, 6));
-        assert_eq!(run(&asks, "", &[], false), (Ok("1".into()), vec![app.clone()], false));
         // Nothing goes if all is well.
         let fine = format!("{}{}mkdir -p user/app/org.example.App/current/active", comes(&gl, 1), comes(&app, 6));
         assert_eq!(run(&fine, "", &[], false), (Ok("1".into()), vec![app.clone(), gl.clone()], false));
@@ -602,7 +647,7 @@ pub mod tests {
     }
     /// As flatpak 1.18 says it.
     const PLAN: &str = " 1.\t   \torg.freedesktop.Platform.GL.default\t26.08\ti\tflathub\t< 150.5\u{a0}MB\n 2.\t   \torg.freedesktop.Platform.GL.default\t26.08-extra\ti\tflathub\t< 150.6\u{a0}MB\n 3.\t   \torg.freedesktop.Platform.Locale\t26.08\ti\tflathub\t< 385.7\u{a0}MB (partial)\n 4.\t   \torg.freedesktop.Platform.VAAPI.nvidia\t26.08\ti\tflathub\t< 77.6\u{a0}kB\n 5.\t   \torg.freedesktop.Platform\t26.08\ti\tflathub\t< 282.8\u{a0}MB\n 6.\t   \torg.example.App\tstable\ti\tflathub\t< 23.4\u{a0}MB\n";
-    pub fn take() -> Take { Take { remote: Remote { name: "flathub".into(), user: true, at: None }, what: "app/org.example.App/x86_64/stable".into(), base: "org.freedesktop.Platform".into(), parts: PLAN.lines().filter_map(part).map(|p| Part { size: p.load * 3, ..p }).collect() } }
+    pub fn take() -> Take { Take { remote: Remote { name: "flathub".into(), user: true, at: None }, what: "app/org.example.App/x86_64/stable".into(), base: "org.freedesktop.Platform".into(), runs: Some(format!("runtime/org.freedesktop.Platform/{ARCH}/26.08")), parts: PLAN.lines().filter_map(part).map(|p| Part { size: p.load * 3, ..p }).collect() } }
     #[test]
     fn what_comes() {
         let t = take();
