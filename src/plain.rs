@@ -335,7 +335,7 @@ fn named(&mut self, w: &str) {
                             for w in &v[1..] { self.learn(&format!("{n}={w}")); }
                         }
                         // What's in it was read as part of the word.
-                        _ if c.words.is_empty() && is_set(&w) => { if self.odd { return None; } self.learn(&w); self.named(&w); c.led = true; c.sets.push(w.split(['=', '+']).next().unwrap_or("").to_owned()); }
+                        _ if c.words.is_empty() && is_set(&w) => { if self.odd { return None; } self.lost |= half(&w); self.learn(&w); self.named(&w); c.led = true; c.sets.push(w.split(['=', '+']).next().unwrap_or("").to_owned()); }
                         _ => for m in several(&marked)?.into_iter().filter(|w| !w.is_empty() || !marked.contains(OPEN)) { let w = unmarked(&m); if m.contains(BARE) || is_list(&w) { c.loose.push(w.clone()); } if m.contains(WILD) { c.wild.push(w.clone()); } c.words.push(w); },
                     }
                     // A number that says what's redirected.
@@ -557,6 +557,8 @@ impl Reader<'_> {
     }
 }
 fn sign(b: u8) -> u8 { if b == b'$' { SIGN as u8 } else { b } }
+/// The first `=` is a sum's, in the brackets.
+fn half(w: &str) -> bool { w.split('=').next().is_some_and(|n| n.contains('[') && !n.trim_end_matches('+').ends_with(']')) }
 fn is_set(w: &str) -> bool { w.split_once('=').is_some_and(|(n, _)| { let n = n.strip_suffix('+').unwrap_or(n); let n = n.split('[').next().unwrap_or(""); !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') }) }
 
 impl Script {
@@ -1490,7 +1492,7 @@ package() { cp -r usr "$pkgdir"; }
             assert!(of(&format!("pkgname=a\npackage() {{\n{b}{l}\n}}\n"), &[]).is_some() && of("pkgname=a\n", &[("a.install", &format!("post_install() {{\n{b}{l}\n}}\n"))]).is_some(), "{b}{l}");
         } }
         // Files can have such names, and not everything that's set has its value then.
-        for b in ["X", "z=X; Y", "local x=1\nx-X", "FUNCNAME=a; x=$FUNCNAME; x-X", "GROUPS=a; g-X", "IFS=1; x=1; x-X", "IFS=,; read -r IFS; x-X", "x[3]=1; x-X", "declare -Z x=1; x-X", "\\x=1; x-X", "x\\=1; x-X", "\"x\"=1; x-X", "x=1; y=x; unset $y; x-X", "z=$x-exec; x=1; Y", "export x=1 z=$x-exec; Y", "z=$x-exec; f() { x=1; Y; }; f"] { for w in ["*-exec", "-*exec", "-?xec", "\"-\"*c", "[-]exec", "*", "?exec", "${x}*exec"] {
+        for b in ["X", "z=X; Y", "local x=1\nx-X", "FUNCNAME=a; x=$FUNCNAME; x-X", "GROUPS=a; g-X", "IFS=1; x=1; x-X", "IFS=,; read -r IFS; x-X", "x[3]=1; x-X", "x=1; x[x=0]=; x-X", "declare -Z x=1; x-X", "\\x=1; x-X", "x\\=1; x-X", "\"x\"=1; x-X", "x=1; y=x; unset $y; x-X", "z=$x-exec; x=1; Y", "export x=1 z=$x-exec; Y", "z=$x-exec; f() { x=1; Y; }; f"] { for w in ["*-exec", "-*exec", "-?xec", "\"-\"*c", "[-]exec", "*", "?exec", "${x}*exec"] {
             let l = b.replace("x-X", "find /etc/passwd $x-exec evil \\;").replace("g-X", "find /etc/passwd $GROUPS-exec evil \\;").replace('X', &if b == "X" { format!("find /etc/passwd {w} evil \\;") } else { w.into() }).replace('Y', "find /etc/passwd $z evil \\;");
             assert!(of(&format!("pkgname=a\n{l}\n"), &[]).is_some() && of("pkgname=a\n", &[("a.install", &format!("{l}\npost_install() {{\n  :\n}}\n"))]).is_some(), "{l}");
         } }
