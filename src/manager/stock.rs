@@ -119,7 +119,7 @@ impl Stock {
     fn newer(&self) -> Vec<u32> {
         let mut v: Vec<u32> = self.installed().into_iter().filter(|i| *i < MORE && self.has(*i).is_some_and(|o| {
             let new = self.newest(*i);
-            !new.is_empty() && !o.version.is_empty() && versions::compare(&o.version, new).is_lt()
+            !o.held && !new.is_empty() && !o.version.is_empty() && versions::compare(&o.version, new).is_lt()
         })).collect();
         let k = self.keys(View::Cards, &v);
         v.sort_by(|a, b| (!self.is_program(*a), &k[a]).cmp(&(!self.is_program(*b), &k[b])));
@@ -317,6 +317,11 @@ pub mod tests {
         let ways: [fn(&mut Rec); 5] = [|r| r.mark = UNSEEN, |r| r.mark = 5, |r| r.flags |= OLD, |r| r.flags |= ALONE, |r| r.votes = 29];
         let bad: Vec<Vec<u8>> = ways.into_iter().map(bytes).collect();
         for b in bad { s.shelf = Shelf::of(&b).unwrap(); assert_eq!((names(&s, &s.popular(&liked, true)).join(" "), names(&s, &s.popular(&liked, false)).join(" ")), ("delta-bin org.z.Zeta org.g.Gamma org.n.New".into(), "delta-bin org.g.Gamma".into())); }
+    }
+    #[test]
+    fn what_pacman_leaves_alone_isnt_out_of_date() {
+        let ups = |held| { let s = stock(); let mut own = s.own.clone(); own[0].held = held; let s = Stock::new(s.shelf, own); names(&s, s.updates()) };
+        assert_eq!((ups(false), ups(true)), (vec!["alpha".to_owned()], vec![]));
     }
     #[test]
     fn a_new_list_has_the_same_again() {

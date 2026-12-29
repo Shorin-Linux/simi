@@ -22,7 +22,7 @@ pub struct Entry { pub file: PathBuf, pub title: String, pub about: String, pub 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Own {
     /** From flatpak. */ pub flat: bool, /** Only this user's, which only flatpak has. */ pub user: bool, pub name: String, pub version: String, /** In KiB. */ pub size: u32, /** When, in seconds. */ pub time: i64,
-    /** It only came with something else. */ pub along: bool, pub about: String, pub url: String, pub licence: String, pub needs: String, pub base: String, pub entry: Option<Entry>,
+    /** It only came with something else. */ pub along: bool, /** pacman is told to leave it as it is. */ pub held: bool, pub groups: Vec<String>, pub about: String, pub url: String, pub licence: String, pub needs: String, pub base: String, pub entry: Option<Entry>,
 }
 
 /// Whether somebody is changing it just now.
@@ -36,11 +36,21 @@ pub fn stamp() -> Vec<(i64, i64)> {
 
 /// Everything installed.
 pub fn all() -> Vec<Own> {
+    let conf = std::thread::spawn(|| std::process::Command::new("/usr/bin/pacman-conf").args(["IgnorePkg", "IgnoreGroup"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default());
     let mut v = packages(&Path::new(PACMAN).join("local"), Path::new("/"));
+    hold(&mut v, &conf.join().unwrap_or_default());
     for (i, d) in flatpaks().iter().enumerate() { v.extend(programs(d, i == 1)); }
     v
 }
 
+/// Marks what pacman's settings say to leave alone, by its name or a group, each of which may have a `*`.
+fn hold(v: &mut [Own], conf: &str) {
+    let of = |k: &str| conf.lines().filter_map(|l| l.split_once(" = ")).filter(|l| l.0 == k).filter_map(|l| std::ffi::CString::new(l.1).ok()).collect::<Vec<_>>();
+    let (names, groups) = (of("IgnorePkg"), of("IgnoreGroup"));
+    // SAFETY: both are texts that end.
+    let fits = |all: &[std::ffi::CString], n: &str| std::ffi::CString::new(n).is_ok_and(|n| all.iter().any(|p| unsafe { libc::fnmatch(p.as_ptr(), n.as_ptr(), 0) } == 0));
+    for o in v { o.held = fits(&names, &o.name) || o.groups.iter().any(|g| fits(&groups, g)); }
+}
 fn packages(local: &Path, root: &Path) -> Vec<Own> {
     let dirs: Vec<PathBuf> = std::fs::read_dir(local).into_iter().flatten().flatten().map(|e| e.path()).collect();
     let langs = languages();
@@ -68,7 +78,7 @@ fn package(s: &str) -> Option<Own> {
         match part {
             "%NAME%" => o.name = l.into(), "%VERSION%" => o.version = clean(l), "%BASE%" => o.base = l.into(), "%DESC%" => o.about = clean(l), "%URL%" => o.url = clean(l),
             "%SIZE%" => o.size = u32::try_from(l.parse::<u64>().unwrap_or(0).div_ceil(1024)).unwrap_or(u32::MAX), "%INSTALLDATE%" => o.time = l.parse().unwrap_or(0),
-            "%REASON%" => o.along = l == "1", "%LICENSE%" => join(&mut o.licence, &clean(l)), "%DEPENDS%" => join(&mut o.needs, l.split(['<', '>', '=']).next().unwrap_or("")),
+            "%GROUPS%" => o.groups.push(l.into()), "%REASON%" => o.along = l == "1", "%LICENSE%" => join(&mut o.licence, &clean(l)), "%DEPENDS%" => join(&mut o.needs, l.split(['<', '>', '=']).next().unwrap_or("")),
             _ => {}
         }
     }
@@ -150,6 +160,14 @@ mod tests {
         let e = v[1].entry.clone().unwrap();
         assert_eq!((e.file, e.icon.as_str(), e.cat), (apps.join("org.vlc.desktop"), "vlc", 4));
         assert!(packages(&d.path().join("no"), d.path()).is_empty());
+    }
+    #[test]
+    fn some_are_left_alone() {
+        let mut v = ["linux", "linux-headers", "nvidia-open", "foo", "gnome-shell", "vim"].map(|n| Own { name: n.into(), groups: if n.starts_with("gnome") { vec!["x".into(), "gnome".into()] } else { vec![] }, ..Default::default() });
+        hold(&mut v, "IgnorePkg = linux\nIgnorePkg = nvidia-*\nIgnorePkg = foo\nIgnoreGroup = gn?me\n");
+        assert_eq!(v.iter().filter(|o| o.held).map(|o| o.name.as_str()).collect::<Vec<_>>(), ["linux", "nvidia-open", "foo", "gnome-shell"]);
+        hold(&mut v, "");
+        assert!(v.iter().all(|o| !o.held) && package("%NAME%\na\n\n%GROUPS%\ng\nh\n").unwrap().groups == ["g", "h"]);
     }
     #[test]
     fn entries_in_the_users_language() {

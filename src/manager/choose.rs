@@ -11,8 +11,8 @@ const DESK: [&std::ffi::CStr; 3] = [c"org.freedesktop.portal.Desktop", c"/org/fr
 /// What a package may be called.
 const NAMES: [&str; 5] = ["*.deb", "*.rpm", "*.pkg.tar.*", "*.[aA]pp[iI]mage", "*.flatpakref"];
 
-/// Where the answer comes to, and what it is.
-struct Asked { at: String, answer: Option<Option<String>> }
+/// Where the answer comes to, who may give it, and what it is.
+struct Asked { at: String, who: String, answer: Option<Option<String>> }
 
 /// The file, or None if nobody wants one after all. An error if there's no portal that could ask.
 ///
@@ -32,15 +32,16 @@ pub fn serve() {
     }
 }
 fn asked() -> Result<Option<PathBuf>, String> {
-    let mut bus = Bus::new(c"/", Asked { at: String::new(), answer: None }, took)?;
+    let mut bus = Bus::new(c"/", Asked { at: String::new(), who: String::new(), answer: None }, took)?;
     let r = ask(&mut bus);
     bus.close();
     r.map(|u| u.and_then(|u| bowu_core::from_uri(&u)))
 }
 fn took(s: &mut Asked, m: Msg) -> Took {
     // The portal has gone, and nobody will answer any more.
-    if m.interface() == "org.freedesktop.DBus" { s.answer.get_or_insert(None); return Took::Yes; }
-    if m.member() != "Response" || m.path() != s.at { return Took::No; }
+    if m.interface() == "org.freedesktop.DBus" && m.sender() == "org.freedesktop.DBus" { s.answer.get_or_insert(None); return Took::Yes; }
+    // Anybody on the bus can send us one.
+    if m.member() != "Response" || m.path() != s.at || m.sender() != s.who { return Took::No; }
     let (chosen, mut uris) = (m.number() == Some(0), vec![]);
     m.options(|k, of| { if k != "uris" || of != "as" { return Some(false); } uris = m.list(c"s", || m.text())?; Some(true) });
     s.answer = Some(uris.into_iter().next().filter(|_| chosen));
@@ -65,6 +66,8 @@ fn ask(bus: &mut Bus<Asked>) -> Result<Option<String>, String> {
         });
     })?;
     if r.text_of(b'o').is_some_and(|p| p != at) { return Err("portal".into()); }
+    // By the name nobody else can have. Nothing that came meanwhile has been looked at yet.
+    bus.state().who = r.sender();
     drop(r);
     loop {
         bus.process()?;

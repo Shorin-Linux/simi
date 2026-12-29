@@ -341,7 +341,8 @@ pub fn place_for(link: &str) -> Option<Option<File>> {
     let (d, mut free) = (desk(), None);
     for i in 0..LINKS {
         let Ok(mut f) = File::options().read(true).append(true).create(true).open(d.join(format!("simi-link-{i}.lock"))) else { return Some(None) };
-        match f.try_lock() { Ok(()) => { free = free.or(Some(f)); continue; } Err(fs::TryLockError::WouldBlock) => {} Err(fs::TryLockError::Error(_)) => return Some(None) }
+        // Closing it isn't enough: a program that's just being started has it open for a moment too.
+        match f.try_lock() { Ok(()) => { if free.is_none() { free = Some(f); } else { f.unlock().ok(); } continue; } Err(fs::TryLockError::WouldBlock) => {} Err(fs::TryLockError::Error(_)) => return Some(None) }
         let mut s = String::new();
         if f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t < AGAIN)) && f.read_to_string(&mut s).is_ok() && s == link { return None; }
     }
@@ -544,6 +545,10 @@ pub mod tests {
     }
     #[test]
     fn many_links() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        // Others start programs meanwhile, as the other tests do.
+        static OVER: AtomicBool = AtomicBool::new(false);
+        let busy: Vec<_> = (0..4).map(|_| std::thread::spawn(|| while !OVER.load(Relaxed) { Command::new("true").status().ok(); })).collect();
         let d = stand_in(&[]);
         let a = place_for("a").unwrap().unwrap();
         // The same press, and later on another one.
@@ -554,16 +559,20 @@ pub mod tests {
         for l in ["", "b", "ab"] { all.push(place_for(l).unwrap().unwrap()); }
         assert!(all.len() == LINKS && place_for("c").is_none());
         // One that's closed makes room, and what it had doesn't count any more.
-        all.remove(3);
+        let close = |f: File| f.unlock().unwrap();
+        close(all.remove(3));
         assert!(place_for("ab").is_none());
         let b = place_for("b").unwrap().unwrap();
         assert!(place_for("c").is_none() && place_for("b").is_none());
-        drop((all, b));
-        assert!((0..LINKS).all(|i| place_for(&i.to_string()).unwrap().is_some()));
+        all.push(b);
+        all.into_iter().for_each(close);
+        assert!((0..LINKS).all(|i| { place_for(&i.to_string()).unwrap().map(close).is_some() }));
         // Where nothing can be kept, it goes on without.
         for i in 0..LINKS { fs::remove_file(d.path().join(format!("simi-link-{i}.lock"))).unwrap(); }
         fs::create_dir(d.path().join("simi-link-0.lock")).unwrap();
         assert!(place_for("a").unwrap().is_none());
+        OVER.store(true, Relaxed);
+        for b in busy { b.join().unwrap(); }
     }
     /// Links have an entry of their own, so files stay with one that never gets an address.
     #[test]
