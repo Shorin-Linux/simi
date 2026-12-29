@@ -96,7 +96,8 @@ fn tell_all(file: &File, mut say: impl FnMut(u8, &[u8])) -> Option<()> {
     if n < 8 || image::is_program(&head) { return Some(()); }
     // What a deb and an rpm install, and otherwise everything.
     let (at, end) = if head == *b"!<arch>\n" { let v = formats::ar(file, len)?; let (_, at, end) = v.iter().find(|p| p.0.split_once(".tar").is_some_and(|(n, _)| n == "data"))?; (*at, *end) } else if head[..4] == [0xed, 0xab, 0xee, 0xdb] { (formats::rpm(file, len)?.2, len) } else { (0, len) };
-    let Some(mut a) = Archive::open(&lib, file, at, end) else { return Some(()) };
+    let a = if head.starts_with(b"PK\x03\x04") { Archive::zip(&lib, file, end) } else { Archive::open(&lib, file, at, end) };
+    let Some(mut a) = a else { return Some(()) };
     let mut any = false;
     loop {
         // Not an archive at all, or one that ends too early.
@@ -336,6 +337,13 @@ mod tests {
             let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
             assert!([get("usr/bin/a"), get("usr/bin/b")].iter().any(|p| p.sum == abc && p.text == b"abc" && p.to.is_empty()) && [get("usr/bin/a"), get("usr/bin/b")].iter().any(|p| p.to.starts_with("usr/bin/") && p.kind == Sort::File));
             assert_eq!((get("usr/bin/a").mode, get("usr/bin/a").root, get("usr/bin").kind, get("usr/bin/c").kind, get("usr/bin/c").to.as_str(), get("usr/bin/z z").more), (0o4755, own, Sort::Folder, Sort::Link, "a", false));
+        }
+        // The makers give out all kinds.
+        for k in ["zip", "gnutar"] {
+            assert!(Command::new("bsdtar").args(["--format", k, "-cf"]).arg(p(k)).arg("-C").arg(p("t")).args([".PKGINFO", "usr"]).status().unwrap().success());
+            let (ok, _, l) = of(&p(k));
+            let sums = |l: &[crate::unpack::Part]| { let mut v: Vec<String> = l.iter().map(|p| p.sum.clone()).filter(|s| !s.is_empty()).collect(); v.sort(); v.dedup(); v };
+            assert!(ok && sums(&l).len() == 3 && sums(&l) == sums(&of(&p("a.pkg")).2), "{k}: {l:?}");
         }
         // One that ends too early, and what isn't an archive.
         let b = std::fs::read(p("a.pkg")).unwrap();

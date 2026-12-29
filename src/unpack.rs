@@ -8,7 +8,7 @@ use std::ptr::null_mut;
 use crate::pictures::{Lib, P, call};
 
 /// Part of the file, handed on piece by piece.
-struct Range<'a> { file: &'a File, at: u64, end: u64, buf: Vec<u8> }
+struct Range<'a> { file: &'a File, from: u64, at: u64, end: u64, buf: Vec<u8> }
 
 unsafe extern "C" fn next(_: P, data: *mut c_void, out: *mut *const c_void) -> isize {
     // SAFETY: `data` is what `Archive::open` handed over, which lives as long as the archive.
@@ -27,6 +27,16 @@ unsafe extern "C" fn skip(_: P, data: *mut c_void, n: i64) -> i64 {
     let n = (n.max(0) as u64).min(r.end.saturating_sub(r.at));
     r.at += n;
     n as i64
+}
+
+/// A zip says at its end what's in it.
+unsafe extern "C" fn seek(_: P, data: *mut c_void, by: i64, from: c_int) -> i64 {
+    // SAFETY: as above.
+    let r = unsafe { &mut *data.cast::<Range>() };
+    let to = match from { libc::SEEK_SET => 0, libc::SEEK_CUR => r.at - r.from, _ => r.end - r.from }.checked_add_signed(by).filter(|t| *t <= r.end - r.from);
+    let Some(to) = to else { return -30 };
+    r.at = r.from + to;
+    to as i64
 }
 
 /// One thing in an archive, with all that decides what it could do.
@@ -69,6 +79,7 @@ impl<'a> Archive<'a> {
         // Not all there are: some run other programs.
         Self::with(lib, file, at, end, &[c"archive_read_support_filter_gzip", c"archive_read_support_filter_bzip2", c"archive_read_support_filter_xz", c"archive_read_support_filter_lzma", c"archive_read_support_filter_zstd", c"archive_read_support_filter_lz4", c"archive_read_support_filter_lzip", c"archive_read_support_filter_compress", c"archive_read_support_format_tar", c"archive_read_support_format_cpio"])
     }
+    pub fn zip(lib: &'a Lib, file: &'a File, end: u64) -> Option<Self> { Self::with(lib, file, 0, end, &[c"archive_read_support_format_zip_seekable"]) }
     /// A CD's contents.
     pub fn disc(lib: &'a Lib, file: &'a File, end: u64) -> Option<Self> { Self::with(lib, file, 0, end, &[c"archive_read_support_format_iso9660"]) }
     fn with(lib: &'a Lib, file: &'a File, at: u64, end: u64, kinds: &[&CStr]) -> Option<Self> {
@@ -76,8 +87,10 @@ impl<'a> Archive<'a> {
         unsafe {
             let a = call!(lib, c"archive_read_new", () -> P,);
             if a.is_null() { return None; }
-            let s = Archive { lib, a, e: null_mut(), range: Box::into_raw(Box::new(Range { file, at, end, buf: vec![0; 1 << 16] })) };
+            let s = Archive { lib, a, e: null_mut(), range: Box::into_raw(Box::new(Range { file, from: at, at, end, buf: vec![0; 1 << 16] })) };
             for f in kinds { if let Some(f) = lib.get::<unsafe extern "C" fn(P) -> c_int>(f) { f(a); } }
+            type Seek = unsafe extern "C" fn(P, *mut c_void, i64, c_int) -> i64;
+            call!(lib, c"archive_read_set_seek_callback", (P, Seek) -> c_int, a, seek);
             type Next = unsafe extern "C" fn(P, *mut c_void, *mut *const c_void) -> isize;
             type Skip = unsafe extern "C" fn(P, *mut c_void, i64) -> i64;
             let ok = call!(lib, c"archive_read_open2", (P, P, P, Next, Skip, P) -> c_int, a, s.range.cast(), null_mut(), next, skip, null_mut());
