@@ -180,14 +180,15 @@ impl Manager {
     fn renew_one(&mut self, i: u32, after: Option<u64>) {
         let Some(new) = self.stock.new_one(i).filter(|n| n.by != By::Repo) else { return };
         if self.task(i).is_some_and(Task::is_on) { return; }
-        let (by, refs, name, title, knew) = (new.by, new.refs.clone(), self.name_of(i), self.stock.title(i).to_owned(), self.is_unsafe(i));
+        let (by, refs, name, title) = (new.by, new.refs.clone(), self.name_of(i), self.stock.title(i).to_owned());
         // Whatever comes from the same recipe is built with it, and needs to be of the same version most of the time.
         let base = |i: u32| Some(self.stock.base(i)).filter(|b| !b.is_empty()).unwrap_or(self.stock.name(i)).to_owned();
         let more = if by == By::Flat { vec![] } else { let own = base(i); self.stock.updates().iter().copied().filter(|o| *o != i && self.stock.new_one(*o).is_some_and(|n| matches!(n.by, By::Aur | By::Git)) && base(*o) == own).map(|o| self.stock.name(o).to_owned()).collect() };
         let Some(id) = self.note(name, title, What::Renew, Again::Listed) else { return };
         if by == By::Flat { return self.queue(id, Work::Flats(refs), false); }
         let Some(t) = self.task_mut(id) else { return };
-        (t.more, t.knew, t.after) = (more, knew, after);
+        // That it's dangerous isn't said where it's asked for, so there's a question once it's known what it takes.
+        (t.more, t.after) = (more, after);
         // One that's built from a project's last state may have the same version and be another one all the same.
         if after.is_some() { t.at = At::Wait; } else { self.look_up(id, by == By::Aur); }
     }
@@ -704,7 +705,9 @@ mod tests {
         s.work(Job::All);
         assert_eq!(of(&s), "2 个软件 准备中, Gamma 等待中, Base 等待中");
         s.work(Job::Renew(vec![3]));
-        assert!(s.task(3).is_some_and(|t| t.knew && t.what == What::Renew));
+        let id = s.task(3).filter(|t| t.what == What::Renew).unwrap().id;
+        s.looked(Looked::Make(id, Ok((make("delta-bin", &[("delta-bin", Known::Unsafe(8, "y".into()))]), vec![]))));
+        assert!(matches!(&s.task(3).unwrap().at, At::Decide(d) if !d.is_calm()));
     }
     #[test]
     fn what_shows_once_it_is_built_is_asked_about() {
