@@ -75,7 +75,10 @@ fn main() {
     let wake = move || if let Ok(w) = w.lock() && let Some(w) = &*w { w.wake(); };
     let (t, k) = (to.clone(), wake.clone());
     let pics = drawing("--pictures", move |g| { t.send(app::Msg::Picture(g)).ok(); k(); });
-    // It takes longer to start than anything else that's needed.
+    let (t, k) = (to.clone(), wake.clone());
+    let own = drawing("--icon", move |g| { t.send(app::Msg::Picture(g)).ok(); k(); });
+    // They take longer to start than anything else that's needed.
+    own.prepare();
     pics.prepare();
     let file = app::begin(&path, &to, wake);
     // The very first window has to be right too.
@@ -87,7 +90,7 @@ fn main() {
     let r = bowu_ui::window::run("simi", "安装软件包", None, START, START, &family, |w| {
         *waker.lock().unwrap() = Some(w.waker());
         w.wake_after(app::LATEST.saturating_sub(began.elapsed()));
-        app::App::new(theme, pics, w.waker(), path, (from, to), file, job, began)
+        app::App::new(theme, (pics, own), w.waker(), path, (from, to), file, job, began)
     });
     // The window is gone, but pacman mustn't be left half way. What can still be stopped is.
     let job = running.lock().ok().and_then(|mut j| j.take());

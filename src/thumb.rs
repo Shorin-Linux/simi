@@ -23,7 +23,7 @@ pub fn make(mut a: impl Iterator<Item = OsString>) -> Option<()> {
     let (tx, rx) = mpsc::channel();
     let icon = icon(&file)?;
     // In a folder of its own, where it finds nothing else.
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).into_iter().chain([std::env::temp_dir()]).find_map(|d| Room::new(&d))?;
+    let dir = Room::make()?;
     let pics = crate::drawing("--icon", move |g| { tx.send(g).ok(); });
     pics.ask(Want { id: 0, file: crate::app::keep(&icon, &dir.0)?, px: size, high: size, mask: false, stop: None });
     let g = rx.recv().ok()?;
@@ -38,9 +38,11 @@ pub fn make(mut a: impl Iterator<Item = OsString>) -> Option<()> {
 }
 
 /// A folder that goes away again. It's locked for as long as we're there, which we needn't be for long: one that isn't was left behind. Process numbers wouldn't tell, as some run us where those are others.
-struct Room(PathBuf, #[allow(dead_code)] File);
+pub struct Room(pub PathBuf, #[allow(dead_code)] File);
 impl Room {
     const NAME: &str = ".simi-thumbnail-";
+    /// Where it's quickest, and otherwise wherever there's room.
+    pub fn make() -> Option<Self> { std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).into_iter().chain([std::env::temp_dir()]).find_map(|d| Self::new(&d)) }
     fn new(d: &Path) -> Option<Self> {
         // It's kept locked until it's gone, or whoever has just made it would think it's theirs.
         for p in std::fs::read_dir(d).ok()?.flatten().filter(|e| e.file_name().as_encoded_bytes().starts_with(Self::NAME.as_bytes())).map(|e| e.path()) { if let Some(_ours) = Self::lock(&p) { std::fs::remove_dir_all(p).ok(); } }

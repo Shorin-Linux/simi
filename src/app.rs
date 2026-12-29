@@ -55,7 +55,7 @@ pub enum Page {
 }
 
 pub struct App {
-    pub theme: Theme, pub icons: Icons, pics: Pictures, shown: RefCell<HashMap<(PathBuf, u32), Option<Rc<Pixels>>>>, asked: RefCell<Vec<(PathBuf, u32)>>, pub scale: Cell<f32>,
+    pub theme: Theme, pub icons: Icons, pics: Pictures, /** For the package's own icon, which a stranger made: it's drawn by one that can do nothing else, in a folder where it finds nothing else. */ own: Pictures, room: Option<crate::thumb::Room>, shown: RefCell<HashMap<(PathBuf, u32), Option<Rc<Pixels>>>>, asked: RefCell<Vec<(PathBuf, u32)>>, pub scale: Cell<f32>,
     /** Pictures that have come. */ came: usize, /** Those that can't be drawn. */ bad: HashSet<PathBuf>, began: Instant, pub waker: Waker, pub to: mpsc::Sender<Msg>, from: mpsc::Receiver<Msg>,
     pub path: PathBuf, pub file_name: String, pub file: Option<(File, install::Stamp)>,
     /** For an AppImage, instead of a page. */ pub stage: Option<Stage>, /** Where that begins in the window. */ pub origin: [f32; 2], /** To go on although the last time was cut off. */ pub left: bool,
@@ -98,13 +98,13 @@ pub const OWN: u32 = 1 << 24;
 impl Made { fn next(&self) -> u32 { self.count.set((self.count.get() + 1) % OWN); OWN + self.count.get() } }
 
 impl App {
-    pub fn new(theme: Theme, pics: Pictures, waker: Waker, path: PathBuf, (from, to): (mpsc::Receiver<Msg>, mpsc::Sender<Msg>), file: Option<(File, install::Stamp)>, job: Running, began: Instant) -> Self {
+    pub fn new(theme: Theme, (pics, own): (Pictures, Pictures), waker: Waker, path: PathBuf, (from, to): (mpsc::Receiver<Msg>, mpsc::Sender<Msg>), file: Option<(File, install::Stamp)>, job: Running, began: Instant) -> Self {
         // What was sent before there was one.
         waker.wake();
         let file_name = crate::formats::clean(&path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
         let stage = stage::is_for(&file_name, file.as_ref().map(|f| &f.0)).then(Stage::new);
         App {
-            stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, bad: HashSet::new(), began, waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
+            stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, own, room: None, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, bad: HashSet::new(), began, waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
             locals: None, sum: None, plan: None, sign: None, case: None, offer: None, old: None, hurdle: None, needs: vec![], asking: false, job, since: began, made: Made::default(), motion: None, moving: None, lines: vec![], heard: 0, came_up: (began, false), measured: None, turn: false, last: None, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, pressed: began, first: None, tree: None, mouse: None, family: String::new(),
         }
     }
@@ -128,7 +128,7 @@ impl App {
             // By its name it should have been one.
             Msg::Said(Said::Other) if self.stage.is_some() && crate::image::bare(&self.file_name) != self.file_name => self.stage_bad("文件已损坏"),
             Msg::Said(Said::Name(n)) => self.called = Some(n),
-            Msg::Said(Said::Icon(b)) => self.face = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()).and_then(|d| keep(&b, &d)),
+            Msg::Said(Said::Icon(b)) => self.set_face(&b),
             Msg::Said(Said::Whole(more)) => {
                 self.whole = true;
                 if let Some(f) = &mut self.facts && !more.is_empty() { if !f.script.is_empty() { f.script += "\n\n"; } f.script += &more; }
@@ -162,6 +162,8 @@ impl App {
         if new { self.learn(); }
         self.at = self.at.filter(|a| view::stops(self).contains(a));
     }
+
+    fn set_face(&mut self, b: &[u8]) { if self.room.is_none() { self.room = crate::thumb::Room::make(); } self.face = self.room.as_ref().and_then(|r| keep(b, &r.0)); }
 
     /// Once it's known what the file is and what's installed.
     fn go_on(&mut self) {
@@ -420,11 +422,12 @@ impl App {
         let k = (f, (size * self.scale.get()).round() as u32);
         if let Some(p) = self.shown.borrow().get(&k) { return p.clone(); }
         let mut a = self.asked.borrow_mut();
-        // They come one after the other. Whether it can be drawn at all is known after the first.
-        if a[self.came..].iter().any(|o| o.0 == k.0) { return None; }
+        // Whether it can be drawn at all is known after the first.
+        if self.is_good(&k.0) && a.iter().any(|o| o.0 == k.0 && matches!(self.shown.borrow().get(o), Some(None))) { return None; }
         self.shown.borrow_mut().insert(k.clone(), None);
         let mask = k.0.file_stem().is_some_and(|n| n.to_string_lossy().ends_with("-symbolic"));
-        self.pics.ask(Want { id: a.len() as u32, file: k.0.clone(), px: k.1, high: k.1, mask, stop: None });
+        let from = if self.face.as_ref() == Some(&k.0) { &self.own } else { &self.pics };
+        from.ask(Want { id: a.len() as u32, file: k.0.clone(), px: k.1, high: k.1, mask, stop: None });
         a.push(k);
         None
     }
@@ -446,7 +449,7 @@ impl App {
     }
 }
 // Whoever still installs the icon needs its file.
-impl Drop for App { fn drop(&mut self) { self.stage = None; if let Some(f) = &self.face { std::fs::remove_file(f).ok(); } } }
+impl Drop for App { fn drop(&mut self) { self.stage = None; } }
 
 pub fn launch(entry: &std::path::Path) { bowu_core::apps::spawn(std::process::Command::new("gio").arg("launch").arg(entry)).ok(); }
 /// The menu entry of an installed package that's most likely the program itself.
@@ -651,6 +654,27 @@ pub fn put(p: &mut Painter, i: &Rc<Pixels>, rect: [f32; 4], shown: f32) {
 mod tests {
     use super::*;
     use crate::view::tests::{app, pages};
+
+    /// A picture can name others beside it, so it's alone, and one that does no harm draws it.
+    #[test]
+    fn a_strangers_icon() {
+        let mut s = app(11.0);
+        let (to, from) = mpsc::channel();
+        let made = |ours: bool| { let t = to.clone(); Pictures::with(crate::home::tests::painter, |_| Duration::from_secs(5), move |g| { t.send((ours, g.data.len())).ok(); }) };
+        (s.pics, s.own) = (made(false), made(true));
+        s.set_face(b"<svg/>");
+        let f = s.face.clone().unwrap();
+        let d = f.parent().unwrap().to_owned();
+        assert_eq!(std::fs::read_dir(&d).unwrap().flatten().map(|e| e.path()).collect::<Vec<_>>(), [f.clone()]);
+        s.picture(f, 48.0);
+        assert_eq!(from.recv().unwrap(), (true, 4));
+        // Everything else is drawn as ever.
+        let other = tempfile::NamedTempFile::new().unwrap();
+        s.picture(other.path().to_owned(), 48.0);
+        assert_eq!(from.recv().unwrap(), (false, 4));
+        drop(s);
+        assert!(!d.exists());
+    }
 
     /// Draws it, as far as what can be pressed goes.
     fn show(s: &mut App, p: &mut Painter) {
