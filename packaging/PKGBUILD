@@ -41,7 +41,8 @@ build() {
 check() {
   cd "$pkgname"
   export CARGO_TARGET_DIR=target
-  cargo test -p simi --frozen --release
+  # Built without what only makes the program small, which takes half the time.
+  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo test -p simi --frozen --release
 }
 
 package() {
