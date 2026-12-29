@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use bowu_core::process;
 
-use super::fetch::{AUR, is_old};
+use super::fetch::{self, AUR};
 use super::gather::Fnv;
 use super::helper;
 use super::own::{Own, PACMAN};
@@ -23,10 +23,9 @@ use crate::install::Why;
 use crate::pacman::{self, Local, Trouble, Whole};
 use crate::{jail, versions, web};
 
-/// Our folder with the lists, what was found out the last time, and when it was asked for.
+/// Our folder with the lists, and what was found out the last time.
 const REPOS: &str = "repos";
 const KEPT: &str = "updates";
-const CHECKED: &str = "updates.checked";
 /// How long all repositories may take, and one project.
 const LONG: Duration = Duration::from_secs(600);
 const SHORT: Duration = Duration::from_secs(30);
@@ -69,7 +68,7 @@ pub struct Fresh {
 impl Fresh {
     pub fn is(&self, o: &Self) -> bool { (&self.repo, &self.git, &self.flat) == (&o.repo, &o.git, &o.flat) }
     /// As it was found out the last time.
-    pub fn kept(cache: &Path) -> Self { fs::read_to_string(cache.join(KEPT)).map(|s| Self::read(&s)).unwrap_or_default() }
+    pub fn kept(cache: &Path) -> Self { Fresh { missed: fetch::has_missed(cache, KEPT), ..fs::read_to_string(cache.join(KEPT)).map(|s| Self::read(&s)).unwrap_or_default() } }
     pub fn read(s: &str) -> Self {
         let mut f = Fresh::default();
         for l in s.lines() {
@@ -136,7 +135,7 @@ fn belongs(full: &str, is_app: &dyn Fn(&str) -> bool, is_there: &dyn Fn(&str) ->
 /// Whether it's time to ask again, or what's known isn't about what's installed now.
 pub fn is_due(cache: &Path, age: Duration, now: &Fresh) -> bool { is_time(cache, age) || now.stamp != stamp(cache) }
 /// Without an end to how old it may be, nobody's servers are asked.
-fn is_time(cache: &Path, age: Duration) -> bool { age < Duration::MAX && is_old(&cache.join(CHECKED), age) }
+fn is_time(cache: &Path, age: Duration) -> bool { age < Duration::MAX && fetch::is_due(cache, KEPT, age) }
 /// Finds out what's new. The servers are only asked if that was longer ago than `age`, and projects only if they're to be.
 pub fn look(cache: &Path, age: Duration, projects: bool) -> Fresh {
     let began = SystemTime::now();
@@ -155,7 +154,7 @@ pub fn look(cache: &Path, age: Duration, projects: bool) -> Fresh {
             f.flat.retain(|o| o.user != user);
             f.flat.extend(v.into_iter().map(|n| Flat { full: n.full, user, commit: n.commit, version: clean(&n.version) }));
         }
-        if !f.missed { fs::write(cache.join(CHECKED), "").ok(); }
+        fetch::note(cache, KEPT, !f.missed);
     }
     let now = stamp(cache);
     if now != f.stamp {
@@ -405,6 +404,17 @@ mod tests {
         let r = Fresh::read(&f.write());
         assert!(r.is(&f) && r.stamp == 7);
         for s in ["", "repo", "repo\ta", "x\ty\tz", "flat\t../../etc\tuser\t0\t1", "stamp\tx"] { assert!(Fresh::read(s).is(&Fresh::default()) && Fresh::read(s).stamp == 0, "{s}"); }
+    }
+    /// Another window that opens right after that says the same, and asks nobody.
+    #[test]
+    fn what_cant_be_reached_can_wait() {
+        let (d, day) = (tempfile::tempdir().unwrap(), Duration::from_secs(86400));
+        assert!(is_time(d.path(), day) && !Fresh::kept(d.path()).missed);
+        fetch::note(d.path(), KEPT, false);
+        assert!(!is_time(d.path(), day) && Fresh::kept(d.path()).missed);
+        assert!(is_time(d.path(), Duration::ZERO) && !is_time(d.path(), Duration::MAX));
+        fetch::note(d.path(), KEPT, true);
+        assert!(!is_time(d.path(), day) && !Fresh::kept(d.path()).missed);
     }
     #[test]
     fn why_it_cant_be_done() {

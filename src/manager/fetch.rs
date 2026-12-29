@@ -26,8 +26,11 @@ const ASKED: usize = 200;
 /// How long one request may take, in seconds: a list, and a question.
 const LONG: u32 = 600;
 const SHORT: u32 = 30;
-/// When the lists were last asked for, by its own time.
+/// What tells by its own time when something was last asked for, and when that last failed.
 const CHECKED: &str = "checked";
+const MISSED: &str = "missed";
+/// So long nobody is asked again after that, unless the user wants it now.
+const WAIT: Duration = Duration::from_secs(300);
 const POPULAR: &str = "popular";
 /// Which list of all names was seen last.
 const NAMES: &str = "names.tag";
@@ -41,14 +44,22 @@ pub(super) fn is_old(p: &Path, age: Duration) -> bool {
     // One from the future says nothing.
     p.metadata().and_then(|m| m.modified()).map_or(true, |t| SystemTime::now().duration_since(t).map_or(true, |a| a > age))
 }
-pub fn lists_are_old(cache: &Path, aur: Aur, age: Duration) -> bool { aur.lists().iter().enumerate().any(|(n, l)| cache.join(l).metadata().map_or(true, |m| n == 0 && m.len() == 0)) || is_old(&cache.join(format!("{}.{CHECKED}", aur.key())), age) }
+/// Whether it's time to ask for `what` again. No `age` at all stands for now, whatever came of it the last time.
+pub(super) fn is_due(cache: &Path, what: &str, age: Duration) -> bool { is_old(&cache.join(format!("{what}.{CHECKED}")), age) && (age.is_zero() || is_old(&cache.join(format!("{what}.{MISSED}")), WAIT)) }
+pub(super) fn has_missed(cache: &Path, what: &str) -> bool { cache.join(format!("{what}.{MISSED}")).exists() }
+pub(super) fn note(cache: &Path, what: &str, well: bool) {
+    std::fs::write(cache.join(format!("{what}.{}", if well { CHECKED } else { MISSED })), "").ok();
+    if well { std::fs::remove_file(cache.join(format!("{what}.{MISSED}"))).ok(); }
+}
+/// Those that aren't there at all are asked for every time.
+pub fn lists_are_old(cache: &Path, aur: Aur, age: Duration) -> bool { aur.lists().iter().enumerate().any(|(n, l)| cache.join(l).metadata().map_or(true, |m| n == 0 && m.len() == 0)) || is_due(cache, aur.key(), age) }
 
 /// Fetches the lists of the AUR again. True if something has changed.
 pub fn lists(cache: &Path, aur: Aur) -> Result<bool, Miss> {
     std::fs::create_dir_all(cache).map_err(|_| Miss::Down)?;
-    let new = match aur { Aur::Official => official(cache)?, Aur::Vaur => vaur(cache)? };
-    std::fs::write(cache.join(format!("{}.{CHECKED}", aur.key())), "").ok();
-    Ok(new)
+    let new = match aur { Aur::Official => official(cache), Aur::Vaur => vaur(cache) };
+    note(cache, aur.key(), new.is_ok());
+    new
 }
 /// A file of our own beside the one it will be, which only this process writes. It goes when it isn't wanted.
 struct Part(PathBuf);
@@ -212,6 +223,15 @@ mod tests {
         assert!(lists_are_old(d.path(), Aur::Vaur, day));
         std::fs::write(d.path().join("vaur.checked"), "").unwrap();
         assert!(!lists_are_old(d.path(), Aur::Vaur, day) && lists_are_old(d.path(), Aur::Official, day));
+        // Once that failed it isn't tried with every window, but whenever the user wants it.
+        std::fs::File::options().write(true).open(d.path().join("vaur.checked")).unwrap().set_modified(SystemTime::now() - 2 * day).unwrap();
+        assert!(lists_are_old(d.path(), Aur::Vaur, day));
+        note(d.path(), "vaur", false);
+        assert!(!lists_are_old(d.path(), Aur::Vaur, day) && lists_are_old(d.path(), Aur::Vaur, Duration::ZERO) && has_missed(d.path(), "vaur"));
+        std::fs::File::options().write(true).open(d.path().join("vaur.missed")).unwrap().set_modified(SystemTime::now() - 2 * WAIT).unwrap();
+        assert!(lists_are_old(d.path(), Aur::Vaur, day));
+        note(d.path(), "vaur", true);
+        assert!(!lists_are_old(d.path(), Aur::Vaur, day) && !has_missed(d.path(), "vaur"));
         // A clock that was wrong doesn't keep them for ever.
         std::fs::File::options().write(true).open(d.path().join("vaur.checked")).unwrap().set_modified(SystemTime::now() + day).unwrap();
         assert!(lists_are_old(d.path(), Aur::Vaur, day));
