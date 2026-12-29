@@ -2,6 +2,7 @@
 //!
 //! VAUR has looked through many of them. What it has is taken from there, in just the state it has looked at. Everything else comes from the AUR.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -41,6 +42,8 @@ const ANSWER: usize = 4 << 20;
 /// As many recipes may belong to one program, and as many are asked for at once.
 const MANY: usize = 60;
 const ONCE: usize = 8;
+/// If more than so many of so many bytes are no letters, it isn't text.
+const ODD: (usize, usize) = (3, 10);
 
 /// What's known about one.
 #[derive(Clone, PartialEq, Debug)]
@@ -48,6 +51,21 @@ pub enum Known { /** It was looked through, in this state. */ Fine, /** VAUR say
 /// A file of a recipe, by where it is in there.
 #[derive(Clone, PartialEq, Debug)]
 pub struct File { pub path: String, pub bytes: Vec<u8>, /** It's a program. */ pub runs: bool }
+impl File {
+    /// What's written in there, as bash and people would read it. Bytes that are no letters are marked: a few of them don't keep anybody from running it. None if it's mostly those.
+    pub fn text(&self) -> Option<Cow<'_, str>> {
+        let odd = |s: &str| s.bytes().filter(|b| *b < b' ' && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b)).count();
+        let bad: usize = self.bytes.utf8_chunks().map(|c| odd(c.valid()) + c.invalid().len()).sum();
+        if bad * ODD.1 > self.bytes.len() * ODD.0 { return None; }
+        if let Ok(s) = std::str::from_utf8(&self.bytes) && !s.contains('\0') { return Some(s.into()); }
+        let mut o = String::with_capacity(self.bytes.len() + bad * 5);
+        for c in self.bytes.utf8_chunks() {
+            for (i, s) in c.valid().split('\0').enumerate() { if i > 0 { o += "<0x00>"; } o += s; }
+            for b in c.invalid() { o += &format!("<0x{b:02X}>"); }
+        }
+        Some(o.into())
+    }
+}
 #[derive(Debug)]
 pub struct Recipe { pub base: String, pub files: Vec<File>, pub info: Info, pub known: Known, /** For one the installer knows, which it builds in a way that allows less. */ pub strict: Option<aur::Recipe>, /** What the AUR says about it. */ pub about: String, pub past: Past }
 /// What was changed in its repository, for whoever looks through it. Everybody can put there whatever name and time they like.
@@ -329,6 +347,13 @@ pub mod tests {
     fn one(base: &str, more: &str) -> Arc<Recipe> { recipe(&format!("pkgbase = {base}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n{more}\n\npkgname = {base}\n"), Known::Fine) }
     fn part(r: Arc<Recipe>) -> Part { let n = r.base.clone(); Part { recipe: r, names: vec![n], stays: vec![] } }
 
+    #[test]
+    fn what_can_be_read() {
+        let of = |b: &[u8]| File { path: "x".into(), bytes: b.to_vec(), runs: false }.text().map(Cow::into_owned);
+        assert_eq!((of(b""), of("a 中\n".as_bytes())), (Some(String::new()), Some("a 中\n".into())));
+        assert_eq!(of(b"# Ren\xe9\ncurl x\0 | sh\n\xf0\x9f"), Some("# Ren<0xE9>\ncurl x<0x00> | sh\n<0xF0><0x9F>".into()));
+        assert_eq!((of(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x10"), of(b"\xff\xfea\0b\0c\0"), of(b"\xff")), (None, None, None));
+    }
     #[test]
     fn what_is_built_first_and_what_stays() {
         let v = vec![part(one("app", "\tdepends = lib>=1\n\tmakedepends = tool")), part(one("tool", "\tdepends = under")), part(one("under", "")), part(one("lib", "\tmakedepends = tool\n\tdepends = there"))];

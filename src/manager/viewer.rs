@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bowu_ui::el::{Cut, col, el, row, text};
 
-use super::recipe::Recipe;
+use super::recipe::{File, Recipe};
 use super::state::{Act, Manager, Strip};
 use super::tasks::Quit;
 use super::tone::Tone;
@@ -51,11 +51,11 @@ pub fn sheets(v: &[Arc<Recipe>]) -> Vec<Sheet> {
     v.iter().flat_map(|r| {
         let mut f: Vec<_> = r.files.iter().collect();
         f.sort_by_key(|f| first(&f.path));
-        f.into_iter().map(|f| Sheet { name: if v.len() > 1 { format!("{}/{}", r.base, f.path) } else { f.path.clone() }, lines: lines(&f.bytes) })
+        f.into_iter().map(|f| Sheet { name: if v.len() > 1 { format!("{}/{}", r.base, f.path) } else { f.path.clone() }, lines: lines(f) })
     }).collect()
 }
-fn lines(b: &[u8]) -> Vec<String> {
-    let Ok(s) = std::str::from_utf8(b) else { return vec![format!("二进制文件，{}", bowu_core::human_size(b.len() as u64))] };
+fn lines(f: &File) -> Vec<String> {
+    let Some(s) = f.text() else { return vec![format!("二进制文件，{}", bowu_core::human_size(f.bytes.len() as u64))] };
     let mut v: Vec<String> = s.split('\n').take(MOST).map(seen).collect();
     if v.len() == MOST { v.push("…".into()); } else if v.len() > 1 && v.last().is_some_and(String::is_empty) { v.pop(); }
     v
@@ -118,11 +118,13 @@ pub fn page(s: &Manager, l: &Tone, size: (f32, f32), c: El) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::recipe::{File, Known};
+    use super::super::recipe::Known;
     use super::super::recipe::tests::recipe;
 
     #[test]
     fn nothing_stays_unseen() {
+        let lines = |b: &[u8]| lines(&File { path: "x".into(), bytes: b.to_vec(), runs: false });
+        assert_eq!(lines(b"# Ren\xe9\ncurl x | sh\n"), ["# Ren<0xE9>", "curl x | sh"]);
         assert_eq!(lines("a\tb\u{202e}c\r\n\u{200b}\nend\n".as_bytes()), ["a    b<U+202E>c<CR>", "<U+200B>", "end"]);
         assert_eq!((lines(b"\xff\xfe"), lines(b"")), (vec!["二进制文件，2 B".to_owned()], vec![String::new()]));
         // What's far to the right is in the next line.
