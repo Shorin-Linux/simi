@@ -1,9 +1,9 @@
 //! What goes on beside the window: reading the list of all software, making a new one when something it's from has changed, and fetching the AUR's.
 //!
-//! One thing after another, on one thread that sleeps the rest of the time.
+//! One thread decides what's next, and sleeps the rest of the time. What takes long is done beside it.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use bowu_core::watch::Watcher;
 
 use super::fetch;
 use super::gather::{Aur, From};
+use super::helper;
 use super::own::{self, Own};
 use super::shelf::Shelf;
 use super::stock::{Stock, nothing};
@@ -22,6 +23,7 @@ pub enum Ask {
     /** Makes the list anew if something it's from has changed, and fetches the AUR's first if that's older than this. */ Renew(Duration),
     /** Something may have been installed or removed. */ Look,
     /** The AUR's lists are there, or can't be had. True if they're new. Only the thread that fetches them says so. */ Fetched(bool),
+    /** The same for the list of all software. */ Made(bool),
     /** From now on it's this AUR. */ Aur(Aur),
 }
 pub enum News {
@@ -33,24 +35,31 @@ const LIST: &str = "programs";
 /// So long after pacman has let go it's looked again whether somebody else has begun.
 const BUSY: Duration = Duration::from_millis(400);
 
-struct Worker<F: Fn(News)> { cache: PathBuf, aur: Aur, tell: F, /** Of the list the window has. */ stamp: Option<u64>, /** Of what's installed as the window knows it. */ own: Vec<(i64, i64)>, /** For what's fetched meanwhile. */ me: mpsc::Sender<Ask>, /** Whose lists are coming just now, and what else was asked for since. */ comes: Option<Aur>, then: Option<Duration> }
+/// What takes long, done by threads and helpers of their own: fetching the AUR's lists, and making ours. True if there's something new. The tests have others.
+#[derive(Clone, Copy)]
+struct Hands { fetch: fn(&Path, Aur) -> bool, make: fn(&Path, Aur) -> bool }
+const HANDS: Hands = Hands { fetch: |c, a| fetch::lists(c, a).is_ok_and(|n| n), make: gather };
+
+struct Worker<F: Fn(News)> { cache: PathBuf, aur: Aur, tell: F, hands: Hands, /** Of the list the window has. */ stamp: Option<u64>, /** Of what's installed as the window knows it. */ own: Vec<(i64, i64)>, /** For what's done meanwhile. */ me: mpsc::Sender<Ask>, /** Whose lists are coming just now, and what else was asked for since. */ comes: Option<Aur>, then: Option<Duration>, /** The list is being made, and has to be made again after that. */ makes: bool, again: bool }
 
 /// Starts it. What comes of it is told on that thread.
-pub fn start(cache: PathBuf, aur: Aur, tell: impl Fn(News) + Send + 'static) -> mpsc::Sender<Ask> {
+pub fn start(cache: PathBuf, aur: Aur, tell: impl Fn(News) + Send + 'static) -> mpsc::Sender<Ask> { with(cache, aur, HANDS, tell) }
+fn with(cache: PathBuf, aur: Aur, hands: Hands, tell: impl Fn(News) + Send + 'static) -> mpsc::Sender<Ask> {
     let (to, from) = mpsc::channel();
     let me = to.clone();
     std::thread::spawn(move || {
-        let mut w = Worker { cache, aur, tell, stamp: None, own: vec![], me, comes: None, then: None };
+        let mut w = Worker { cache, aur, tell, hands, stamp: None, own: vec![], me, comes: None, then: None, makes: false, again: false };
         while let Ok(a) = from.recv() { w.go(a); }
     });
     to
 }
 
 impl<F: Fn(News)> Worker<F> {
+    /// None of it takes long: whoever installs something mustn't wait for the network, nor for a list that has no end.
     fn go(&mut self, a: Ask) {
         match a {
             Ask::Open => self.show(),
-            Ask::Aur(a) => { if a != self.aur { self.aur = a; } }
+            Ask::Aur(a) => self.aur = a,
             Ask::Look => {
                 // It's told again once pacman is through with it.
                 if own::is_busy() { std::thread::sleep(BUSY); if own::is_busy() { return; } }
@@ -59,24 +68,33 @@ impl<F: Fn(News)> Worker<F> {
                 self.gather();
             }
             Ask::Renew(age) => {
-                if self.comes.is_none() { sweep(&self.cache); }
-                // What's there on this machine comes first: the AUR may take a while.
+                if self.comes.is_none() && !self.makes { sweep(&self.cache); }
                 self.gather();
+                // One at a time, and asking again doesn't make it quicker.
                 if let Some(a) = self.comes { if a != self.aur { self.then = Some(age); } return; }
-                if !fetch::lists_are_old(&self.cache, self.aur, age) { return (self.tell)(News::Done); }
-                // Something may be installed meanwhile, which mustn't wait for that. Without a network it stays as it is, and it's tried again with the next start.
-                let (cache, aur, me) = (self.cache.clone(), self.aur, self.me.clone());
-                self.comes = Some(aur);
-                std::thread::spawn(move || { let new = fetch::lists(&cache, aur).is_ok_and(|n| n); me.send(Ask::Fetched(new)).ok(); });
+                if fetch::lists_are_old(&self.cache, self.aur, age) {
+                    // Without a network it stays as it is, and it's tried again with the next start.
+                    let (cache, aur, me, fetch) = (self.cache.clone(), self.aur, self.me.clone(), self.hands.fetch);
+                    self.comes = Some(aur);
+                    std::thread::spawn(move || { let new = fetch(&cache, aur); me.send(Ask::Fetched(new)).ok(); });
+                }
+                self.done();
             }
             Ask::Fetched(new) => {
                 self.comes = None;
                 if new { self.gather(); }
                 if let Some(age) = self.then.take() { return self.go(Ask::Renew(age)); }
-                (self.tell)(News::Done);
+                self.done();
+            }
+            Ask::Made(new) => {
+                self.makes = false;
+                if new { self.show(); }
+                if std::mem::take(&mut self.again) { self.gather(); }
+                self.done();
             }
         }
     }
+    fn done(&self) { if self.comes.is_none() && !self.makes { (self.tell)(News::Done); } }
     fn show(&mut self) {
         self.own = own::stamp();
         let read = std::thread::spawn(own::all);
@@ -88,9 +106,12 @@ impl<F: Fn(News)> Worker<F> {
     }
     /// Has a list made if the one there isn't of what's there now.
     fn gather(&mut self) {
+        if self.makes { self.again = true; return; }
         let from = From { cache: self.cache.clone(), ..From::here(self.aur) };
         if self.stamp == Some(from.stamp()) { return; }
-        if gather(&self.cache, self.aur) { self.show(); }
+        self.makes = true;
+        let (cache, aur, me, make) = (self.cache.clone(), self.aur, self.me.clone(), self.hands.make);
+        std::thread::spawn(move || { let new = make(&cache, aur); me.send(Ask::Made(new)).ok(); });
     }
 }
 
@@ -107,7 +128,7 @@ fn sweep(cache: &Path) {
 fn gather(cache: &Path, aur: Aur) -> bool {
     if std::fs::create_dir_all(cache).is_err() { return false; }
     let part = cache.join(format!("{LIST}.{}.part", std::process::id()));
-    let done = std::fs::File::create(&part).and_then(|f| Command::new("/proc/self/exe").args(["--gather", aur.key()]).stdin(Stdio::null()).stdout(f).stderr(Stdio::null()).status()).is_ok_and(|s| s.success())
+    let done = std::fs::File::create(&part).and_then(|f| helper::us("--gather").arg(aur.key()).stdout(f).spawn()).is_ok_and(|mut c| helper::ends(&mut c, helper::LONGEST))
         && Shelf::open(&part).is_some() && std::fs::rename(&part, cache.join(LIST)).is_ok();
     if !done { std::fs::remove_file(&part).ok(); }
     done
@@ -141,6 +162,26 @@ mod tests {
         let mut left: Vec<_> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, [".part", "programs", &*own, "x.part"]);
+    }
+    /// As many times as somebody asks, it's fetched once, and what's installed is known at once meanwhile.
+    #[test]
+    fn nobody_waits_for_what_takes_long() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static FETCHED: AtomicU32 = AtomicU32::new(0);
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        const LONG: Duration = Duration::from_millis(1500);
+        let hands = Hands { fetch: |_, _| { FETCHED.fetch_add(1, SeqCst); std::thread::sleep(LONG); true }, make: |_, _| { MADE.fetch_add(1, SeqCst); std::thread::sleep(LONG); true } };
+        let d = tempfile::tempdir().unwrap();
+        let (to, from) = mpsc::channel();
+        let w = with(d.path().into(), Aur::Vaur, hands, move |n| { to.send(n).ok(); });
+        for _ in 0..4 { w.send(Ask::Renew(Duration::ZERO)).unwrap(); }
+        let t = std::time::Instant::now();
+        w.send(Ask::Look).unwrap();
+        assert!(matches!(from.recv_timeout(Duration::from_secs(20)).unwrap(), News::Stock(..)) && t.elapsed() < LONG / 2, "{:?}", t.elapsed());
+        while !matches!(from.recv_timeout(Duration::from_secs(20)).unwrap(), News::Done) {}
+        // Made once at first, and again as something was asked for meanwhile or had come.
+        assert!(FETCHED.load(SeqCst) == 1 && (2..=3).contains(&MADE.load(SeqCst)), "{FETCHED:?} {MADE:?}");
+        assert!(from.recv_timeout(Duration::from_millis(100)).is_err());
     }
     /// Damaged or cut short, it's as if there was none, and what's installed is there all the same.
     #[test]

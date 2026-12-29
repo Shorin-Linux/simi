@@ -66,10 +66,10 @@ pub struct Manager {
 }
 
 impl Manager {
-    pub fn new(theme: Theme, prefs: Prefs, helper: Pictures, waker: Waker, (to, from): (mpsc::Sender<Msg>, mpsc::Receiver<Msg>), work: Option<mpsc::Sender<Ask>>, cache: PathBuf, began: std::time::Instant) -> Self {
+    pub fn new(theme: Theme, prefs: Prefs, helpers: (Pictures, Pictures), waker: Waker, (to, from): (mpsc::Sender<Msg>, mpsc::Receiver<Msg>), work: Option<mpsc::Sender<Ask>>, cache: PathBuf, began: std::time::Instant) -> Self {
         let ui = super::input::Ui::new(&prefs, began);
         Manager {
-            tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helper), theme, prefs, stock: Stock::new(nothing(), vec![]), blank: true, bare: true, busy: true, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false,
+            tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helpers), theme, prefs, stock: Stock::new(nothing(), vec![]), blank: true, bare: true, busy: true, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false,
             at: None, picked: HashMap::new(), chosen: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, ui, jobs: vec![], cache, to, from, waker, work, menus: Cell::new(0),
         }
     }
@@ -257,7 +257,7 @@ impl Manager {
     pub fn run(&mut self, c: Cmd, w: &mut Window) {
         match c {
             Cmd::File => self.pick_file(),
-            Cmd::Refresh => { self.go(Tab::Up); self.busy = true; self.ask(Ask::Renew(Duration::ZERO)); }
+            Cmd::Refresh => { self.go(Tab::Up); if !std::mem::replace(&mut self.busy, true) { self.ask(Ask::Renew(Duration::ZERO)); } }
             Cmd::View(v) => self.view(v),
             Cmd::Side => { self.prefs.side ^= true; self.ui.nav.go(self.prefs.side as u8 as f32); self.prefs.save(); }
             Cmd::Sort(s) => { *self.prefs.sort_mut(self.tab) = (s, matches!(s, Sort::Size | Sort::Time)); self.sorted(); }

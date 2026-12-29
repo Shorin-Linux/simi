@@ -29,8 +29,8 @@ type Key = (PathBuf, u32);
 struct Kept { /** None if it can't be drawn. */ pixels: Option<Rc<Pixels>>, seen: Cell<u32> }
 
 pub struct Pics {
-    icons: Icons, helper: Pictures, pub scale: Cell<f32>, frame: Cell<u32>, next: Cell<u32>,
-    kept: RefCell<HashMap<Key, Kept>>, /** On its way: which frame wanted it last, and what calls it off. */ asked: RefCell<HashMap<u32, (Key, u32, Arc<AtomicBool>)>>,
+    icons: Icons, /** Draws what comes from anybody. */ helper: Pictures, /** And what's installed, if that couldn't. */ looser: Pictures, pub scale: Cell<f32>, frame: Cell<u32>, next: Cell<u32>,
+    kept: RefCell<HashMap<Key, Kept>>, /** On its way: which frame wanted it last, what calls it off, and whether the other may try as well. */ asked: RefCell<HashMap<u32, (Key, u32, Arc<AtomicBool>, bool)>>,
     signs: RefCell<HashMap<(Sign, u32, u32), Rc<Pixels>>>, /** Where the icon of each is, for so many pixels. */ places: RefCell<HashMap<(u32, u32), Option<PathBuf>>>,
 }
 
@@ -38,7 +38,7 @@ pub struct Pics {
 pub enum Icon { Here(Rc<Pixels>), Coming, None }
 
 impl Pics {
-    pub fn new(theme: &str, helper: Pictures) -> Self { Pics { icons: Icons::new(theme), helper, scale: Cell::new(1.0), frame: Cell::new(0), next: Cell::new(0), kept: RefCell::default(), asked: RefCell::default(), signs: RefCell::default(), places: RefCell::default() } }
+    pub fn new(theme: &str, (helper, looser): (Pictures, Pictures)) -> Self { Pics { icons: Icons::new(theme), helper, looser, scale: Cell::new(1.0), frame: Cell::new(0), next: Cell::new(0), kept: RefCell::default(), asked: RefCell::default(), signs: RefCell::default(), places: RefCell::default() } }
     /// Another icon theme.
     pub fn turn(&mut self, theme: &str) { self.icons = Icons::new(theme); self.forget(); }
     /// Something else is there under the same numbers.
@@ -52,14 +52,14 @@ impl Pics {
     }
 
     /// A file's picture, for a place `size` points wide.
-    pub fn file(&self, f: &Path, size: f32) -> Icon {
+    fn file(&self, f: &Path, size: f32, installed: bool) -> Icon {
         let k = (f.to_owned(), self.px(size));
         if let Some(p) = self.kept.borrow().get(&k) { p.seen.set(self.frame.get()); return p.pixels.clone().map_or(Icon::None, Icon::Here); }
         let mut a = self.asked.borrow_mut();
         if let Some(o) = a.values_mut().find(|o| o.0 == k) { o.1 = self.frame.get(); return Icon::Coming; }
         let (id, stop) = (self.id(), Arc::new(AtomicBool::new(false)));
-        self.helper.ask(Want { id, file: k.0.clone(), px: k.1, high: k.1, mask: false, stop: Some(stop.clone()) });
-        a.insert(id, (k, self.frame.get(), stop));
+        self.helper.ask(want(id, &k, &stop));
+        a.insert(id, (k, self.frame.get(), stop, installed));
         Icon::Coming
     }
     /// The icon of a package. What's installed looks as it does in the menu, and everything else as its own source has it.
@@ -73,7 +73,7 @@ impl Pics {
             v.insert((i, px), p.clone());
             p
         });
-        place.map_or(Icon::None, |f| self.file(&f, size))
+        place.map_or(Icon::None, |f| self.file(&f, size, s.has(i).is_some()))
     }
     fn look(&self, s: &Stock, i: u32, size: f32, px: u32) -> Option<PathBuf> {
         let (own, spare) = (s.icon(i), s.spare_icon(i));
@@ -92,7 +92,13 @@ impl Pics {
 
     pub fn take(&self, g: Got) {
         // Nobody waits for one that was called off.
-        let Some((k, seen, _)) = self.asked.borrow_mut().remove(&g.id) else { return };
+        let Some((k, seen, stop, more)) = self.asked.borrow_mut().remove(&g.id) else { return };
+        if g.data.is_empty() && more {
+            let id = self.id();
+            self.looser.ask(want(id, &k, &stop));
+            self.asked.borrow_mut().insert(id, (k, seen, stop, false));
+            return;
+        }
         let pixels = (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), apart: None }));
         self.kept.borrow_mut().insert(k, Kept { pixels, seen: Cell::new(seen) });
     }
@@ -117,6 +123,7 @@ impl Pics {
     }
 }
 
+fn want(id: u32, k: &Key, stop: &Arc<AtomicBool>) -> Want { Want { id, file: k.0.clone(), px: k.1, high: k.1, mask: false, stop: Some(stop.clone()) } }
 /// Our own icon for a common program from the AUR, which nobody else has one for while it isn't installed.
 fn ours(s: &Stock, i: u32) -> Option<PathBuf> {
     let all = std::iter::once(i).chain(s.same(i));
@@ -150,29 +157,45 @@ mod tests {
     fn the_common_ones_have_a_face() {
         let shelf = crate::manager::shelf::Shelf::open(Path::new(&std::env::var("SIMI_LIST").unwrap())).unwrap();
         let s = Stock::new(shelf, vec![]);
-        let p = Pics::new(&std::env::var("SIMI_ICONS").unwrap_or_default(), Pictures::with(crate::home::tests::painter, |_| std::time::Duration::from_secs(5), |_| ()));
+        let p = Pics::new(&std::env::var("SIMI_ICONS").unwrap_or_default(), helpers());
         for r in crate::manager::front::all() {
             let i = r.from.iter().find_map(|f| { let n = f[0].strip_prefix(crate::manager::front::FLAT); s.find(n.is_some(), n.unwrap_or(&f[0])) });
             println!("{:20} {}", r.title, i.map_or("nowhere".into(), |i| format!("{} {:?}", s.name(i), p.look(&s, i, 40.0, 80))));
         }
     }
+    fn helpers() -> (Pictures, Pictures) { let one = || Pictures::with(crate::home::tests::painter, |_| std::time::Duration::from_secs(5), |_| ()); (one(), one()) }
+    /// One that isn't installed is only ever drawn by the strict helper. One that ends it costs itself and no other.
+    #[test]
+    fn who_draws_what() {
+        let d = tempfile::tempdir().unwrap();
+        let (to, from) = std::sync::mpsc::channel();
+        let sort = |n: &'static str| { let to = to.clone(); Pictures::with(move || { let mut c = std::process::Command::new("bash");
+            // Of 1 by 1 dots from the strict one and 2 by 1 from the looser. Some kill it, and some it can't read.
+            c.args(["-c", r#"while read -r _ _ _ f; do case "$(printf "$(sed 's/../\\x&/g' <<< "$f")")" in *deadly*) kill -ABRT $$;; *odd*) [ $0 = strict ] && head -c 20 /dev/zero && continue;; esac; if [ $0 = strict ]; then printf '\1\0\0\0\1\0\0\0\4\0\0\0\1\0\0\0\1\0\0\0abc\377'; else printf '\2\0\0\0\1\0\0\0\10\0\0\0\1\0\0\0\1\0\0\0abc\377abc\377'; fi; done"#, n]).stderr(std::process::Stdio::null()); c }, |_| std::time::Duration::from_secs(5), move |g| { to.send(g).ok(); }) };
+        let p = Pics::new("none", (sort("strict"), sort("loose")));
+        p.begin();
+        let all = [("a", false), ("deadly", false), ("odd", false), ("b", true), ("odd2", true), ("deadly2", true), ("c", false)];
+        for (n, i) in all { p.file(&d.path().join(n), 10.0, i); }
+        while p.is_waiting() { p.take(from.recv_timeout(std::time::Duration::from_secs(10)).unwrap()); }
+        assert_eq!(all.map(|(n, i)| match p.file(&d.path().join(n), 10.0, i) { Icon::Here(x) => x.w, Icon::None => 0, Icon::Coming => 9 }), [1, 0, 0, 1, 2, 0, 1]);
+    }
     #[test]
     fn only_so_many_are_kept() {
-        let p = Pics::new("none", Pictures::with(crate::home::tests::painter, |_| std::time::Duration::from_secs(5), |_| ()));
+        let p = Pics::new("none", helpers());
         let come = |n: u32| { let id = p.asked.borrow().iter().find(|a| a.1.0.0.ends_with(format!("{n}.png"))).map(|a| *a.0); if let Some(id) = id { p.take(Got { id, w: 512, h: 512, mask: false, full: (0, 0), data: vec![1; 1 << 20] }); } };
         // As if somebody scrolled past a hundred, three in sight at a time.
         for n in 0..100u32 {
             p.begin();
-            for i in n..n + 3 { if n == 0 || i == n + 2 { assert!(matches!(p.file(Path::new(&format!("/x/{i}.png")), 64.0), Icon::Coming)); come(i); } p.file(Path::new(&format!("/x/{i}.png")), 64.0); }
+            for i in n..n + 3 { if n == 0 || i == n + 2 { assert!(matches!(p.file(Path::new(&format!("/x/{i}.png")), 64.0, false), Icon::Coming)); come(i); } p.file(Path::new(&format!("/x/{i}.png")), 64.0, false); }
             p.end();
             assert!(p.kept.borrow().len() <= 3 + (KEPT >> 20), "{}", p.kept.borrow().len());
-            assert!((n..n + 3).all(|i| matches!(p.file(Path::new(&format!("/x/{i}.png")), 64.0), Icon::Here(_))));
+            assert!((n..n + 3).all(|i| matches!(p.file(Path::new(&format!("/x/{i}.png")), 64.0, false), Icon::Here(_))));
         }
         p.trim(0);
         assert_eq!(p.kept.borrow().len(), 3);
         // One that's scrolled past before it came isn't waited for, and may be asked for again.
         p.begin();
-        p.file(Path::new("/x/far.png"), 64.0);
+        p.file(Path::new("/x/far.png"), 64.0, false);
         let (id, stop) = p.asked.borrow().iter().map(|a| (*a.0, a.1.2.clone())).next().unwrap();
         p.end();
         assert!(p.is_waiting() && !stop.load(Relaxed));
@@ -180,6 +203,6 @@ mod tests {
         p.end();
         assert!(!p.is_waiting() && stop.load(Relaxed));
         p.take(Got { id, w: 1, h: 1, mask: false, full: (0, 0), data: vec![] });
-        assert!(matches!(p.file(Path::new("/x/far.png"), 64.0), Icon::Coming));
+        assert!(matches!(p.file(Path::new("/x/far.png"), 64.0, false), Icon::Coming));
     }
 }

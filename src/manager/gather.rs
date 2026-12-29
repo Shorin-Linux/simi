@@ -27,7 +27,7 @@ pub const NEEDS: usize = 14;
 /// As many reasons as are given for what isn't safe.
 const REASONS: usize = 8;
 /// No list has more in it than that, unpacked, nor more packages.
-pub const UNPACKED: u64 = 512 << 20;
+pub const UNPACKED: u64 = if cfg!(test) { 8 << 20 } else { 512 << 20 };
 const MANY: usize = 1 << 20;
 /// The stamp of what was made from nothing.
 pub const NEVER: u64 = 0;

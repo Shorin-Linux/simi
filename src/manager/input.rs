@@ -501,7 +501,7 @@ mod tests {
 
     fn manager(v: View) -> Manager {
         let prefs = Prefs { view: v, ..Default::default() };
-        let mut s = Manager::new(crate::view::tests::theme(11.0), prefs, crate::drawing("--pictures", |_| {}), bowu_ui::window::Waker::idle(), mpsc::channel(), None, "/not/there".into(), Instant::now());
+        let mut s = Manager::new(crate::view::tests::theme(11.0), prefs, (crate::drawing("--icon", |_| {}), crate::drawing("--pictures", |_| {})), bowu_ui::window::Waker::idle(), mpsc::channel(), None, "/not/there".into(), Instant::now());
         s.take(Msg::News(News::Stock(Box::new(stock()), true)));
         s.settle();
         s

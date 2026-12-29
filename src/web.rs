@@ -13,6 +13,13 @@ fn curl(safe: bool) -> Command {
     c.args(["-q", "-gfsSL", "--max-redirs", "8", "--connect-timeout", "8", "--proto", if safe { "=https" } else { "=http,https" }, "--proto-redir", if safe { "=https" } else { "=http,https" }]).stdin(Stdio::null());
     c
 }
+/// Whatever comes out of it, no file gets larger than `most`. What's sent packed may be small and still have no end.
+fn bounded(c: &mut Command, most: usize) -> &mut Command {
+    use std::os::unix::process::CommandExt;
+    let most = libc::rlimit { rlim_cur: most as u64, rlim_max: most as u64 };
+    // SAFETY: only system calls. It's told that it can't write any more, and isn't killed for trying.
+    unsafe { c.pre_exec(move || { libc::signal(libc::SIGXFSZ, libc::SIG_IGN); if libc::setrlimit(libc::RLIMIT_FSIZE, &most) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) } }) }
+}
 /// A small file, in at most `seconds`.
 pub fn get(url: &str, most: usize, seconds: u32) -> Result<Vec<u8>, Miss> {
     let mut c = curl(true);
@@ -28,6 +35,7 @@ pub fn list(url: &str, to: &Path, most: usize, seconds: u32, seen: Option<&Path>
     bowu_core::process::die_with_us(&mut c);
     if let Some(s) = seen { c.arg("--etag-compare").arg(s); }
     if let Some(t) = tag { c.arg("--etag-save").arg(t); }
+    bounded(&mut c, most);
     c.args(["--compressed", "-A", "simi", "--max-time", &seconds.to_string(), "--max-filesize", &most.to_string(), "-w", "%{stderr}%{http_code}", "-o"]).arg(to).args(["--url", url]);
     let o = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|_| Miss::Down)?;
     if o.status.success() { Ok(()) } else { Err(missed(&String::from_utf8_lossy(&o.stderr))) }
@@ -38,6 +46,7 @@ pub fn several(all: &[(String, std::path::PathBuf)], most: usize, seconds: u32) 
     bowu_core::process::die_with_us(&mut c);
     c.args(["--compressed", "-A", "simi", "--parallel", "--parallel-max", "5", "--fail-early", "--max-time", &seconds.to_string(), "--max-filesize", &most.to_string(), "-w", "%{stderr}%{http_code}"]);
     for (url, to) in all { c.arg("-o").arg(to).args(["--url", url]); }
+    bounded(&mut c, most);
     let o = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|_| Miss::Down)?;
     if o.status.success() { Ok(()) } else { Err(missed(&String::from_utf8_lossy(&o.stderr))) }
 }
@@ -149,6 +158,12 @@ fn word(s: &mut &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn no_file_gets_larger() {
+        let d = tempfile::tempdir().unwrap();
+        let of = |n: u32| { let f = d.path().join("f"); let ok = bounded(Command::new("sh").args(["-c", &format!("head -c {n} /dev/zero > \"$0\"")]).arg(&f).stderr(Stdio::null()), 4096).status().unwrap().success(); (ok, f.metadata().unwrap().len()) };
+        assert_eq!((of(4096), of(100_000)), ((true, 4096), (false, 4096)));
+    }
     #[test]
     fn reads_json() {
         let j = Json::read(r#" {"a":[1,-2.5e1,null,true],"b":"x\"\u4e2d\ud83d\ude00\/","c":{},"d":[]} "#).unwrap();

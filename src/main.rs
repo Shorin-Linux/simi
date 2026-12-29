@@ -61,6 +61,7 @@ fn main() {
         Some("--read") => return read::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
         Some("--list") => return read::serve_list(),
         Some("--gather") => return manager::gather::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
+        Some("--sift") => return manager::fetch::sift(),
         Some("--choose") => return manager::choose::serve(),
         Some("--pictures") => return pictures::serve(true),
         // One that can't even start programs, which only the rarest pictures take.
