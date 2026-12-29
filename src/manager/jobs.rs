@@ -1,6 +1,6 @@
 //! What's done to the system: pacman's jobs one after the other, and flatpak's beside them. Each of the two has a thread for as long as there's something to do. They don't need the window, so what was begun is also finished once that's closed.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -8,13 +8,13 @@ use std::time::Duration;
 use super::file::Program;
 use super::build;
 use super::left;
-use super::recipe::Make;
+use super::recipe::{Make, needs};
 use crate::check::{self, Item, Lock};
 use crate::aur::{self, Before, Built, Room, Step};
 use crate::find;
 use crate::flat;
 use crate::home::{self, New};
-use crate::install::{self, Doing, End, Log, Put, R, Root, Sent, Shown, Stop, Way, Why};
+use crate::install::{self, Builds, Doing, End, Log, Put, R, Root, Sent, Shown, Stop, Way, Why};
 use crate::pacman::{self, Stays, Trouble};
 
 /// How often it's looked whether somebody else is done.
@@ -189,11 +189,14 @@ const SOURCES: f32 = 0.7;
 /// Builds what the user has decided about, and installs it. What was only needed for building goes once nothing is left to do.
 fn made(root: &mut Root, m: &Make, gone: &[Item], w: &Way) -> R<bool> {
     let Way { stop, log, tell } = *w;
+    let _on = Builds::new();
     let mut built = m.built.lock().unwrap();
     let mut at = NEEDS.0;
     if built.len() < m.parts.len() || !m.keep.is_empty() {
         let l = pacman::locals();
-        let near: Vec<String> = m.near.iter().filter(|t| !l.iter().any(|l| l.name == t.rsplit('/').next().unwrap_or(""))).cloned().collect();
+        // Another window may have removed its tools since this was looked up.
+        let near: BTreeSet<String> = m.near.iter().cloned().chain(pacman::serve(&needs(&m.parts, &l))?.0).filter(|t| !l.iter().any(|l| l.name == t.rsplit('/').next().unwrap_or(""))).collect();
+        let near: Vec<String> = near.into_iter().collect();
         if !near.is_empty() {
             let p = pacman::plan(&near, &l)?;
             agreed(&p, &names(&near), &[], &l)?;
@@ -278,6 +281,41 @@ mod tests {
     use crate::pacman::Local;
     fn local(name: &str, needs: &[&str]) -> Local { Local { name: name.into(), version: "1-1".into(), depends: needs.iter().map(|n| (*n).to_owned()).collect(), ..Default::default() } }
     fn item(n: &str) -> Item { Item { repo: "local".into(), name: n.into(), version: "1-1".into() } }
+    /// Two windows, each with what it's allowed to do, both with the same tool. The second one still builds when the first is done, and it's gone after both, whoever brought it.
+    #[test]
+    #[ignore = "builds and installs packages: only in a system made for that"]
+    fn it_leaves_tools_to_the_last() {
+        assert!(std::env::var_os("SIMI_BOX").is_some(), "only in a system made for that");
+        const TOOL: &str = "figlet";
+        let there = |n: &str| pacman::locals().iter().any(|l| l.name == n);
+        let make = |name: &str, body: &str, near: &[&str]| {
+            let r = super::super::recipe::tests::recipe(&format!("pkgbase = {name}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\tmakedepends = {TOOL}\n\npkgname = {name}\n"), super::super::recipe::Known::Fine);
+            let mut r = Arc::into_inner(r).unwrap();
+            r.files[1].bytes = format!("pkgname={name}\npkgver=1\npkgrel=1\narch=(any)\nmakedepends=({TOOL})\npackage() {{\n  {body}\n  {TOOL} x\n}}\n").into();
+            let names = vec![name.to_owned()];
+            Work::Make { make: Arc::new(Make { name: name.into(), parts: vec![super::super::recipe::Part { recipe: Arc::new(r), names: names.clone(), stays: names }], near: near.iter().map(|n| (*n).to_owned()).collect(), keep: vec![], built: Mutex::default() }), gone: vec![] }
+        };
+        let over = Arc::new((Mutex::new(vec![]), Condvar::new()));
+        let window = |name: &str, w: Work| { let (o, n) = (over.clone(), name.to_owned()); let l = Lanes::new(move |_, x| if let News::Over(r) = x { o.0.lock().unwrap().push((n.clone(), format!("{r:?}"))); o.1.notify_all(); }); l.add(1, name.into(), w, false); l };
+        let until = |n: usize| { let mut v = over.0.lock().unwrap(); while v.len() < n { v = over.1.wait(v).unwrap(); } v.clone() };
+        assert!(!there(TOOL));
+        let first = window("a", make("a", "sleep 3", &[&format!("extra/{TOOL}")]));
+        while !there(TOOL) { std::thread::sleep(AGAIN); }
+        // It was there when this was looked up.
+        let second = window("b", make("b", "sleep 12", &[]));
+        until(1);
+        first.finish();
+        assert!(there("a") && there(TOOL) && !there("b"));
+        let all = until(2);
+        second.finish();
+        assert!(all.iter().all(|o| o.1 == "Ok(None)") && there("b"), "{all:?}");
+        assert!(!there(TOOL), "it's still there");
+        // It was there when this was looked up, and isn't any more.
+        let third = window("c", make("c", ":", &[]));
+        assert_eq!(until(3)[2].1, "Ok(None)");
+        third.finish();
+        assert!(there("c") && !there(TOOL));
+    }
     #[test]
     fn who_goes_first() {
         let l = [local("a", &[]), local("b", &["a"]), local("c", &["b>=1"]), local("x", &["y"]), local("y", &["x"])];

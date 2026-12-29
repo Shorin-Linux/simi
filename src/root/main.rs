@@ -2,7 +2,7 @@
 //!
 //! It believes nothing it's told. Its only argument says what it was allowed to do: `install`, for the window about one file, or `manage`, for the one about all software. A job comes in as lines on stdin, an answer goes out as lines on stdout. Two jobs there always are: `get`, packages from pacman's own repositories, and `put`, package files whose bytes follow the job. Whoever may manage can also `drop` packages, and see installed ones go that a new one can't be together with. No path ever comes in, so there's none to swap. The files are copied to where only root gets, and their sums compared with those of what the user was shown. Before pacman changes anything, what it's about to do is compared with what the user has agreed to, and it's never asked to do more. That goes for what would be removed as well.
 //!
-//! Two things it does on its own. What it installed only for building goes again at the end, however that came. And what an installation left behind that was cut off is put in order, if it's about the same package.
+//! Two things it does on its own. What it installed only for building goes again at the end, however that came. If it's told that somebody else is still building, it's remembered instead, for the last of them. And what an installation left behind that was cut off is put in order, if it's about the same package.
 
 #[path = "../check.rs"]
 mod check;
@@ -21,6 +21,8 @@ use check::{Item, Lock};
 
 const HOME: &str = "/var/cache/simi";
 const LOCAL: &str = "/var/lib/pacman/local";
+/// What was only installed for building and is still there, in `HOME`.
+const TOOLS: &str = "tools";
 /// What pacman says, and what's said then.
 const LOCKED: (&str, &str) = ("unable to lock database", "fail locked");
 /// More than any job is.
@@ -39,7 +41,7 @@ fn main() {
     let manages = match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() { [a] if a == "install" => false, [a] if a == "manage" => true, _ => std::process::exit(1) };
     if std::env::set_current_dir("/").is_err() { std::process::exit(1); }
     apart();
-    let (mut input, mut aside): (_, Vec<Brought>) = (Input { bytes: vec![], over: false }, vec![]);
+    let (mut input, mut aside): (_, Vec<Brought>) = (Input { bytes: vec![], over: false, leaves: false }, vec![]);
     say("ready");
     while let Some(j) = input.job(manages) {
         let read = j.is_ok();
@@ -47,9 +49,13 @@ fn main() {
         let fine = r.is_ok();
         match r { Ok(()) => say("done"), Err(No(e)) => say(&e) }
         // About one file it's over after one that failed: the window asks for the password again before it tries anew. With many, the others were agreed to all the same. But what can't be understood is nobody's.
-        if !fine && !(manages && read) { break; }
+        if !fine && !(manages && read) {
+            // It still says how to end.
+            while read && let Some(l) = input.line() { input.leaves |= l == "leave"; }
+            break;
+        }
     }
-    clear(&aside);
+    if input.leaves { note(&aside); } else { aside.extend(noted()); clear(&aside); }
 }
 
 /// Whatever else we were given isn't ours, and pacman and what it runs would get it too.
@@ -76,7 +82,7 @@ struct No(String);
 type R<T> = Result<T, No>;
 fn no<T>(why: &str) -> R<T> { Err(No(format!("fail {why}"))) }
 
-struct Input { bytes: Vec<u8>, over: bool }
+struct Input { bytes: Vec<u8>, over: bool, /** Somebody else may be using what was only installed for building. */ leaves: bool }
 impl Input {
     fn more(&mut self) -> bool {
         let mut b = [0u8; 1 << 16];
@@ -98,6 +104,7 @@ impl Input {
             let l = self.line()?;
             // One for the job before, which was over by then.
             if lines.is_empty() && l == "cancel" { continue; }
+            if lines.is_empty() && l == "leave" { self.leaves = true; continue; }
             if l == "go" { break; }
             lines.push(l);
             if lines.len() > 20_000 { return None; }
@@ -261,7 +268,25 @@ fn unlock() {
 /// The names of what's installed, all of it or part.
 fn asked(how: &str) -> HashSet<String> { command("/usr/bin/pacman").arg(how).output().map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_owned).collect()).unwrap_or_default() }
 /// What's only there for building, and when it was installed.
+#[derive(Debug, PartialEq)]
 struct Brought { name: String, at: String }
+impl Brought { fn read(l: &str) -> Option<Self> { let (n, at) = l.split_once(' ')?; (check::is_name(n) && !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit())).then(|| Brought { name: n.into(), at: at.into() }) } }
+/// Remembers what's to go once nobody builds anything any more.
+fn note(brought: &[Brought]) {
+    if brought.is_empty() || home().is_err() { return; }
+    let Ok(_turn) = File::open(HOME).and_then(|d| d.lock().map(|()| d)) else { return };
+    if let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(Path::new(HOME).join(TOOLS)) { f.write_all(brought.iter().map(|b| format!("{} {}\n", b.name, b.at)).collect::<String>().as_bytes()).ok(); }
+}
+/// What was remembered. From now on it's for whoever asked to see to it.
+fn noted() -> Vec<Brought> {
+    let f = Path::new(HOME).join(TOOLS);
+    if !f.exists() || home().is_err() { return vec![]; }
+    let Ok(_turn) = File::open(HOME).and_then(|d| d.lock().map(|()| d)) else { return vec![] };
+    let s = fs::read_to_string(&f).unwrap_or_default();
+    fs::remove_file(&f).ok();
+    fs::remove_dir(HOME).ok();
+    s.lines().filter_map(Brought::read).collect()
+}
 /// When everything was installed that is, to the second.
 fn dates() -> HashMap<String, String> {
     let date = |p: &Path| { let s = fs::read_to_string(p.join("desc")).ok()?; let mut l = s.lines().skip_while(|l| *l != "%INSTALLDATE%"); l.nth(1).map(str::to_owned) };
@@ -272,7 +297,7 @@ fn entries() -> impl Iterator<Item = PathBuf> { fs::read_dir(LOCAL).into_iter().
 fn clear(brought: &[Brought]) {
     if brought.is_empty() { return; }
     let end = Instant::now() + Duration::from_secs(120);
-    while check::lock() != Lock::Free { if Instant::now() > end { return; } std::thread::sleep(Duration::from_millis(300)); }
+    while check::lock() != Lock::Free { if Instant::now() > end { return note(brought); } std::thread::sleep(Duration::from_millis(300)); }
     let (there, at) = (asked("-Qqd"), dates());
     let v: Vec<&str> = brought.iter().filter(|b| there.contains(&b.name) && at.get(&b.name) == Some(&b.at)).map(|b| b.name.as_str()).collect();
     if !v.is_empty() { pacman(&["-Run"], &v, None, &[]).ok(); }
@@ -535,6 +560,14 @@ mod tests {
         alone();
         println!("after {} {}", there(7), there(88));
         std::process::exit(0);
+    }
+    #[test]
+    fn what_is_remembered() {
+        assert_eq!(Brought::read("a 17"), Some(Brought { name: "a".into(), at: "17".into() }));
+        for no in ["", "a", "a ", "a x", "-a 1", "a 1 2", "../a 1"] { assert_eq!(Brought::read(no), None, "{no}"); }
+        // Said between two jobs or after the last one, it's no job. In one it is, and a wrong one.
+        let mut i = Input { bytes: b"leave\ncancel\nget\nwant extra a 1\nplan extra a 1\ngo\nget\nleave\ngo\n".to_vec(), over: true, leaves: false };
+        assert!(matches!(i.job(true), Some(Ok(_))) && i.leaves && matches!(i.job(true), Some(Err(_))));
     }
     #[test]
     fn plans_have_to_agree() {

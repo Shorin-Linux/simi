@@ -155,14 +155,20 @@ fn serves(i: &Info, name: &str, d: &str) -> bool { let l = i.as_local(name); fit
 fn take(parts: &mut Vec<Part>, r: &Arc<Recipe>, name: String) {
     match parts.iter_mut().find(|p| p.recipe.base == r.base) { Some(p) => if !p.names.contains(&name) { p.names.push(name); }, None => parts.push(Part { recipe: r.clone(), names: vec![name], stays: vec![] }) }
 }
-/// What these need that isn't there, in no repository of pacman's, and none of them.
+/// What these need to be built and to run that isn't there, and is none of them.
+pub fn needs(parts: &[Part], l: &[Local]) -> Vec<String> {
+    let mut v: Vec<String> = parts.iter().flat_map(|p| p.recipe.info.needs(&p.names)).collect();
+    if parts.iter().any(|p| makes(&p.recipe)) { v.push("base-devel".into()); }
+    v.sort();
+    v.dedup();
+    v.retain(|d| !l.iter().any(|l| fits(&l.name, &l.version, &l.provides, d)) && !parts.iter().any(|p| p.names.iter().any(|n| serves(&p.recipe.info, n, d))));
+    v
+}
+/// Which of that is in no repository of pacman's either.
 fn lacks(m: &mut Make, l: &[Local], served: &mut HashSet<String>) -> Result<Vec<String>, Why> {
     loop {
-        let mut v: Vec<String> = m.parts.iter().flat_map(|p| p.recipe.info.needs(&p.names)).collect();
-        if m.parts.iter().any(|p| makes(&p.recipe)) { v.push("base-devel".into()); }
-        v.sort();
-        v.dedup();
-        v.retain(|d| !served.contains(d) && !l.iter().any(|l| fits(&l.name, &l.version, &l.provides, d)) && !m.parts.iter().any(|p| p.names.iter().any(|n| serves(&p.recipe.info, n, d))));
+        let mut v = needs(&m.parts, l);
+        v.retain(|d| !served.contains(d));
         // Another package of a recipe that's here already.
         let mut more = false;
         for p in &mut m.parts { for d in &v { if let Some(n) = p.recipe.info.packages().find(|n| !p.names.iter().any(|o| o == n) && serves(&p.recipe.info, n, d)).map(str::to_owned) { p.names.push(n); more = true; } } }

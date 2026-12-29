@@ -174,6 +174,21 @@ pub type R<T> = Result<T, End>;
 pub type Span = (f32, f32);
 pub fn along((a, b): Span, k: f32) -> f32 { a + (b - a) * k.clamp(0.0, 1.0) }
 
+/// For as long as somebody has this, something is being built, maybe with tools that another window has installed. Those stay until the last one is done.
+pub struct Builds(#[allow(dead_code)] File);
+impl Builds {
+    fn at(name: &str) -> Option<File> { let d = bowu_core::cache_dir().join("simi"); fs::create_dir_all(&d).ok()?; File::options().create(true).append(true).open(d.join(name)).ok() }
+    /// Waits while such tools are being removed.
+    pub fn new() -> Option<Self> { let f = Self::at("builds")?; f.lock_shared().ok()?; Some(Builds(f)) }
+    /// Whose turn it is to end, one after the other, and with that whether nobody builds anything. As long as this is there nobody begins to.
+    fn over() -> (Option<File>, Option<File>, bool) {
+        let turn = Self::at("ends").filter(|f| f.lock().is_ok());
+        let f = Self::at("builds");
+        let busy = f.as_ref().is_some_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        (turn, f, busy)
+    }
+}
+
 /// Whom one job is for: who may stop it, where it's written down, and who's told.
 pub struct Way<'a> { pub stop: &'a Stop, pub log: &'a Log, pub tell: &'a (dyn Fn(News) + Sync) }
 
@@ -198,6 +213,7 @@ fn with(root: &mut Root, job: &Job, w: &Way) -> R<(String, bool)> {
         }
         Job::Offer(o) if o.recipes.is_empty() => { let bad = root.get(w, &o.wanted(), &o.plan.items, &[], false, [(0.0, 0.75), (0.75, 1.0)])?; Ok((o.version.clone(), bad)) }
         Job::Offer(o) => {
+            let _on = Builds::new();
             // What was built already, but couldn't be installed.
             let mut built = o.built.lock().unwrap();
             let kept = built.len() == o.recipes.len() && o.near.is_empty();
@@ -272,9 +288,11 @@ impl Root {
     }
     /// Whether it could take another job.
     pub fn is_there(&mut self) -> bool { self.to.is_some() && matches!(self.child.try_wait(), Ok(None)) }
-    /// Lets it go: it ends once its input does, and removes what was only there for building.
+    /// Lets it go: it ends once its input does, and removes what was only there for building, or leaves it to the last one that builds something.
     pub fn end(mut self, w: &Way) {
-        if self.cleans { (w.tell)(News::Now(Doing::Clean, 0.0, false)); }
+        let (_turn, _none, busy) = Builds::over();
+        if self.cleans && !busy { (w.tell)(News::Now(Doing::Clean, 0.0, false)); }
+        if busy && let Some(to) = &mut self.to { to.write_all(b"leave\n").ok(); }
         self.over(&|l| w.log.note(l));
     }
     fn over(&mut self, note: &dyn Fn(&str)) {
