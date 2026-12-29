@@ -48,6 +48,15 @@ fn tool(r: Review) -> Option<PathBuf> {
 /// Whether it can be chosen here.
 pub fn is_there(r: Review) -> bool { matches!(r, Review::DeepSeek | Review::Own | Review::Off) || tool(r).is_some() }
 
+/// An empty folder for a tool to run in. Some send along where that is, so its path says nothing about the user.
+fn nowhere() -> std::io::Result<process::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    let own = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && !d.starts_with(bowu_core::home()) && d.is_dir());
+    let d = own.and_then(|d| process::TempDir::new(&d).ok()).map_or_else(|| process::TempDir::new(Path::new("/tmp")), Ok)?;
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700))?;
+    Ok(d)
+}
+
 /// What it answers to `text`, if it goes by `rules`. Otherwise why there's no answer, in a sentence.
 pub fn ask(w: &Who, rules: &str, text: &str, p: &Progress) -> Result<String, String> {
     let who = w.review.title();
@@ -56,15 +65,14 @@ pub fn ask(w: &Who, rules: &str, text: &str, p: &Progress) -> Result<String, Str
     let put = |n: &str, s: &str| std::fs::write(d.join(n), s).map(|()| d.join(n)).map_err(|e| e.to_string());
     if matches!(w.review, Review::DeepSeek | Review::Own) { return server(w, d, rules, text, p); }
     let bin = tool(w.review).ok_or_else(|| format!("没有安装 {who}"))?;
-    // There's nothing for it where it runs.
-    std::fs::create_dir(d.join("empty")).map_err(|e| e.to_string())?;
+    let empty = nowhere().map_err(|e| e.to_string())?;
     let input = put("text", text)?;
     let out = d.join("answer");
     let rules_file = put("rules", rules)?;
     let mut unknown: Vec<&str> = vec![];
     let o = loop {
         let mut c = Command::new(&bin);
-        c.current_dir(d.join("empty"));
+        c.current_dir(empty.path()).env("PWD", empty.path()).env_remove("OLDPWD");
         let model = |c: &mut Command, k: &str| if !w.model.is_empty() { c.args([k, &w.model]); };
         match w.review {
             Review::Claude => {
@@ -73,7 +81,7 @@ pub fn ask(w: &Who, rules: &str, text: &str, p: &Progress) -> Result<String, Str
                 model(&mut c, "--model");
             }
             Review::Codex => {
-                c.args(["exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--color", "never", "-s", "read-only", "-C"]).arg(d.join("empty")).arg("-c").arg(format!("model_instructions_file={}", Json::Text(rules_file.display().to_string()).write()));
+                c.args(["exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--color", "never", "-s", "read-only", "-C"]).arg(empty.path()).arg("-c").arg(format!("model_instructions_file={}", Json::Text(rules_file.display().to_string()).write()));
                 for s in SHELL.iter().chain(CODEX.iter().filter(|s| !unknown.contains(s))) { c.args(["-c", s]); }
                 model(&mut c, "-m");
                 c.arg("-o").arg(&out).arg("-");
@@ -246,6 +254,14 @@ mod tests {
         let r = Review::ALL.iter().find(|r| std::env::var("WHO").as_deref() == Ok(r.1)).unwrap().0;
         let w = Who { review: r, model: super::super::prefs::Prefs::default().model(r).into(), ..Default::default() };
         println!("{:?}", ask(&w, "RULES-HERE", "TEXT-HERE", &Progress::default()));
+    }
+    #[test]
+    fn where_it_runs_says_nothing() {
+        let d = nowhere().unwrap();
+        let p = d.path().to_owned();
+        assert!(!p.starts_with(bowu_core::home()) && std::fs::read_dir(&p).unwrap().next().is_none() && std::os::unix::fs::MetadataExt::mode(&p.metadata().unwrap()) & 0o777 == 0o700, "{p:?}");
+        drop(d);
+        assert!(!p.exists());
     }
     #[test]
     fn none_goes_on_unwanted() {
