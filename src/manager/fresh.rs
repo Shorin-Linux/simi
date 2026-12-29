@@ -199,13 +199,31 @@ pub fn refresh(cache: &Path, since: SystemTime) -> bool {
     // Another user to download as is nothing that somebody without rights could have.
     let conf: String = conf.lines().filter(|l| !l.starts_with("DownloadUser")).flat_map(|l| [l, "\n"]).collect();
     if lay(&d, Path::new(PACMAN), &names(&conf)).and_then(|()| fs::write(d.join("pacman.conf"), &conf)).is_err() { return false; }
-    let mut c = Command::new("/usr/bin/bwrap");
-    c.args(["--unshare-user", "--uid", "0", "--gid", "0", "--unshare-pid", "--new-session", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind"]).arg(&d).arg(&d);
-    c.args(["--", "pacman", "-Sy", "--noconfirm", "--noprogressbar", "--logfile", "/dev/null", "--config"]).arg(d.join("pacman.conf")).arg("--dbpath").arg(&d).env("LC_ALL", "C").stdin(Stdio::null()).stderr(Stdio::null());
-    process::die_with_us(&mut c);
-    let well = helper::said(c, SAID, LONG).is_some();
+    let well = fetch(&d);
+    // The server would say of a damaged one that it's still the same, by its time.
+    let bad = if well { damaged(&d) } else { vec![] };
+    for l in &bad { fs::remove_file(l).ok(); }
+    let well = well && (bad.is_empty() || fetch(&d));
     if well { fs::write(done, "").ok(); }
     well
+}
+fn fetch(d: &Path) -> bool {
+    let mut c = Command::new("/usr/bin/bwrap");
+    c.args(["--unshare-user", "--uid", "0", "--gid", "0", "--unshare-pid", "--new-session", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind"]).arg(d).arg(d);
+    c.args(["--", "pacman", "-Sy", "--noconfirm", "--noprogressbar", "--logfile", "/dev/null", "--config"]).arg(d.join("pacman.conf")).arg("--dbpath").arg(d).env("LC_ALL", "C").stdin(Stdio::null()).stderr(Stdio::null());
+    process::die_with_us(&mut c);
+    helper::said(c, SAID, LONG).is_some()
+}
+/// The lists of ours that pacman can't read. When it fetches them it doesn't look into them.
+fn damaged(d: &Path) -> Vec<PathBuf> {
+    let o = Command::new("/usr/bin/pacman").args(["-Qu", "--config"]).arg(d.join("pacman.conf")).arg("--dbpath").arg(d).env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::null()).output();
+    o.map(|o| unreadable(&String::from_utf8_lossy(&o.stderr), &d.join("sync"))).unwrap_or_default()
+}
+fn unreadable(said: &str, sync: &Path) -> Vec<PathBuf> {
+    let of = |l: &str| l.split_once("could not open file ").map(|(_, r)| PathBuf::from(r.split(": ").next().unwrap_or(r))).or_else(|| Some(sync.join(format!("{}.db", l.split_once("database '")?.1.split_once("' is not valid")?.0))));
+    let mut v: Vec<PathBuf> = said.lines().filter_map(of).filter(|p| p.parent() == Some(sync) && p.symlink_metadata().is_ok_and(|m| m.is_file())).collect();
+    v.dedup();
+    v
 }
 /// Nobody else changes it meanwhile.
 fn alone(d: &Path) -> Option<File> {
@@ -411,6 +429,15 @@ mod tests {
         assert_eq!(of("error: failed to prepare transaction (could not find database)"), Some(Why::Say("无法读取软件仓库 own".into())));
     }
     #[test]
+    fn a_list_that_cant_be_read() {
+        let d = tempfile::tempdir().unwrap();
+        for n in ["a.db", "b.db", "c.db"] { fs::write(d.path().join(n), "x").unwrap(); }
+        symlink("/dev/null", d.path().join("own.db")).unwrap();
+        let p = d.path().display();
+        let said = format!("error: could not open file {p}/a.db: truncated gzip input\nerror: database 'b' is not valid (invalid or corrupted database (PGP signature))\nerror: could not open file {p}/own.db: x\nerror: could not open file {p}/../a.db: x\nerror: could not open file {p}/none.db: x\nwarning: database file for 'c' does not exist\n");
+        assert_eq!(unreadable(&said, d.path()), [d.path().join("a.db"), d.path().join("b.db")]);
+    }
+    #[test]
     fn nothing_is_there_twice() {
         let (d, own) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         for p in [d.path(), own.path()] { fs::create_dir(p.join("sync")).unwrap(); }
@@ -428,6 +455,23 @@ mod tests {
         v.sort();
         assert_eq!(v, ["first.db@", "new.db", "old.db.sig@", "old.db@", "same.db@"]);
         assert!(!d.path().join("db.lck").exists() && d.path().join("local").is_symlink());
+    }
+    /// The server says that it's still the same, as it has the same time.
+    #[test]
+    #[ignore = "only in a root for testing, with a network"]
+    fn it_fetches_a_damaged_list_again() {
+        assert!(std::env::var_os("SIMI_BOX").is_some(), "only in a disposable root");
+        let d = tempfile::tempdir().unwrap();
+        let get = || refresh(d.path(), SystemTime::now());
+        assert!(get());
+        let f = d.path().join(REPOS).join("sync/core.db");
+        let (m, was) = (f.symlink_metadata().unwrap(), fs::read(&f).unwrap());
+        assert!(m.is_file(), "the root's own list is just as new");
+        fs::write(&f, &was[..5000]).unwrap();
+        File::options().write(true).open(&f).unwrap().set_modified(m.modified().unwrap()).unwrap();
+        assert!(get());
+        assert_eq!(fs::read(&f).unwrap().len(), was.len());
+        assert!(pacman::whole(&folder(d.path()), &pacman::locals()).is_ok());
     }
     /// cargo test -p simi -- --ignored --nocapture asks_for_projects
     #[test]
