@@ -8,6 +8,7 @@ mod fresh;
 pub mod front;
 pub mod gather;
 mod helper;
+mod inert;
 mod input;
 mod jobs;
 mod left;
