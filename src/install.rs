@@ -174,21 +174,6 @@ pub type R<T> = Result<T, End>;
 pub type Span = (f32, f32);
 pub fn along((a, b): Span, k: f32) -> f32 { a + (b - a) * k.clamp(0.0, 1.0) }
 
-/// For as long as somebody has this, something is being built, maybe with tools that another window has installed. Those stay until the last one is done.
-pub struct Builds(#[allow(dead_code)] File);
-impl Builds {
-    fn at(name: &str) -> Option<File> { let d = bowu_core::cache_dir().join("simi"); fs::create_dir_all(&d).ok()?; File::options().create(true).append(true).open(d.join(name)).ok() }
-    /// Waits while such tools are being removed.
-    pub fn new() -> Option<Self> { let f = Self::at("builds")?; f.lock_shared().ok()?; Some(Builds(f)) }
-    /// Whose turn it is to end, one after the other, and with that whether nobody builds anything. As long as this is there nobody begins to.
-    fn over() -> (Option<File>, Option<File>, bool) {
-        let turn = Self::at("ends").filter(|f| f.lock().is_ok());
-        let f = Self::at("builds");
-        let busy = f.as_ref().is_some_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)));
-        (turn, f, busy)
-    }
-}
-
 /// Whom one job is for: who may stop it, where it's written down, and who's told.
 pub struct Way<'a> { pub stop: &'a Stop, pub log: &'a Log, pub tell: &'a (dyn Fn(News) + Sync) }
 
@@ -213,12 +198,15 @@ fn with(root: &mut Root, job: &Job, w: &Way) -> R<(String, bool)> {
         }
         Job::Offer(o) if o.recipes.is_empty() => { let bad = root.get(w, &o.wanted(), &o.plan.items, &[], false, [(0.0, 0.75), (0.75, 1.0)])?; Ok((o.version.clone(), bad)) }
         Job::Offer(o) => {
-            let _on = Builds::new();
             // What was built already, but couldn't be installed.
             let mut built = o.built.lock().unwrap();
             let kept = built.len() == o.recipes.len() && o.near.is_empty();
             let mut at = 0.02;
-            if !kept && !o.targets.is_empty() { root.get(w, &o.wanted(), &o.plan.items, &[], true, [(0.02, 0.12), (0.12, 0.2)])?; at = 0.2; }
+            if !kept {
+                // Another window may have removed its tools since this was looked up.
+                let v = o.lacks(&pacman::locals())?;
+                if !v.is_empty() { root.get(w, &v, &v, &[], true, [(0.02, 0.12), (0.12, 0.2)])?; at = 0.2; }
+            }
             let each = (0.85 - at) / o.recipes.len() as f32;
             for (i, r) in o.recipes.iter().enumerate().skip(built.len()) {
                 let at = at + each * i as f32;
@@ -256,20 +244,24 @@ impl<'a> Sent<'a> { pub fn of(b: &'a aur::Built) -> Self { Sent { file: &b.file,
 #[derive(Default)]
 pub struct Put<'a> { /** All that will be installed. */ pub plan: &'a [Item], /** Installed before for building, but these stay. */ pub keep: &'a [String], /** Installed ones that go for it, as the user has agreed to. */ pub gone: &'a [Item], /** Those that are only there for others. */ pub deps: &'a [String] }
 /// The part that runs as root, for as long as it's needed: for one job, or for one after another without another password.
-pub struct Root { child: Child, from: BufReader<std::process::ChildStdout>, /** While no job has it. */ to: Option<ChildStdin>, /** The old lock may go. */ pub left: bool, /** There'll be something to remove at the end. */ cleans: bool, /** All that pacman has said during the last job. */ pub said: String }
+pub struct Root { child: Child, from: BufReader<std::process::ChildStdout>, /** While no job has it. */ to: Option<ChildStdin>, /** The old lock may go. */ pub left: bool, /** All that pacman has said during the last job. */ pub said: String }
 
 impl Root {
     /// `what` it may do: "install", or "manage" for everything.
     pub fn new(what: &str, left: bool, w: &Way) -> R<Self> {
-        let Way { stop, log, .. } = *w;
+        let Way { stop, log, tell } = *w;
         let other = |e: std::io::Error| End::Why(Why::Pacman(Trouble::Other(format!("pkexec：{e}"))));
         let mut c = Command::new(PKEXEC).args(["--disable-internal-agent", &helper(), what]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(other)?;
+        *stop.to.lock().unwrap() = c.stdin.take();
         stop.asking.store(c.id(), Relaxed);
         // Stopped before the number was there.
         if stop.is_on() { stop.stop(); }
-        let (to, mut from, mut err) = (c.stdin.take(), BufReader::new(c.stdout.take().unwrap()), c.stderr.take().unwrap());
+        let (mut from, mut err) = (BufReader::new(c.stdout.take().unwrap()), c.stderr.take().unwrap());
         let mut l = String::new();
         from.read_line(&mut l).ok();
+        // Another one is just removing what it had only installed for building.
+        if l.trim() == "wait" { tell(News::Begun); tell(News::Now(Doing::Wait, 0.0, true)); l.clear(); from.read_line(&mut l).ok(); }
+        let to = stop.to.lock().unwrap().take();
         if l.trim() != "ready" {
             let mut e = String::new();
             err.read_to_string(&mut e).ok();
@@ -284,28 +276,22 @@ impl Root {
         stop.asking.store(0, Relaxed);
         // Whatever it complains about later.
         std::thread::spawn(move || { let mut b = [0u8; 4096]; while err.read(&mut b).is_ok_and(|n| n > 0) {} });
-        Ok(Root { child: c, from, to, left, cleans: false, said: String::new() })
+        Ok(Root { child: c, from, to, left, said: String::new() })
     }
     /// Whether it could take another job.
     pub fn is_there(&mut self) -> bool { self.to.is_some() && matches!(self.child.try_wait(), Ok(None)) }
-    /// Lets it go: it ends once its input does, and removes what was only there for building, or leaves it to the last one that builds something.
-    pub fn end(mut self, w: &Way) {
-        let (_turn, _none, busy) = Builds::over();
-        if self.cleans && !busy { (w.tell)(News::Now(Doing::Clean, 0.0, false)); }
-        if busy && let Some(to) = &mut self.to { to.write_all(b"leave\n").ok(); }
-        self.over(&|l| w.log.note(l));
-    }
-    fn over(&mut self, note: &dyn Fn(&str)) {
+    /// Lets it go: it ends once its input does, and removes what was only there for building, unless somebody else is still building something.
+    pub fn end(mut self, w: &Way) { self.over(&|l| if l == "clean" { (w.tell)(News::Now(Doing::Clean, 0.0, false)); } else if let Some(l) = l.strip_prefix("say ") { w.log.note(&crate::formats::clean(l)); }); }
+    fn over(&mut self, heard: &dyn Fn(&str)) {
         self.to = None;
         let mut l = String::new();
-        while self.from.read_line(&mut l).is_ok_and(|n| n > 0) { if let Some(l) = l.strip_prefix("say ") { note(&crate::formats::clean(l)); } l.clear(); }
+        while self.from.read_line(&mut l).is_ok_and(|n| n > 0) { heard(l.trim_end()); l.clear(); }
         self.child.wait().ok();
     }
 
     fn head(&self, kind: &str) -> String { format!("{kind}\n{}", if self.left { "left\n" } else { "" }) }
     /// Whether a script failed.
     pub fn get(&mut self, w: &Way, want: &[Item], plan: &[Item], gone: &[Item], aside: bool, [load, write]: [Span; 2]) -> R<bool> {
-        self.cleans |= aside;
         let s = self.head(if aside { "get aside" } else { "get" }) + &lines_of("want", want) + &lines_of("gone", gone) + &lines_of("plan", plan);
         self.job(w, &s, &[], [(0.0, 0.0), load, write], plan.len())
     }
@@ -427,6 +413,25 @@ mod tests {
     fn what_wasnt_written() {
         assert_eq!(gaps("installing a...\ninstalling b...\nwarning: warning given when extracting /usr/b (Can't create '/usr/b')\nwarning: warning given when extracting /usr/c (x)\nupgrading c...\n:: Running post-transaction hooks..."), ["b"]);
         assert!(gaps("loading package files...\ninstalling a...\n").is_empty());
+    }
+    /// The page was open for a while: what building takes is what isn't there now, also if another window has seen the same. None of it stays.
+    #[test]
+    #[ignore = "builds and installs packages: only in a system made for that"]
+    fn it_builds_with_what_is_there_now() {
+        assert!(std::env::var_os("SIMI_BOX").is_some(), "only in a system made for that");
+        let there = |n: &str| pacman::locals().iter().any(|l| l.name == n);
+        let begin = |n: &'static str| {
+            let info = aur::Info::read(&format!("pkgbase = {n}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\tmakedepends = figlet\n\npkgname = {n}\n")).unwrap();
+            let made = format!("pkgname={n}\npkgver=1\npkgrel=1\narch=(any)\nmakedepends=(figlet)\npackage() {{\n  figlet x\n  sleep 2\n  install -Dm644 /dev/null \"$pkgdir/usr/share/doc/{n}/x\"\n}}\n");
+            // When it was looked up nothing was missing.
+            let o = Offer { title: None, name: n.into(), version: "1-1".into(), from: "AUR".into(), targets: vec![], plan: Plan::default(), recipes: vec![aur::Recipe { place: aur::Place::Aur, names: vec![n.into()], info, files: vec![("PKGBUILD".into(), made.into())], row: None }], makers: vec![], near: vec![], but: None, again: false, built: Arc::default(), flat: None };
+            start(Job::Offer(Box::new(o)), false, Arc::default(), |_| {})
+        };
+        for v in [&["one"][..], &["two", "three"]] {
+            assert!(!there("figlet"));
+            for t in v.iter().map(|n| begin(n)).collect::<Vec<_>>() { assert_eq!(t.join().unwrap(), News::Done("1-1".into(), false)); }
+            assert!(v.iter().all(|n| there(n)) && !there("figlet"), "{v:?}");
+        }
     }
     #[test]
     fn the_last_lines() {

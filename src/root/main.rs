@@ -4,7 +4,7 @@
 //!
 //! Updates are all or nothing: what's in pacman's own lists of the repositories always fits what's installed. The new lists are fetched into a copy, which is also what everything is downloaded by. They only take the place of pacman's when it's about to write, and the old ones come back if it doesn't.
 //!
-//! Two things it does on its own. What it installed only for building goes again at the end, however that came. If it's told that somebody else is still building, it's remembered instead, for the last of them. And what an installation left behind that was cut off is put in order, if it's about the same package.
+//! Two things it does on its own. What it installed only for building goes again at the end, however that came. As long as another one of these runs, whose window may be building with it, it's only remembered, and the last of them removes it. And what an installation left behind that was cut off is put in order, if it's about the same package.
 
 #[path = "../check.rs"]
 mod check;
@@ -26,6 +26,8 @@ const HOME: &str = "/var/cache/simi";
 const LOCAL: &str = "/var/lib/pacman/local";
 /// What was only installed for building and is still there, in `HOME`.
 const TOOLS: &str = "tools";
+/// Every one of these has a share in this as long as it runs, so that the last one knows that it is.
+const RUNS: &str = "/run/simi.lock";
 const SYNC: &str = "/var/lib/pacman/sync";
 /// Where the packages that say whose signatures are good have those.
 const KEYS: &str = "usr/share/pacman/keyrings/";
@@ -47,7 +49,9 @@ fn main() {
     let manages = match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() { [a] if a == "install" => false, [a] if a == "manage" => true, _ => std::process::exit(1) };
     if std::env::set_current_dir("/").is_err() { std::process::exit(1); }
     apart();
-    let (mut input, mut aside): (_, Vec<Brought>) = (Input { bytes: vec![], over: false, leaves: false }, vec![]);
+    let (mut input, mut aside): (_, Vec<Brought>) = (Input { bytes: vec![], over: false }, vec![]);
+    // Before anybody makes a plan: from now on nothing goes that was only there for building.
+    let Some(runs) = Runs::new(&mut input) else { return };
     say("ready");
     while let Some(j) = input.job(manages) {
         let read = j.is_ok();
@@ -55,14 +59,32 @@ fn main() {
         let fine = r.is_ok();
         match r { Ok(()) => say("done"), Err(No(e)) => say(&e) }
         // About one file it's over after one that failed: the window asks for the password again before it tries anew. With many, the others were agreed to all the same. But what can't be understood is nobody's.
-        if !fine && !(manages && read) {
-            // It still says how to end.
-            while read && let Some(l) = input.line() { input.leaves |= l == "leave"; }
-            break;
-        }
+        if !fine && !(manages && read) { break; }
     }
-    if input.leaves { note(&aside); } else { aside.extend(noted()); clear(&aside); }
+    // Written down first: whoever turns out to be the last one finds it there.
+    note(&aside);
+    if let Some(_last) = runs.last() { clear(&noted()); }
 }
+
+/// Its share in `RUNS`.
+struct Runs(Option<File>);
+impl Runs {
+    /// Waits while the last one before it removes what was only there for building. None if the window doesn't want to any more.
+    fn new(input: &mut Input) -> Option<Self> {
+        let Ok(f) = File::options().write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(RUNS) else { return Some(Runs(None)) };
+        let mut told = false;
+        while matches!(f.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
+            if input.wants_out() { return None; }
+            if !told { say("wait"); told = true; }
+            std::thread::sleep(SOON);
+        }
+        Some(Runs(Some(f)))
+    }
+    /// If nobody else has one it's the last, and nobody new begins as long as it has this. If two of them end at once, the one that asks later is the last, as the other has given up its share by then.
+    fn last(self) -> Option<Self> { if let Some(f) = &self.0 { f.unlock().ok()?; f.try_lock().ok()?; } Some(self) }
+}
+/// How often it looks whether somebody else is done.
+const SOON: Duration = Duration::from_millis(300);
 
 /// Whatever else we were given isn't ours, and pacman and what it runs would get it too.
 fn alone() { /* SAFETY: only a system call, on nothing that's in use yet. */ unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32); } }
@@ -88,7 +110,7 @@ struct No(String);
 type R<T> = Result<T, No>;
 fn no<T>(why: &str) -> R<T> { Err(No(format!("fail {why}"))) }
 
-struct Input { bytes: Vec<u8>, over: bool, /** Somebody else may be using what was only installed for building. */ leaves: bool }
+struct Input { bytes: Vec<u8>, over: bool }
 impl Input {
     fn more(&mut self) -> bool {
         let mut b = [0u8; 1 << 16];
@@ -110,7 +132,6 @@ impl Input {
             let l = self.line()?;
             // One for the job before, which was over by then.
             if lines.is_empty() && l == "cancel" { continue; }
-            if lines.is_empty() && l == "leave" { self.leaves = true; continue; }
             if l == "go" { break; }
             lines.push(l);
             if lines.len() > 20_000 { return None; }
@@ -280,7 +301,8 @@ impl Job {
         let over = overs(&files);
         let mut a = vec![op];
         let had = if self.aside || !self.deps.is_empty() { asked("-Qq") } else { HashSet::new() };
-        if self.aside { a.push("--asdeps"); }
+        // Another window may have installed the same meanwhile. That one's stays as it is, or nobody would know that it was only for building. But what was cut off is only installed as far as pacman knows.
+        if self.aside { a.push("--asdeps"); if cut.is_empty() { a.push("--needed"); } }
         for o in &over { a.extend(["--overwrite", o]); }
         say("write");
         let r = pacman_told(&a, what, None, &[], Some(&self.gone[..]).filter(|g| !g.is_empty()));
@@ -368,7 +390,7 @@ fn free(input: &mut Input, left: bool) -> R<()> {
         match check::lock() { Lock::Free => return Ok(()), Lock::Left if !left => return no("left"), _ => {} }
         if input.wants_out() { return Err(No("stopped".into())); }
         if !told { say("wait"); told = true; }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(SOON);
     }
 }
 /// Removes the lock of one that was cut off. Nobody can put a new one in its place before that but another of us, and they wait here.
@@ -382,17 +404,17 @@ fn asked(how: &str) -> HashSet<String> { command("/usr/bin/pacman").arg(how).out
 #[derive(Debug, PartialEq)]
 struct Brought { name: String, at: String }
 impl Brought { fn read(l: &str) -> Option<Self> { let (n, at) = l.split_once(' ')?; (check::is_name(n) && !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit())).then(|| Brought { name: n.into(), at: at.into() }) } }
-/// Remembers what's to go once nobody builds anything any more.
+/// Remembers what's to go once nobody builds anything any more. Only for whoever has a share in `RUNS`.
 fn note(brought: &[Brought]) {
-    if brought.is_empty() || home().is_err() { return; }
-    let Ok(_turn) = File::open(HOME).and_then(|d| d.lock().map(|()| d)) else { return };
-    if let Ok(mut f) = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(Path::new(HOME).join(TOOLS)) { f.write_all(brought.iter().map(|b| format!("{} {}\n", b.name, b.at)).collect::<String>().as_bytes()).ok(); }
+    if brought.is_empty() { return; }
+    let all: String = brought.iter().map(|b| format!("{} {}\n", b.name, b.at)).collect();
+    // The folder may go just then, as it was empty.
+    for _ in 0..10 { if home().is_ok() && let Ok(mut f) = File::options().append(true).create(true).mode(0o600).open(Path::new(HOME).join(TOOLS)) { f.write_all(all.as_bytes()).ok(); return; } }
 }
-/// What was remembered. From now on it's for whoever asked to see to it.
+/// What was remembered. From now on it's for whoever asked to see to it, which only the last one does.
 fn noted() -> Vec<Brought> {
     let f = Path::new(HOME).join(TOOLS);
     if !f.exists() || home().is_err() { return vec![]; }
-    let Ok(_turn) = File::open(HOME).and_then(|d| d.lock().map(|()| d)) else { return vec![] };
     let s = fs::read_to_string(&f).unwrap_or_default();
     fs::remove_file(&f).ok();
     fs::remove_dir(HOME).ok();
@@ -408,10 +430,10 @@ fn entries() -> impl Iterator<Item = PathBuf> { fs::read_dir(LOCAL).into_iter().
 fn clear(brought: &[Brought]) {
     if brought.is_empty() { return; }
     let end = Instant::now() + Duration::from_secs(120);
-    while check::lock() != Lock::Free { if Instant::now() > end { return note(brought); } std::thread::sleep(Duration::from_millis(300)); }
+    while check::lock() != Lock::Free { if Instant::now() > end { return note(brought); } std::thread::sleep(SOON); }
     let (there, at) = (asked("-Qqd"), dates());
     let v: Vec<&str> = brought.iter().filter(|b| there.contains(&b.name) && at.get(&b.name) == Some(&b.at)).map(|b| b.name.as_str()).collect();
-    if !v.is_empty() { pacman(&["-Run"], &v, None, &[]).ok(); }
+    if !v.is_empty() { say("clean"); pacman(&["-Run"], &v, None, &[]).ok(); }
 }
 
 /// pacman's own lock, for as long as this is there. Open like pacman's, so that nobody takes it for an old one.
@@ -699,8 +721,8 @@ mod tests {
         assert_eq!(Brought::read("a 17"), Some(Brought { name: "a".into(), at: "17".into() }));
         for no in ["", "a", "a ", "a x", "-a 1", "a 1 2", "../a 1"] { assert_eq!(Brought::read(no), None, "{no}"); }
         // Said between two jobs or after the last one, it's no job. In one it is, and a wrong one.
-        let mut i = Input { bytes: b"leave\ncancel\nget\nwant extra a 1\nplan extra a 1\ngo\nget\nleave\ngo\n".to_vec(), over: true, leaves: false };
-        assert!(matches!(i.job(true), Some(Ok(_))) && i.leaves && matches!(i.job(true), Some(Err(_))));
+        let mut i = Input { bytes: b"cancel\nget\nwant extra a 1\nplan extra a 1\ngo\nget\nleave\ngo\n".to_vec(), over: true };
+        assert!(matches!(i.job(true), Some(Ok(_))) && matches!(i.job(true), Some(Err(_))));
     }
     #[test]
     fn plans_have_to_agree() {

@@ -16,7 +16,7 @@ use crate::aur::{self, Before, Built, Odd, Room, Step};
 use crate::find;
 use crate::flat;
 use crate::home::{self, New};
-use crate::install::{self, Builds, Doing, End, Log, Put, R, Root, Sent, Shown, Stop, Way, Why};
+use crate::install::{self, Doing, End, Log, Put, R, Root, Sent, Shown, Stop, Way, Why};
 use crate::pacman::{self, Stays, Trouble};
 
 /// How often it's looked whether somebody else is done.
@@ -225,7 +225,6 @@ const SOURCES: f32 = 0.7;
 /// Builds what the user has decided about, and installs it. What was only needed for building goes once nothing is left to do.
 fn made(root: &mut Root, m: &Make, gone: &[Item], odd: &[Odd], w: &Way) -> R<bool> {
     let Way { stop, log, tell } = *w;
-    let _on = Builds::new();
     let mut built = m.built.lock().unwrap();
     let mut at = NEEDS.0;
     if built.len() < m.parts.len() || !m.keep.is_empty() {
@@ -352,12 +351,21 @@ mod tests {
             let names = vec![name.to_owned()];
             Work::Make { make: Arc::new(Make { name: name.into(), own: vec![name.into()], skip: false, parts: vec![super::super::recipe::Part { recipe: Arc::new(r), names: names.clone(), stays: names }], near: near.iter().map(|n| (*n).to_owned()).collect(), keep: vec![], built: Mutex::default() }), gone: vec![], odd: vec![] }
         };
-        let over = Arc::new((Mutex::new(vec![]), Condvar::new()));
-        let window = |name: &str, w: Work| { let (o, n) = (over.clone(), name.to_owned()); let l = Lanes::new(move |_, x| if let News::Over(r) = x { o.0.lock().unwrap().push((n.clone(), format!("{r:?}"))); o.1.notify_all(); }); l.add(1, name.into(), What::Install, w, false); l };
+        let (over, builds) = (Arc::new((Mutex::new(vec![]), Condvar::new())), Arc::new(Mutex::new(std::collections::HashSet::new())));
+        let window = |name: &str, w: Work| {
+            let (o, b, n) = (over.clone(), builds.clone(), name.to_owned());
+            let l = Lanes::new(move |_, x| match x { News::Over(r) => { o.0.lock().unwrap().push((n.clone(), format!("{r:?}"))); o.1.notify_all(); } News::Now(Doing::Build, ..) => { b.lock().unwrap().insert(n.clone()); } _ => {} });
+            l.add(1, name.into(), What::Install, w, false);
+            l
+        };
+        let near = [format!("extra/{TOOL}")];
+        let near = [near[0].as_str()];
+        // The one that's killed below.
+        if std::env::var_os("SIMI_KILLED").is_some() { let _w = window("k", make("k", "sleep 100", &near)); once(|| false); }
         let until = |n: usize| { let mut v = over.0.lock().unwrap(); while v.len() < n { v = over.1.wait(v).unwrap(); } v.clone() };
         assert!(!there(TOOL));
-        let first = window("a", make("a", "sleep 3", &[&format!("extra/{TOOL}")]));
-        while !there(TOOL) { std::thread::sleep(AGAIN); }
+        let first = window("a", make("a", "sleep 3", &near));
+        once(|| there(TOOL));
         // It was there when this was looked up.
         let second = window("b", make("b", "sleep 12", &[]));
         until(1);
@@ -372,7 +380,25 @@ mod tests {
         assert_eq!(until(3)[2].1, "Ok(None)");
         third.finish();
         assert!(there("c") && !there(TOOL));
+        // Both have seen that it's missing.
+        let both = [window("d", make("d", "sleep 4", &near)), window("e", make("e", "sleep 1", &near))];
+        assert!(until(5)[3..].iter().all(|o| o.1 == "Ok(None)"));
+        for w in both { w.finish(); }
+        assert!(there("d") && there("e") && !there(TOOL), "it's still there");
+        // One that's killed doesn't take it from the others.
+        let mut first = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "manager::jobs::tests::it_leaves_tools_to_the_last", "--ignored"]).env("SIMI_KILLED", "1").spawn().unwrap();
+        once(|| there(TOOL));
+        let last = window("f", make("f", "sleep 6", &[]));
+        once(|| builds.lock().unwrap().contains("f"));
+        first.kill().unwrap();
+        first.wait().unwrap();
+        std::thread::sleep(AGAIN * 8);
+        assert!(there(TOOL) && !there("f"));
+        assert_eq!(until(6)[5].1, "Ok(None)");
+        last.finish();
+        assert!(there("f") && !there("k") && !there(TOOL));
     }
+    fn once(f: impl Fn() -> bool) { while !f() { std::thread::sleep(AGAIN); } }
     /// What its recipe hadn't said, as makepkg makes no list of what's only in a function: nothing goes for it before the user has said so, and nothing is built twice.
     #[test]
     #[ignore = "builds and installs packages: only in a system made for that"]

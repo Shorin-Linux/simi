@@ -25,6 +25,14 @@ pub struct Offer {
 impl Offer {
     /// What pacman is asked for, as it's in the plan.
     pub fn wanted(&self) -> Vec<crate::check::Item> { self.plan.items.iter().filter(|i| self.targets.contains(&format!("{}/{}", i.repo, i.name))).cloned().collect() }
+    /// All that building it takes from the repositories, as it's now.
+    pub fn lacks(&self, locals: &[Local]) -> Result<Vec<crate::check::Item>, Trouble> {
+        let near: Vec<String> = self.targets.iter().filter(|t| t.split_once('/').is_some_and(|t| self.near.iter().any(|n| n == t.1))).cloned().collect();
+        let (_, needs, plan) = lacks(&self.recipes, &near, locals);
+        let p = plan?;
+        if !needs.is_empty() && let Some(t) = but(&p, &[], locals) { return Err(t); }
+        Ok(p.items)
+    }
     /// What comes with it: what it needs itself first, then the rest, also what's only there for building.
     pub fn brings(&self) -> Vec<String> {
         if let Some(f) = &self.flat { return f.needs(&self.name); }
@@ -214,14 +222,19 @@ fn need(d: &str, have: &[Recipe]) -> Result<Option<Recipe>, Miss> {
     }
     miss.map_or(Ok(None), Err)
 }
+/// What these will be once they're built, what they need for that that isn't there, and what pacman makes of it. `near` is needed too.
+fn lacks(recipes: &[Recipe], near: &[String], locals: &[Local]) -> (Vec<Local>, Vec<String>, Result<Plan, Trouble>) {
+    let new: Vec<Local> = recipes.iter().flat_map(|r| r.names.iter().map(|n| r.info.as_local(n))).collect();
+    let mut needs = pacman::missing(&aur::wants(recipes), locals);
+    needs.retain(|d| !new.iter().any(|n| crate::versions::fits(&n.name, &n.version, &n.provides, d)));
+    needs.extend(near.iter().cloned());
+    let plan = if needs.is_empty() { Ok(Plan::default()) } else { pacman::plan(&needs, locals) };
+    (new, needs, plan)
+}
 /// None if what it needs isn't anywhere.
 fn to_build(r: Option<&Row>, main: &str, mut recipes: Vec<Recipe>, near: Vec<String>, makers: &[String], locals: &[Local]) -> Result<Option<Answer>, Miss> {
     let (new, needs, plan) = loop {
-        let new: Vec<Local> = recipes.iter().flat_map(|r| r.names.iter().map(|n| r.info.as_local(n))).collect();
-        let mut needs = pacman::missing(&aur::wants(&recipes), locals);
-        needs.retain(|d| !new.iter().any(|n| crate::versions::fits(&n.name, &n.version, &n.provides, d)));
-        needs.extend(near.iter().cloned());
-        let plan = if needs.is_empty() { Ok(Plan::default()) } else { pacman::plan(&needs, locals) };
+        let (new, needs, plan) = lacks(&recipes, &near, locals);
         let Err(Trouble::Needs(n)) = &plan else { break (new, needs, plan) };
         match need(n, &recipes)? { Some(r) => recipes.push(r), None => { if cfg!(test) { println!("  {main}: 软件源里没有 {n}"); } return Ok(None); } }
     };
