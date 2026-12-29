@@ -37,20 +37,22 @@ const INFO: usize = 256 << 10;
 const ONCE: usize = 8;
 /// How a package is called that's made from a project's last state, and how short a commit may be in a version.
 const GIT: &str = "-git";
+const GIT_END: &str = ".git";
 const COMMIT: usize = 7;
 /// What comes with something else, by the end of its name.
 const EXTRAS: [&str; 3] = [".Locale", ".Debug", ".Sources"];
 
-/// A package that's made from the last state of a project: which that was when it was first looked at in this version, and which it is now.
+/// A package that's made from the last state of a project, or of several: which that was when it was first looked at in this version, and which it is now, with blanks in between.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Git { pub name: String, pub version: String, first: String, now: String, /** Since when that's known, in seconds. */ since: i64 }
 impl Git {
     /// Most have it in their version. If this one hasn't, it's what has changed since then, unless it was made `at` a later time.
-    pub fn is_new(&self, at: i64) -> bool { at <= self.since && commits(&self.version).next().map_or(self.first != self.now, |_| !commits(&self.version).any(|c| self.now.starts_with(c))) }
+    pub fn is_new(&self, at: i64) -> bool { at <= self.since && commits(&self.version).next().map_or(self.first != self.now, |_| !self.now.split(' ').any(|n| is_in(n, &self.version))) }
     pub fn short(&self) -> &str { short(&self.now) }
     /// The one it was made from, as far as its version says that.
     pub fn was(&self) -> &str { commits(&self.version).next().map_or("", short) }
 }
+fn is_in(commit: &str, version: &str) -> bool { commits(version).any(|c| commit.starts_with(c)) }
 /// What in a version can only be a commit. One that's all digits may be a day as well.
 fn commits(version: &str) -> impl Iterator<Item = &str> {
     version.split(|c: char| !c.is_ascii_alphanumeric()).map(|w| w.strip_prefix('g').unwrap_or(w)).filter(|w| w.len() >= COMMIT && w.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && w.bytes().any(|b| b.is_ascii_alphabetic()))
@@ -270,19 +272,38 @@ fn gits(old: &[Git], lists: &Path) -> Vec<Git> {
     let was = |l: &Local| old.iter().find(|g| g.name == l.name && g.version == l.version && pacman::said(l, "INSTALLDATE").and_then(|t| t.parse::<i64>().ok()).is_none_or(|t| t <= g.since));
     let mut out = vec![];
     for c in own.chunks(ONCE) {
-        out.extend(std::thread::scope(|s| c.iter().map(|l| s.spawn(|| match project(l) {
+        out.extend(std::thread::scope(|s| c.iter().map(|l| s.spawn(|| match project(l, was(l).is_some_and(|g| g.is_new(g.since))) {
             Some(now) => Some(Git { first: was(l).map_or(&now, |g| &g.first).clone(), since: was(l).filter(|g| g.now == now).map_or(time, |g| g.since), name: l.name.clone(), version: l.version.clone(), now }),
             None => was(l).cloned(),
         })).collect::<Vec<_>>().into_iter().filter_map(|t| t.join().ok().flatten()).collect::<Vec<_>>()));
     }
     out
 }
-/// The last commit of what a package is made from.
-fn project(l: &Local) -> Option<String> {
+/// The last commits of what a package is made from. One that's `new` can't be anything else until it's made again, so it's only asked what it would be.
+fn project(l: &Local, new: bool) -> Option<String> {
     let base = pacman::said(l, "BASE").filter(|b| is_name(b))?;
     let s = web::get(&format!("{AUR}/cgit/aur.git/plain/.SRCINFO?h={}", bowu_core::escape(base.as_bytes())), INFO, SHORT.as_secs() as u32).ok()?;
-    let (url, at) = Info::read(&String::from_utf8_lossy(&s))?.sources().iter().find_map(|(s, _)| last_state(s))?;
-    head(&url, &at)
+    let mut v = moving(&Info::read(&String::from_utf8_lossy(&s))?, &base);
+    if new { if commits(&l.version).next().is_none() { return None; } v.truncate(1); }
+    states(&l.version, &v, |(url, at)| head(url, at))
+}
+/// All sources of which the last state counts. The one that's called like the package comes first, as its commit is the most likely one to be in the version.
+fn moving(i: &Info, base: &str) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = vec![];
+    for (s, _) in i.sources() { if let Some(x) = last_state(&s) && !v.contains(&x) { v.push(x); } }
+    v.sort_by_key(|(url, _)| url.trim_end_matches('/').rsplit('/').next().map(|n| n.trim_end_matches(GIT_END)) != Some(base.trim_end_matches(GIT)));
+    v
+}
+/// The last commits there, or just the one that's in the version: there may be more than a hundred to ask, and then it's as new as can be. None if it isn't and not all of them could be asked.
+fn states<T: Sync>(version: &str, v: &[T], ask: impl Fn(&T) -> Option<String> + Sync) -> Option<String> {
+    let (first, rest) = v.split_at_checked(1)?;
+    let mut all = vec![];
+    for c in std::iter::once(first).chain(rest.chunks(ONCE)) {
+        let now: Vec<Option<String>> = std::thread::scope(|s| c.iter().map(|x| s.spawn(|| ask(x))).collect::<Vec<_>>().into_iter().map(|t| t.join().ok().flatten()).collect());
+        if let Some(n) = now.iter().flatten().find(|n| is_in(n, version)) { return Some(n.clone()); }
+        for n in now { all.push(n?); }
+    }
+    Some(all.join(" "))
 }
 /// Where a source is, and which of its branches, if it's always the last state that counts.
 fn last_state(source: &str) -> Option<(String, String)> {
@@ -319,6 +340,27 @@ mod tests {
         let git = |version: &str, first: &str, now: &str| Git { name: "x-git".into(), version: version.into(), first: first.into(), now: now.into(), since: 5 }.is_new(5);
         assert!(!Git { first: "a".into(), now: "b".into(), since: 5, ..Default::default() }.is_new(6));
         assert!(!git("r1.ab12cd3-1", "f", "ab12cd3ffff") && git("r1.ab12cd3-1", "0", "0") && !git("20240101-1", "a", "a") && git("20240101-1", "a", "b"));
+    }
+    /// As in docker-git, cling-git and darling-git.
+    #[test]
+    fn made_from_several_projects() {
+        let info = |v: &str| Info::read(&format!("pkgbase = x\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n{}\npkgname = x\n", v.split(' ').map(|s| format!("\tsource = {s}\n")).collect::<String>())).unwrap();
+        let of = |v: &str, base: &str| moving(&info(v), base).into_iter().map(|(u, a)| format!("{} {a}", u.rsplit('/').next().unwrap())).collect::<Vec<_>>();
+        assert_eq!(of("git+https://github.com/docker/cli.git git+https://github.com/moby/moby.git git+https://github.com/krallin/tini.git#tag=v1 docker.sysusers", "docker-git"), ["cli.git HEAD", "moby.git HEAD"]);
+        assert_eq!(of("cling-llvm::git+https://a.org/llvm-project.git#branch=cling-llvm13 cling::git+https://a.org/cling.git#branch=master cling::git+https://a.org/cling.git#branch=master", "cling-git"), ["cling.git refs/heads/master", "llvm-project.git refs/heads/cling-llvm13"]);
+        // Whichever is at the commit in the version, and nobody is asked after that.
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let now = |version: &str, v: &[&str]| { asked.store(0, std::sync::atomic::Ordering::Relaxed); (states(version, v, |c| { asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed); (!c.is_empty()).then(|| c.to_string()) }), asked.load(std::sync::atomic::Ordering::Relaxed)) };
+        let git = |version: &str, now: Option<String>| Git { name: "x-git".into(), version: version.into(), first: "a1".into(), now: now.unwrap(), since: 5 }.is_new(5);
+        let (v, moby) = ("27.5.0+r51096+g2b7e859c4-1", ["aaaaaaaaaaaa", "2b7e859c4fff", "cccccccccccc"]);
+        assert!(!git(v, now(v, &moby).0) && git("r5.dddddddd-1", now("r5.dddddddd-1", &moby).0));
+        assert_eq!(now("r5.dddddddd-1", &moby), (Some(moby.join(" ")), 3));
+        let mut many = vec!["2b7e859c4fff"]; many.extend(["bbbbbbbbbbbb"; 153]);
+        assert_eq!(now(v, &many), (Some(many[0].into()), 1));
+        // One that can't be asked might be the one.
+        assert_eq!((now(v, &["aaaaaaaaaaaa", "", "cccccccccccc"]).0, now(v, &["aaaaaaaaaaaa", "", "2b7e859c4fff"]).0, now(v, &[]).0), (None, Some("2b7e859c4fff".into()), None));
+        // Without a commit in the version it's what has changed since then, in any of them.
+        assert!(git("20240101-1", now("20240101-1", &["a1", "b2"]).0) && !git("20240101-1", now("20240101-1", &["a1"]).0));
     }
     #[test]
     fn which_state_counts() {
@@ -391,6 +433,10 @@ mod tests {
     #[test]
     #[ignore = "needs the network"]
     fn asks_for_projects() {
-        for n in ["paru-git", "yay-git", "neovim-git", "niri-git", "no-such-one-git"] { println!("{n}: {:?}", web::get(&format!("{AUR}/cgit/aur.git/plain/.SRCINFO?h={n}"), INFO, 30).ok().and_then(|s| Info::read(&String::from_utf8_lossy(&s))).and_then(|i| i.sources().iter().find_map(|(s, _)| last_state(s))).map(|(u, a)| (head(&u, &a), u, a))); }
+for n in ["paru-git", "yay-git", "neovim-git", "niri-git", "docker-git", "cling-git", "darling-git", "no-such-one-git"] {
+            let v = web::get(&format!("{AUR}/cgit/aur.git/plain/.SRCINFO?h={n}"), INFO, 30).ok().and_then(|s| Info::read(&String::from_utf8_lossy(&s))).map(|i| (i.version.clone(), moving(&i, n))).unwrap_or_default();
+            let began = std::time::Instant::now();
+            println!("{n}: {} of {:?}: {:?}, {:?}", v.0, v.1.len(), states(&v.0, &v.1, |(u, a)| head(u, a)), began.elapsed());
+        }
     }
 }
