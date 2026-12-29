@@ -131,10 +131,10 @@ impl Manager {
             Act::Find => if self.finding { self.stop_finding(); } else { self.find(); },
             Act::View => self.view(if self.prefs.view == View::List { View::Cards } else { View::List }),
             Act::Ups => self.go(if self.tab == Tab::Up && !self.is_searching() { Tab::Get(0) } else { Tab::Up }),
-            Act::All => { let v = self.stock.updates().to_vec(); self.work(Job::Renew(v)); }
+            Act::All => self.work(Job::All),
             Act::Tab(t) => self.go(t),
             Act::Item(i) => { if !self.is_searching() { self.finding = false; } self.aim(i); }
-            Act::Get(i) => self.install(i), Act::Open(i) => self.open(i), Act::Renew(i) => self.work(Job::Renew(vec![i])),
+            Act::Get(i) => self.install(i), Act::Open(i) => self.open(i), Act::Renew(i) => self.renew(i),
             Act::Mark(i) | Act::Unmark(i) => self.mark(i),
             Act::Clear => self.chosen.clear(), Act::Full => { self.full ^= true; self.ui.chips.to(0.0); } Act::Many => self.many(),
             Act::Source => { let v = menu::sources(self); self.menu_by("source", v, 152.0, true); }
@@ -353,7 +353,7 @@ impl Manager {
         match k {
             Key::Enter if !w.is_repeat() => {
                 if list && !self.chosen.is_empty() { self.many(); }
-                else if list && let Some(i) = self.now() { match self.tab { Tab::Has => self.remove(), Tab::Up => self.work(Job::Renew(vec![i])), _ => self.install(i) } }
+                else if list && let Some(i) = self.now() { match self.tab { Tab::Has => self.remove(), Tab::Up => self.renew(i), _ => self.install(i) } }
                 else { self.main(); }
             }
             Key::Enter => {}
@@ -617,7 +617,7 @@ impl Program for Manager {
 pub mod tests {
     use super::*;
     use super::super::own::Own;
-    use super::super::stock::{MORE, Sort, Stock, nothing, tests::stock};
+    use super::super::stock::{MORE, PARTS, Sort, Stock, nothing, tests::{BASE, outdated, stock}};
     use super::super::work::News;
     use super::super::{file, seek, state::Msg};
     use std::sync::mpsc;
@@ -708,7 +708,7 @@ pub mod tests {
         v[3].base = "--upload-pack=x".into();
         let from = [(Kind::Aur, "AUR"), (Kind::Flat, "Flathub")].map(|(kind, n)| Source { kind, name: n.into() });
         let mut s = manager(View::List);
-        s.stock = Stock::new(Shelf::of(&write(1, &from, &v, &Orders::default())).unwrap(), vec![]);
+        s.stock = Stock::new(Shelf::of(&write(1, &from, &v, &Orders::default())).unwrap(), vec![], Default::default());
         s.work(Job::Install((0..6).collect()));
         assert_eq!(s.jobs, [Job::Install(vec![2, 5])]);
     }
@@ -731,8 +731,26 @@ pub mod tests {
         for i in [0, MORE] { s.mark(i); }
         s.many();
         assert_eq!(s.jobs, [Job::Remove(vec![0, MORE])]);
+        s.jobs.clear();
+        // One of a repository is never updated alone.
         s.work(Job::Renew(vec![0, 1]));
-        assert_eq!(s.jobs, [Job::Renew(vec![0])]);
+        assert!(s.jobs.is_empty());
+        let up = |mark: u8| { let mut s = manager(View::List); s.take(Msg::News(News::Stock(Box::new(outdated(mark)), true))); s.go(Tab::Up); s.settle(); for i in s.items.clone() { s.mark(i); } s };
+        let (mut s, chosen) = (up(0), |s: &Manager| s.chosen.iter().map(|i| s.stock.name(*i).to_owned()).collect::<Vec<_>>());
+        assert_eq!((names(&s), chosen(&s)), (format!("alpha delta-bin org.g.Gamma lib {BASE}"), vec!["delta-bin".to_owned(), "org.g.Gamma".into(), BASE.into()]));
+        s.many();
+        assert_eq!(s.jobs, [Job::Renew(vec![3, 6, PARTS])]);
+        // A dangerous one is only updated by somebody who says so after having read why.
+        let mut s = up(8);
+        assert_eq!((chosen(&s), s.danger(3), s.can_renew(3)), (vec!["org.g.Gamma".to_owned(), BASE.into()], Some(8), true));
+        s.pick(3, 3);
+        s.jobs.clear();
+        s.renew(3);
+        s.mark(3);
+        assert!(s.jobs.is_empty() && !s.chosen.contains(&3));
+        // It's no danger where it's only said what's installed.
+        s.go(Tab::Has);
+        assert_eq!(s.danger(3), None);
     }
 
     #[test]
@@ -762,7 +780,7 @@ pub mod tests {
         s.take(Msg::News(News::Stock(Box::new(stock()), true)));
         s.settle();
         assert_eq!((at(&s), s.items.len(), s.chosen.as_slice()), (was.as_str(), n, &[3][..]));
-        s.take(Msg::News(News::Stock(Box::new(Stock::new(nothing(), vec![])), false)));
+        s.take(Msg::News(News::Stock(Box::new(Stock::new(nothing(), vec![], Default::default())), false)));
         s.settle();
         assert!(s.now().is_none() && s.chosen.is_empty() && s.items.is_empty());
     }
@@ -770,11 +788,11 @@ pub mod tests {
     #[test]
     fn what_is_installed_is_not_all() {
         let mut s = manager(View::List);
-        let few = || Msg::News(News::Stock(Box::new(Stock::new(nothing(), vec![Own { name: "mine".into(), version: "1-1".into(), ..Default::default() }])), false));
+        let few = || Msg::News(News::Stock(Box::new(Stock::new(nothing(), vec![Own { name: "mine".into(), version: "1-1".into(), ..Default::default() }], Default::default())), false));
         let mut see = |m: Msg| { s.take(m); s.settle(); (s.items.len(), s.now().map(|i| s.stock.name(i).to_owned()).unwrap_or_default()) };
         // Nothing of it's shown until the list is there, or there won't be one.
         assert_eq!((see(few()), see(Msg::News(News::Stock(Box::new(stock()), true)))), ((0, String::new()), (11, "alpha".into())));
-        assert_eq!((see(few()), see(Msg::News(News::Done))), ((0, String::new()), (1, "mine".into())));
+        assert_eq!((see(few()), see(Msg::News(News::Done(false)))), ((0, String::new()), (1, "mine".into())));
         s.busy = true;
         s.go(Tab::Has);
         s.settle();

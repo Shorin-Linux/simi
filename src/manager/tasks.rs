@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bowu_core::ops::Progress;
 
@@ -15,7 +15,7 @@ use super::recipe::{self, Known, Make, Recipe, Wish};
 use super::review::{self, Level, Verdict};
 use super::{ai, setup};
 use super::state::{Dialog, Job, Manager, Msg};
-use super::stock::View;
+use super::stock::{By, View};
 use super::viewer::{self, Reading};
 use super::work::Ask;
 use crate::check::Item;
@@ -31,12 +31,17 @@ pub const LINES: Duration = Duration::from_millis(200);
 /// Whether it's flatpak's, and its name there or pacman's.
 pub type Name = (bool, String);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum What { Install, Remove }
+pub enum What { Install, Renew, Remove }
 impl What {
-    pub fn doing(self) -> &'static str { match self { What::Install => "正在安装", What::Remove => "正在卸载" } }
-    pub fn done(self) -> &'static str { match self { What::Install => "已安装", What::Remove => "已卸载" } }
-    pub fn failed(self) -> &'static str { match self { What::Install => "安装失败", What::Remove => "卸载失败" } }
+    pub fn verb(self) -> &'static str { match self { What::Install => "安装", What::Renew => "更新", What::Remove => "卸载" } }
+    pub fn doing(self) -> &'static str { match self { What::Install => "正在安装", What::Renew => "正在更新", What::Remove => "正在卸载" } }
+    pub fn done(self) -> &'static str { match self { What::Install => "已安装", What::Renew => "已更新", What::Remove => "已卸载" } }
+    pub fn failed(self) -> &'static str { match self { What::Install => "安装失败", What::Renew => "更新失败", What::Remove => "卸载失败" } }
 }
+/// What the job is called that updates all that the repositories have. No package can be called so.
+const WHOLE: &str = "*";
+/// So many from the AUR are looked up at once.
+static LOOKS: Gate = Gate::new(4);
 #[derive(Clone, PartialEq, Debug)]
 pub enum At {
     /** It's being found out what it takes. */ Look, /** Nobody has looked at its recipe yet, and the user hasn't said who's to do that. */ Choose(Vec<Item>), /** That one is looking. */ Review(Vec<Item>), /** These have to go for it, if the user agrees. */ Ask(Vec<Item>), /** So does a recipe nobody has looked through, or a dangerous one. */ Decide(Decide), Wait, Password, Run(Doing),
@@ -54,8 +59,8 @@ impl Decide {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Said { /** Nobody has looked at it. */ Nobody, /** The AI has. */ Judged(Verdict), /** It couldn't, for this reason. */ Failed(String), /** VAUR has, and takes it for so dangerous, for this reason. */ Unsafe(u8, String) }
 pub struct Task {
-    pub id: u64, pub name: Name, pub title: String, pub what: What, pub at: At, pub part: f32, /** It can still be stopped. */ pub free: bool, pub since: Instant, pub lines: Vec<String>,
-    log: Option<Arc<Log>>, seen: u64, /** What to begin with once the user agrees. */ ready: Option<Work>, /** How it's tried once more. */ again: Again, /** Whoever finds something out for it stops once it's gone. */ quit: Option<Quit>, /** The user was told that it's dangerous. */ knew: bool,
+    pub id: u64, pub name: Name, /** The packages it's for as well, or instead. */ pub more: Vec<String>, pub title: String, pub what: What, pub at: At, pub part: f32, /** It can still be stopped. */ pub free: bool, pub since: Instant, pub lines: Vec<String>,
+    log: Option<Arc<Log>>, seen: u64, /** What to begin with once the user agrees. */ ready: Option<Work>, /** How it's tried once more. */ again: Again, /** Whoever finds something out for it stops once it's gone. */ quit: Option<Quit>, /** The user was told that it's dangerous. */ knew: bool, /** It only begins once this one went well. */ after: Option<u64>,
 }
 #[derive(Clone, Debug)]
 enum Again { /** The one of that name in the list. */ Listed, File(PathBuf), /** What was decided about already, with what may go for it. */ Made(Arc<Make>, Vec<Item>) }
@@ -116,7 +121,7 @@ pub enum Looked {
 impl Manager {
     pub fn name_of(&self, i: u32) -> Name { (self.stock.kind(i) == Kind::Flat, self.stock.name(i).to_owned()) }
     pub fn task_named(&self, n: &Name) -> Option<&Task> { self.tasks.iter().find(|t| t.name == *n) }
-    pub fn task(&self, i: u32) -> Option<&Task> { if self.tasks.is_empty() { return None; } let (flat, name) = (self.stock.kind(i) == Kind::Flat, self.stock.name(i)); self.tasks.iter().find(|t| t.name.0 == flat && t.name.1 == name) }
+    pub fn task(&self, i: u32) -> Option<&Task> { if self.tasks.is_empty() { return None; } let (flat, name) = (self.stock.kind(i) == Kind::Flat, self.stock.name(i)); let own = |t: &&Task| t.name.0 == flat && t.name.1 == name; self.tasks.iter().find(own).or_else(|| self.tasks.iter().find(|t| t.name.0 == flat && t.more.iter().any(|m| m == name))) }
     pub fn task_mut(&mut self, id: u64) -> Option<&mut Task> { self.tasks.iter_mut().find(|t| t.id == id) }
     /// How many haven't come to an end.
     pub fn at_work(&self) -> usize { self.tasks.iter().filter(|t| t.is_on()).count() }
@@ -130,7 +135,7 @@ impl Manager {
         let id = self.next_id();
         self.tasks.retain(|t| t.name != name);
         self.over.retain(|o| o.name != name);
-        self.tasks.push(Task { id, name, title, what, at: At::Look, part: 0.0, free: true, since: Instant::now(), lines: vec![], log: None, seen: 0, ready: None, again, quit: None, knew: false });
+        self.tasks.push(Task { id, name, more: vec![], title, what, at: At::Look, part: 0.0, free: true, since: Instant::now(), lines: vec![], log: None, seen: 0, ready: None, again, quit: None, knew: false, after: None });
         Some(id)
     }
     /// Finds something out on another thread. Without anybody who'd do it there's nothing to find out.
@@ -142,9 +147,57 @@ impl Manager {
             Job::Install(v) => for i in v { self.get(i, false); },
             Job::Remove(v) => self.remove_many(v),
             Job::File(p) => self.get_file(p),
-            // That's for the next stage.
-            Job::Renew(_) => {}
+            Job::Renew(v) => for i in v { self.renew_one(i, None); },
+            Job::All => {
+                // Whatever is built should find the new system, so that's first.
+                let whole = self.renew_whole(false).or_else(|| self.task_named(&(false, WHOLE.into())).filter(|t| t.is_on()).map(|t| t.id));
+                for i in self.stock.updates().to_vec() { if !self.is_unsafe(i) { self.renew_one(i, whole); } }
+            }
         }
+    }
+    /// All that the repositories have in a newer version, and what that is called.
+    fn whole(&self) -> (Vec<String>, String) {
+        let v: Vec<u32> = self.stock.updates().iter().copied().filter(|i| self.stock.new_one(*i).is_some_and(|n| n.by == By::Repo)).collect();
+        (v.iter().map(|i| self.stock.name(*i).to_owned()).collect(), if let [one] = v[..] { self.stock.title(one).to_owned() } else { format!("{} 个软件", v.len()) })
+    }
+    fn renew_whole(&mut self, anyway: bool) -> Option<u64> {
+        let (more, title) = self.whole();
+        if more.is_empty() { return None; }
+        let id = self.note((false, WHOLE.into()), title, What::Renew, Again::Listed)?;
+        if let Some(t) = self.task_mut(id) { t.more = more; }
+        self.anyway(id, anyway);
+        let cache = self.cache.clone();
+        self.look(move || Looked::Get(id, takes_whole(cache)));
+        Some(id)
+    }
+    /// It's only now known what there is, and nothing has been done about it.
+    pub fn recount(&mut self) {
+        let (more, title) = self.whole();
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.name.1 == WHOLE && matches!(t.at, At::Look | At::Ask(_) | At::Wait | At::Password)).filter(|_| !more.is_empty()) { (t.more, t.title) = (more, title); }
+    }
+    /// One that isn't from the repositories, `after` those.
+    fn renew_one(&mut self, i: u32, after: Option<u64>) {
+        let Some(new) = self.stock.new_one(i).filter(|n| n.by != By::Repo) else { return };
+        if self.task(i).is_some_and(Task::is_on) { return; }
+        let (by, refs, name, title, knew) = (new.by, new.refs.clone(), self.name_of(i), self.stock.title(i).to_owned(), self.is_unsafe(i));
+        // Whatever comes from the same recipe is built with it, and needs to be of the same version most of the time.
+        let base = |i: u32| Some(self.stock.base(i)).filter(|b| !b.is_empty()).unwrap_or(self.stock.name(i)).to_owned();
+        let more = if by == By::Flat { vec![] } else { let own = base(i); self.stock.updates().iter().copied().filter(|o| *o != i && self.stock.new_one(*o).is_some_and(|n| matches!(n.by, By::Aur | By::Git)) && base(*o) == own).map(|o| self.stock.name(o).to_owned()).collect() };
+        let Some(id) = self.note(name, title, What::Renew, Again::Listed) else { return };
+        if by == By::Flat { return self.queue(id, Work::Flats(refs), false); }
+        let Some(t) = self.task_mut(id) else { return };
+        (t.more, t.knew, t.after) = (more, knew, after);
+        // One that's built from a project's last state may have the same version and be another one all the same.
+        if after.is_some() { t.at = At::Wait; } else { self.look_up(id, by == By::Aur); }
+    }
+    /// Finds out what building one that's from the AUR takes.
+    fn look_up(&mut self, id: u64, skip: bool) {
+        let (quit, p) = Quit::new();
+        let Some(t) = self.task_mut(id) else { return };
+        (t.quit, t.at, t.after) = (Some(quit), At::Look, None);
+        let names = if t.what == What::Renew { std::iter::once(t.name.1.clone()).chain(t.more.iter().cloned()).collect() } else { super::front::together(&t.name.1) };
+        let w = self.wish(names);
+        self.look(move || Looked::Make(id, { let _turn = LOOKS.enter(); made(&w, skip, &p) }));
     }
     fn get(&mut self, i: u32, anyway: bool) {
         let (name, title, kind) = (self.name_of(i), self.stock.title(i).to_owned(), self.stock.kind(i));
@@ -158,17 +211,15 @@ impl Manager {
         self.look(move || Looked::Get(id, { let more = pacman::there(&super::front::together(&name.1)[1..]); takes(std::iter::once(format!("{from}/{}", name.1)).chain(more.into_iter().map(|t| format!("{}/{}", t.repo, t.name))).collect()) }));
     }
     fn get_made(&mut self, i: u32, name: Name, title: String) {
-        let Some(id) = self.note(name.clone(), title, What::Install, Again::Listed) else { return };
-        let (quit, p) = Quit::new();
+        let Some(id) = self.note(name, title, What::Install, Again::Listed) else { return };
         let knew = self.danger(i).is_some();
-        if let Some(t) = self.task_mut(id) { (t.quit, t.knew) = (Some(quit), knew); }
-        let w = self.wish(name.1);
-        self.look(move || Looked::Make(id, made(&w, &p)));
+        if let Some(t) = self.task_mut(id) { t.knew = knew; }
+        self.look_up(id, false);
     }
     /// What's asked for with one of the AUR's, with the recipes that were read already.
-    fn wish(&mut self, name: String) -> Wish {
+    fn wish(&mut self, names: Vec<String>) -> Wish {
         self.seen.retain(|s| s.0.elapsed() < FRESH);
-        Wish { names: super::front::together(&name), from: self.prefs.aur, cache: self.cache.clone(), seen: self.seen.iter().map(|s| s.1.clone()).collect() }
+        Wish { names, from: self.prefs.aur, cache: self.cache.clone(), seen: self.seen.iter().map(|s| s.1.clone()).collect() }
     }
     /// Shows the files that would be built.
     pub fn read(&mut self) {
@@ -214,8 +265,8 @@ impl Manager {
         let Some(t) = self.task_mut(id) else { return };
         (t.at, t.ready) = (At::Wait, None);
         if let Work::Make { make, gone } = &w { t.again = Again::Made(make.clone(), gone.clone()); }
-        let title = t.title.clone();
-        if let Some(l) = &self.lanes { l.add(id, title, w, anyway); }
+        let (title, what) = (t.title.clone(), t.what);
+        if let Some(l) = &self.lanes { l.add(id, title, what, w, anyway); }
     }
 
     /// Asks whether the program that's shown is to go.
@@ -261,16 +312,17 @@ impl Manager {
 
     pub fn stop_task(&mut self, id: u64) {
         let Some(t) = self.task_mut(id) else { return };
-        match t.at { At::Look | At::Choose(_) | At::Review(_) | At::Ask(_) | At::Decide(_) | At::Failed(_) => self.drop_task(id), At::Done(_) => {} _ => if let Some(l) = &self.lanes { l.stop(id); } }
+        match t.at { At::Wait if t.after.is_some() => self.drop_task(id), At::Look | At::Choose(_) | At::Review(_) | At::Ask(_) | At::Decide(_) | At::Failed(_) => self.drop_task(id), At::Done(_) => {} _ => if let Some(l) = &self.lanes { l.stop(id); } }
     }
-    fn drop_task(&mut self, id: u64) { self.tasks.retain(|t| t.id != id); if self.loose == Some(id) { self.loose = None; } }
+    /// What waits for it has nothing to wait for any more.
+    fn drop_task(&mut self, id: u64) { self.tasks.retain(|t| t.id != id && t.after != Some(id)); if self.loose == Some(id) { self.loose = None; } }
     /// What the user has been asked is fine.
     pub fn agree_task(&mut self, id: u64) {
         let Some(t) = self.task_mut(id) else { return };
         let (At::Ask(go) | At::Decide(Decide { go, .. })) = &t.at else { return };
         let go = go.clone();
         let Some(mut w) = t.ready.take() else { return };
-        if let Work::Get { gone, .. } | Work::File { gone, .. } | Work::Make { gone, .. } = &mut w { *gone = go; }
+        if let Work::Get { gone, .. } | Work::File { gone, .. } | Work::Make { gone, .. } | Work::Renew { gone, .. } = &mut w { *gone = go; }
         let anyway = self.anyway.contains(&id);
         self.queue(id, w, anyway);
     }
@@ -283,14 +335,16 @@ impl Manager {
         let anyway = matches!(t.at, At::Failed(Why::Pacman(Trouble::Left)));
         match (t.what, t.again) {
             // What was built and decided about stays so. Only if it's not there any more, or the system has changed, all of that is looked at anew.
-            (What::Install, Again::Made(make, gone)) if matches!(&t.at, At::Failed(Why::Build | Why::NoAgent | Why::Pacman(Trouble::Offline | Trouble::Server | Trouble::Space | Trouble::Write | Trouble::Locked | Trouble::Left))) => if let Some(id) = self.note(t.name, t.title, What::Install, Again::Listed) { self.queue(id, Work::Make { make, gone }, anyway); },
+            (What::Install | What::Renew, Again::Made(make, gone)) if matches!(&t.at, At::Failed(Why::Build | Why::NoAgent | Why::Pacman(Trouble::Offline | Trouble::Server | Trouble::Space | Trouble::Write | Trouble::Locked | Trouble::Left))) => if let Some(id) = self.note(t.name, t.title, t.what, Again::Listed) { if let Some(n) = self.task_mut(id) { n.more = t.more; } self.queue(id, Work::Make { make, gone }, anyway); },
             (What::Install, Again::File(p)) => { self.dropped(p); }
+            (What::Renew, _) if t.name.1 == WHOLE => { let id = self.renew_whole(anyway); if self.loose.is_some() { self.loose = id; } }
+            (What::Renew, _) => if let Some(i) = self.stock.find(t.name.0, &t.name.1) { self.renew_one(i, None); },
             (What::Install, _) => if let Some(i) = self.stock.find(t.name.0, &t.name.1) { self.get(i, anyway); },
             (What::Remove, _) => if let Some(i) = self.stock.find(t.name.0, &t.name.1) { self.leave(i); },
         }
     }
     /// One that failed isn't kept any longer than somebody looks at it.
-    fn forget(&mut self, n: &Name) { self.tasks.retain(|t| t.name != *n || t.is_on()); }
+    fn forget(&mut self, n: &Name) { self.tasks.retain(|t| t.name != *n && !(t.name.0 == n.0 && t.more.contains(&n.1)) || t.is_on()); }
     pub fn forget_shown(&mut self) { if let Some(i) = self.now() { let n = self.name_of(i); self.forget(&n); } if let Some(id) = self.loose.take() { self.tasks.retain(|t| t.id != id || t.is_on()); } }
 
     /// Has the one the user has chosen look at the recipes of this one that nobody has looked at. If nobody is chosen it waits for that.
@@ -338,7 +392,16 @@ impl Manager {
             Looked::Get(id, r) => {
                 let anyway = self.anyway.contains(&id);
                 let Some(t) = self.tasks.iter_mut().find(|t| t.id == id && t.at == At::Look) else { return };
-                match r { Err(w) => t.at = At::Failed(w), Ok((w, go)) if go.is_empty() => self.queue(id, w, anyway), Ok((w, go)) => (t.ready, t.at) = (Some(w), At::Ask(go)) }
+                match r {
+                    Err(w) => self.fail(id, w),
+                    Ok((w, go)) if go.is_empty() => self.queue(id, w, anyway),
+                    Ok((w, go)) => {
+                        let whole = t.name.1 == WHOLE;
+                        (t.ready, t.at) = (Some(w), At::Ask(go));
+                        // It's about all of them, so it's asked whatever is shown.
+                        if whole && self.leaving.is_none() { self.loose = Some(id); }
+                    }
+                }
             }
             Looked::Make(id, r) => {
                 let anyway = self.anyway.contains(&id);
@@ -386,15 +449,20 @@ impl Manager {
             // The list has to know as well before it's over. Otherwise it would be installed and not installed for a moment.
             News::Over(Ok(say)) => { (t.at, t.part, t.free) = (At::Done(say), 1.0, false); self.ask(Ask::Over); }
             News::Over(Err(End::Back)) => self.drop_task(id),
-            News::Over(Err(End::Why(w))) => { t.hear(); (t.at, t.free) = (At::Failed(w), false); }
+            News::Over(Err(End::Why(w))) => { t.hear(); t.free = false; self.fail(id, w); }
         }
     }
+    fn fail(&mut self, id: u64, w: Why) { if let Some(t) = self.task_mut(id) { t.at = At::Failed(w); } self.tasks.retain(|t| t.after != Some(id)); }
     /// There's a new list: what was done is over now.
     pub fn settle_tasks(&mut self) {
         let (done, left): (Vec<Task>, Vec<Task>) = std::mem::take(&mut self.tasks).into_iter().partition(|t| matches!(t.at, At::Done(_)));
         self.tasks = left;
         for t in done {
             let At::Done(say) = t.at else { continue };
+            for n in self.tasks.iter().filter(|n| n.after == Some(t.id)).map(|n| (n.id, n.name.clone())).collect::<Vec<_>>() {
+                // It may be in a repository by now, or have come with something else.
+                match self.stock.find(false, &n.1.1).and_then(|i| self.stock.new_one(i)).map(|n| n.by) { Some(by @ (By::Aur | By::Git)) => self.look_up(n.0, by == By::Aur), _ => self.drop_task(n.0) }
+            }
             // Not in any list until now.
             if self.loose == Some(t.id) { self.loose = None; if let Some(i) = self.stock.find(t.name.0, &t.name.1) { self.show(i); } }
             self.over.insert(0, Over { name: t.name, title: t.title, say: say.unwrap_or_else(|| t.what.done().into()) });
@@ -425,9 +493,25 @@ impl Manager {
     }
 }
 
-/// What installing one from the AUR takes, and what would have to go for it. None of its files has done anything by then.
-fn made(w: &Wish, p: &Progress) -> Result<(Arc<Make>, Vec<Item>), Why> {
-    let m = recipe::resolve(w, p)?;
+/// Lets only so many in at once.
+struct Gate { most: usize, inside: std::sync::Mutex<usize>, left: std::sync::Condvar }
+impl Gate {
+    const fn new(most: usize) -> Self { Gate { most, inside: std::sync::Mutex::new(0), left: std::sync::Condvar::new() } }
+    fn enter(&self) -> Inside<'_> { let mut n = self.inside.lock().unwrap(); while *n >= self.most { n = self.left.wait(n).unwrap(); } *n += 1; Inside(self) }
+}
+struct Inside<'a>(&'a Gate);
+impl Drop for Inside<'_> { fn drop(&mut self) { *self.0.inside.lock().unwrap() -= 1; self.0.left.notify_one(); } }
+
+/// What updating all of the repositories takes, by lists that are of right now, and what goes for something new. Without a network it's by those there are, and what's missing shows later.
+fn takes_whole(cache: PathBuf) -> Result<(Work, Vec<Item>), Why> {
+    super::fresh::refresh(&cache, SystemTime::now());
+    let w = super::fresh::whole(&cache, &pacman::locals())?;
+    Ok((Work::Renew { cache, gone: vec![] }, w.gone.into_iter().map(|g| g.0).collect()))
+}
+/// What installing one from the AUR takes, and what would have to go for it. None of its files has done anything by then. `skip`: if it's there in that version by then nothing is left to do.
+fn made(w: &Wish, skip: bool, p: &Progress) -> Result<(Arc<Make>, Vec<Item>), Why> {
+    if p.cancel.load(Relaxed) { return Err(Why::Say(String::new())); }
+    let m = Make { skip, ..recipe::resolve(w, p)? };
     let l = pacman::locals();
     let new = m.as_locals();
     let go = may_go(&pacman::Plan { conflicts: pacman::conflicts(&new, &l), new, ..Default::default() }, &[&m.name], &l)?;
@@ -533,18 +617,66 @@ fn needed_by(n: &str, go: &[String], l: &[pacman::Local]) -> Vec<String> {
 mod tests {
     use super::*;
     use super::super::input::tests::manager;
-    use super::super::stock::tests::stock;
+    use super::super::stock::tests::{outdated, stock};
     use super::super::work;
 
     fn over(s: &mut Manager, id: u64, r: Result<Option<String>, End>) { s.job_news(id, News::Over(r)); }
     fn make(name: &str, parts: &[(&str, Known)]) -> Arc<Make> {
         let of = |n: &str, k: &Known| recipe::Part { recipe: recipe::tests::recipe(&format!("pkgbase = {n}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = {n}\n"), k.clone()), names: vec![n.into()], stays: vec![n.into()] };
-        Arc::new(Make { name: name.into(), parts: parts.iter().map(|(n, k)| of(n, k)).collect(), near: vec![], keep: vec![], built: Default::default() })
+        Arc::new(Make { name: name.into(), own: vec![name.into()], skip: false, parts: parts.iter().map(|(n, k)| of(n, k)).collect(), near: vec![], keep: vec![], built: Default::default() })
     }
     fn verdict(level: Level) -> Verdict { Verdict { level, says: "x".into(), found: vec![] } }
     fn list(s: &mut Manager) { s.take(Msg::News(work::News::Stock(Box::new(stock()), true))); s.settle(); }
     fn item(n: &str) -> Item { Item { repo: "local".into(), name: n.into(), version: "1-1".into() } }
 
+    #[test]
+    fn all_of_the_repositories_is_one_job() {
+        let new = |mark: u8| { let mut s = manager(View::List); s.take(Msg::News(work::News::Stock(Box::new(outdated(mark)), true))); s.go(super::super::stock::Tab::Up); s.settle(); s };
+        let mut s = new(0);
+        let of = |s: &Manager| s.tasks.iter().map(|t| format!("{} {}", t.title, t.phase(true))).collect::<Vec<_>>().join(", ");
+        for _ in 0..2 { s.work(Job::All); }
+        // What's built comes after it. flatpak has nothing to do with that.
+        assert_eq!(of(&s), "2 个软件 准备中, Delta 等待中, Gamma 等待中, Base 等待中");
+        assert!(!s.can_renew_all());
+        let (id, flat) = (s.tasks[0].id, s.tasks[2].id);
+        let lib = s.stock.find(false, "lib").unwrap();
+        assert!([0, lib].iter().all(|i| s.task(*i).map(|t| t.id) == Some(id)));
+        let work = || Work::Renew { cache: "/x".into(), gone: vec![] };
+        // It's asked about whatever is shown just then.
+        s.pick(6, 6);
+        s.looked(Looked::Get(id, Ok((work(), vec![item("ub")]))));
+        assert_eq!((s.shown_task().map(|t| t.id), s.tasks[0].at.clone()), (Some(id), At::Ask(vec![item("ub")])));
+        s.agree_task(id);
+        assert_eq!(s.tasks[0].at, At::Wait);
+        // Then the others go on, and only once the list knows.
+        over(&mut s, id, Ok(None));
+        assert_eq!(s.tasks[1].at, At::Wait);
+        s.settle_tasks();
+        assert_eq!((s.tasks.len(), &s.tasks[0].at, s.over[0].say.as_str(), s.over[0].title.as_str()), (3, &At::Look, "已更新", "2 个软件"));
+        assert!(s.task_mut(flat).is_some());
+        // If it doesn't come to it, neither do those.
+        for r in [Err(End::Back), Err(End::Why(Why::Say("x".into())))] {
+            let mut s = new(0);
+            s.work(Job::All);
+            let id = s.tasks[0].id;
+            s.looked(Looked::Get(id, Ok((work(), vec![]))));
+            let failed = !matches!(r, Err(End::Back));
+            over(&mut s, id, r);
+            assert_eq!(of(&s), if failed { "2 个软件 更新失败, Gamma 等待中, Base 等待中" } else { "Gamma 等待中, Base 等待中" });
+            // Somebody has seen it, and it's tried again as a whole.
+            if failed { s.pick(lib, lib); s.again(id); assert_eq!(s.tasks.iter().filter(|t| t.more == ["alpha", "lib"]).count(), 1); }
+        }
+        // One that waits can be taken back alone, and a dangerous one isn't even there.
+        let mut s = new(0);
+        s.work(Job::All);
+        s.stop_task(s.tasks[1].id);
+        assert_eq!(s.tasks.len(), 3);
+        let mut s = new(8);
+        s.work(Job::All);
+        assert_eq!(of(&s), "2 个软件 准备中, Gamma 等待中, Base 等待中");
+        s.work(Job::Renew(vec![3]));
+        assert!(s.task(3).is_some_and(|t| t.knew && t.what == What::Renew));
+    }
     #[test]
     fn from_the_press_to_the_list() {
         let mut s = manager(View::List);

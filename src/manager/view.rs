@@ -16,7 +16,7 @@ use super::setup::Line;
 use super::shelf::Kind;
 use super::signs::{KINDS, Sign};
 use super::state::{Act, Dialog, Manager, Strip};
-use super::stock::{Tab, View};
+use super::stock::{PARTS, Tab, View};
 use super::tone::Tone;
 use crate::look::a;
 
@@ -189,7 +189,7 @@ fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
     if alone { return v.child(look_of(s, l)); }
     let n = s.stock.updates().len();
     let on = s.tab == Tab::Up && !s.is_searching();
-    if on && n > 0 { v = v.child(button(s, l, "all", "全部更新", Kindly::Plain, Act::All)).child(el().w(2.0)); }
+    if on && s.can_renew_all() { v = v.child(button(s, l, "all", "全部更新", Kindly::Plain, Act::All)).child(el().w(2.0)); }
     v = v.children(super::pages::switch(s, l));
     if n > 0 { v = v.child(flat(s, l, "ups", &format!("{n} 个更新"), Sign::Ups, Some(n), on, Act::Ups)); }
     v.child(look_of(s, l))
@@ -256,7 +256,7 @@ fn none(s: &Manager, l: &Tone) -> Vec<El> {
         if s.tab == Tab::Has { v.extend([el().h(14.0), button(s, l, "wider", "搜索全部软件", Kindly::Plain, Act::Wider)]); }
         return v;
     }
-    match s.tab { Tab::Up => say("软件已是最新"), Tab::Hot if s.asking => wait("正在获取热门软件"), Tab::Hot => say("无法获取热门软件"), _ => say("没有软件") }
+    match s.tab { Tab::Up if s.busy => wait("正在检查更新"), Tab::Up if s.missed => say("无法检查更新"), Tab::Up => say("软件已是最新"), Tab::Hot if s.asking => wait("正在获取热门软件"), Tab::Hot => say("无法获取热门软件"), _ => say("没有软件") }
 }
 /// Something goes on, nobody knows for how long.
 pub fn turning(s: &Manager, l: &Tone) -> El { let (ring, arc) = s.ui.turning(&s.pics); el().size(14.0, 14.0).child(picture(Some(ring), 14.0, l.full).pin(Some(0.0), Some(0.0), None, None)).child(picture(Some(arc), 14.0, l.accent).pin(Some(0.0), Some(0.0), None, None)) }
@@ -404,6 +404,8 @@ fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
     }
     let one = |key: &str, n: &str, how: Kindly, act: Act| button(s, l, key, n, how, act).grow(1.0);
     let act = row().w_full().gap(8.0).children(match (has, bad) {
+        // What programs run on goes once none of them needs it any more.
+        (Some(_), _) if i >= PARTS => vec![],
         (Some(o), _) => vec![Some(one("remove", "卸载", Kindly::Red, Act::Remove)), o.entry.is_some().then(|| one("start", "打开", Kindly::Plain, Act::Start))],
         (None, Some(_)) => vec![Some(one("install", "仍然安装", Kindly::Red, Act::Install))],
         _ => vec![Some(one("install", "安装", Kindly::Main, Act::Install))],

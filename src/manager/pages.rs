@@ -44,8 +44,13 @@ pub fn busy(s: &Manager, l: &Tone, i: Option<u32>, size: f32, line: f32, out: f3
 fn cube(s: &Manager, l: &Tone, size: f32, line: f32) -> El { row().size(size, size).center().child(picture(Some(s.pics.sign(Sign::Cube, size * 0.8, line)), size * 0.8, l.mute)) }
 /// The icon of what a job is for.
 fn icon(s: &Manager, l: &Tone, t: &Task, size: f32) -> El {
-    let i = s.stock.find(t.name.0, &t.name.1);
+    let i = whose(s, t).0;
     if t.is_on() { busy(s, l, i, size, 1.1, OUT, t.part) } else { i.map_or_else(|| cube(s, l, size, 1.1), |i| face(s, l, i, size, 1.1)) }
+}
+
+/// What a job is about: all of what it's for, unless the details are just about one of those.
+fn whose(s: &Manager, t: &Task) -> (Option<u32>, String) {
+    match s.now().filter(|i| s.loose.is_none() && t.more.iter().any(|m| m == s.stock.name(*i))) { Some(i) => (Some(i), s.stock.title(i).to_owned()), None => (s.stock.find(t.name.0, &t.name.1).or_else(|| if let [one] = &t.more[..] { s.stock.find(false, one) } else { None }), t.title.clone()) }
 }
 
 /// What the details show instead of the program, if there's something.
@@ -59,13 +64,13 @@ pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<E
             At::Ask(go) => {
                 let i = s.stock.find(t.name.0, &t.name.1);
                 let old = go.iter().map(|g| format!("{} {}", g.name, g.version)).collect::<Vec<_>>().join("\n");
-                let e = e.child(head(i.map_or_else(|| cube(s, l, 56.0, 1.1), |i| face(s, l, i, 56.0, 1.1)), l, format!("安装 {}？", t.title), String::new())).child(facts(l, vec![("替换", said(old, l.ink))]));
-                done(e, vec![one("no", "取消", Kindly::Plain, Act::Stop(t.id)), one("yes", "安装", Kindly::Main, Act::Agree(t.id))])
+                let e = e.child(head(i.map_or_else(|| cube(s, l, 56.0, 1.1), |i| face(s, l, i, 56.0, 1.1)), l, format!("{} {}？", t.what.verb(), t.title), String::new())).child(facts(l, vec![("替换", said(old, l.ink))]));
+                done(e, vec![one("no", "取消", Kindly::Plain, Act::Stop(t.id)), one("yes", t.what.verb(), Kindly::Main, Act::Agree(t.id))])
             }
             At::Review(_) => done(e.child(name(s, l, t)).child(row().gap(8.0).center_y().child(turning(s, l)).child(self::t("正在审查", l.mute).line(LINE))), vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))]),
-            At::Decide(d) => done(decide(s, l, e, t, d), [d.has_failed().then(|| one("again", "重试", Kindly::Plain, Act::Judge(t.id))), Some(if d.is_calm() { one("yes", "安装", Kindly::Main, Act::Agree(t.id)) } else { one("yes", "仍然安装", Kindly::Red, Act::Agree(t.id)) })].into_iter().flatten().collect()),
-            At::Failed(w) => done(middle(s, l, e, t, format!("{} {}", t.title, t.what.failed()), crate::view::why(w)), [t.log_file().map(|_| one("log", "查看日志", Kindly::Plain, Act::Log(t.id))), Some(if matches!(w, Why::Never(_)) { one("no", "关闭", Kindly::Plain, Act::Stop(t.id)) } else { one("again", "重试", Kindly::Main, Act::Again(t.id)) })].into_iter().flatten().collect()),
-            _ => done(middle(s, l, e, t, if t.has_begun() { format!("{} {}", t.what.doing(), t.title) } else { t.title.clone() }, t.phase(false)), if can_stop(t) { vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))] } else { vec![] }),
+            At::Decide(d) => done(decide(s, l, e, t, d), [d.has_failed().then(|| one("again", "重试", Kindly::Plain, Act::Judge(t.id))), Some(if d.is_calm() { one("yes", t.what.verb(), Kindly::Main, Act::Agree(t.id)) } else { one("yes", &format!("仍然{}", t.what.verb()), Kindly::Red, Act::Agree(t.id)) })].into_iter().flatten().collect()),
+            At::Failed(w) => done(middle(s, l, e, t, format!("{} {}", whose(s, t).1, t.what.failed()), crate::view::why(w)), [t.log_file().map(|_| one("log", "查看日志", Kindly::Plain, Act::Log(t.id))), Some(if matches!(w, Why::Never(_)) { one("no", "关闭", Kindly::Plain, Act::Stop(t.id)) } else { one("again", "重试", Kindly::Main, Act::Again(t.id)) })].into_iter().flatten().collect()),
+            _ => done(middle(s, l, e, t, if t.has_begun() { format!("{} {}", t.what.doing(), whose(s, t).1) } else { whose(s, t).1 }, t.phase(false)), if can_stop(t) { vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))] } else { vec![] }),
         });
     }
     let v = s.leaving.as_ref()?;
@@ -148,7 +153,7 @@ fn middle(s: &Manager, l: &Tone, e: El, t: &Task, title: String, say: String) ->
         .children((!t.lines.is_empty()).then_some(log))
 }
 /// There's a button for it, which there never is while something is being removed.
-fn can_stop(t: &Task) -> bool { t.is_on() && t.free && (t.what == What::Install || !t.has_begun()) }
+fn can_stop(t: &Task) -> bool { t.is_on() && t.free && (t.what != What::Remove || !t.has_begun()) }
 
 /// What opens the list of jobs.
 pub fn switch(s: &Manager, l: &Tone) -> Option<El> {

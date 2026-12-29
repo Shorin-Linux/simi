@@ -71,7 +71,7 @@ pub fn flatpaks() -> [PathBuf; 2] {
 pub fn cache() -> PathBuf { bowu_core::cache_dir().join("simi") }
 
 /// The same from one start to the next, which the standard one doesn't promise.
-struct Fnv(u64);
+pub(super) struct Fnv(u64);
 impl Default for Fnv { fn default() -> Self { Fnv(0xcbf2_9ce4_8422_2325) } }
 impl Hasher for Fnv {
     fn finish(&self) -> u64 { self.0 }

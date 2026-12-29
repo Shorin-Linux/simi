@@ -4,6 +4,7 @@ mod ai;
 pub mod choose;
 pub mod fetch;
 mod file;
+mod fresh;
 pub mod front;
 pub mod gather;
 mod helper;
@@ -65,11 +66,11 @@ pub fn run() {
     });
     // The window is gone, but what was asked for is still done.
     let (mut fine, mut say): (Vec<String>, Vec<String>) = (vec![], vec![]);
-    for (title, removed, r) in lanes.finish() {
+    for (title, what, r) in lanes.finish() {
         match r {
-            Ok(None) => fine.push(format!("{} {title}", if removed { "已卸载" } else { "已安装" })),
+            Ok(None) => fine.push(format!("{} {title}", what.done())),
             Ok(Some(s)) => say.push(format!("{title} {s}")),
-            Err(e) => if let crate::install::End::Why(w) = e { say.push(format!("{title} {}：{}", if removed { "卸载失败" } else { "安装失败" }, crate::view::why(&w))); },
+            Err(e) => if let crate::install::End::Why(w) = e { say.push(format!("{title} {}：{}", what.failed(), crate::view::why(&w))); },
         }
     }
     // Once, for all of it, and what went wrong first.

@@ -19,7 +19,7 @@ use super::setup::{Line, Setup};
 use super::pics::Pics;
 use super::prefs::{Prefs, Review};
 use super::shelf::Kind;
-use super::stock::{Liked, Sort, Stock, Tab, View, nothing};
+use super::stock::{By, Liked, MORE, Sort, Stock, Tab, View, nothing};
 use super::tasks::{Leaving, Looked, Many, Over, Task};
 use super::tone::{Tone, tone};
 use super::work::{self, Ask, News};
@@ -49,7 +49,7 @@ impl Strip { pub fn key(self) -> &'static str { match self { Strip::List => "bar
 
 /// What's to be done to the system. Everything that asks for it ends in `Manager::work`.
 #[derive(Clone, PartialEq, Debug)]
-pub enum Job { Install(Vec<u32>), Remove(Vec<u32>), Renew(Vec<u32>), /** A file, or what it stands for if that isn't in any list. */ File(PathBuf) }
+pub enum Job { Install(Vec<u32>), Remove(Vec<u32>), /** What isn't from the repositories. */ Renew(Vec<u32>), /** Updates everything that's safe. */ All, /** A file, or what it stands for if that isn't in any list. */ File(PathBuf) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dialog { Settings, /** Who's to look at recipes, once there's one that needs it. */ Review, File, /** Whether several go, with what goes along. */ Many, /** What would be built. */ Files }
@@ -58,7 +58,7 @@ pub enum Msg { News(News), Popular(Result<Vec<Liked>, Miss>), Picture(Got), /** 
 
 pub struct Manager {
     pub theme: Theme, pub tone: Tone, pub pics: Pics, pub prefs: Prefs, pub stock: Stock,
-    /** Nothing has been read yet, or only what's installed. */ pub blank: bool, pub bare: bool, /** Something is being fetched or made. */ pub busy: bool,
+    /** Nothing has been read yet, or only what's installed. */ pub blank: bool, pub bare: bool, /** Something is being fetched or made. */ pub busy: bool, /** It isn't known whether there's anything newer. */ pub missed: bool,
     pub tab: Tab, pub words: TextEdit, pub finding: bool, /** What's searched for. */ pub sought: Vec<String>,
     /** What the list shows, and whether that has to be worked out again. */ pub items: Vec<u32>, stale: bool, /** Counts the lists, so that a frame knows whether it's still the same. */ pub turns: u32, /** The next list begins at its top. */ pub top: bool,
     /** The one that's shown at the right, as it is in the list. */ pub at: Option<u32>, /** Sources that were chosen instead of the first. */ picked: HashMap<u32, u32>,
@@ -76,7 +76,7 @@ impl Manager {
     pub fn new(theme: Theme, prefs: Prefs, helpers: (Pictures, Pictures), waker: Waker, (to, from): (mpsc::Sender<Msg>, mpsc::Receiver<Msg>), (work, lanes): (Option<mpsc::Sender<Ask>>, Option<Arc<Lanes>>), cache: PathBuf, began: std::time::Instant) -> Self {
         let ui = super::input::Ui::new(&prefs, began);
         Manager {
-            tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helpers), theme, prefs, stock: Stock::new(nothing(), vec![]), blank: true, bare: true, busy: true, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false,
+            tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helpers), theme, prefs, stock: Stock::new(nothing(), vec![], Default::default()), blank: true, bare: true, busy: true, missed: false, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false,
             at: None, picked: HashMap::new(), chosen: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, setup: None, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: None, reading: None, seen: vec![], judged: vec![], cache, to, from, waker, work, menus: Cell::new(0),
         }
     }
@@ -97,7 +97,7 @@ impl Manager {
             Msg::News(News::Over) => self.settle_tasks(),
             Msg::Job(id, n) => self.job_news(id, n),
             Msg::Looked(l) => self.looked(l),
-            Msg::News(News::Done) => { self.stale |= self.is_early(); self.busy = false; }
+            Msg::News(News::Done(missed)) => { self.stale |= self.is_early(); (self.busy, self.missed) = (false, missed); }
             Msg::Popular(r) => { self.asking = false; if let Ok(v) = r { self.liked = v; self.warm(); } }
             Msg::Picture(g) => self.pics.take(g),
             Msg::Changed => self.ask(Ask::Look),
@@ -128,6 +128,7 @@ impl Manager {
         // A menu is about something that may be another now.
         if self.menu.as_ref().is_some_and(|m| m.items.iter().any(|i| matches!(i, Item::Do { cmd: Cmd::Source(_), .. }))) { self.menu = None; }
         if self.tab == Tab::Hot { self.warm(); } else { self.hot.clear(); }
+        self.recount();
     }
 
     // What's shown
@@ -159,13 +160,17 @@ impl Manager {
     pub fn now(&self) -> Option<u32> { self.at.map(|i| self.source_of(i)) }
     /// Several sources to choose from.
     pub fn has_choice(&self) -> bool { self.prefs.view == View::Cards && self.at.is_some_and(|i| self.stock.has(i).is_none() && self.stock.same(i).len() > 1) }
-    /// How dangerous it is, if it's known to be and isn't installed anyway.
-    pub fn danger(&self, i: u32) -> Option<u8> { Some(self.stock.rec(i).mark).filter(|m| *m > 0 && *m != shelf::UNSEEN && self.stock.has(i).is_none()) }
+    /// How dangerous it is, if it's known to be and isn't installed anyway. Of what's to be updated it's the new version that counts.
+    pub fn danger(&self, i: u32) -> Option<u8> { Some(self.stock.rec(i).mark).filter(|m| *m > 0 && *m != shelf::UNSEEN && (self.stock.has(i).is_none() || self.tab == Tab::Up && !self.is_searching() && self.is_unsafe(i))) }
+    /// Its newer version is known to be dangerous.
+    pub fn is_unsafe(&self, i: u32) -> bool { self.stock.new_one(i).is_some_and(|n| matches!(n.by, By::Aur | By::Git)) && !matches!(self.stock.rec(i).mark, 0 | shelf::UNSEEN) }
     pub fn is_unseen(&self, i: u32) -> bool { self.stock.rec(i).mark == shelf::UNSEEN && self.stock.kind(i) == Kind::Aur }
-    pub fn is_old(&self, i: u32) -> bool { self.stock.updates().contains(&i) }
+    pub fn is_old(&self, i: u32) -> bool { self.stock.new_one(i).is_some() }
     /// Packages of the repositories are only updated all together.
-    pub fn can_renew(&self, i: u32) -> bool { self.is_old(i) && self.stock.kind(i) != Kind::Repo }
-    pub fn can_mark(&self, i: u32) -> bool { !self.task(i).is_some_and(Task::is_on) && (!matches!(self.tab, Tab::Get(_) | Tab::Hot) || self.stock.has(i).is_none() && self.danger(i).is_none()) }
+    pub fn can_renew(&self, i: u32) -> bool { self.stock.new_one(i).is_some_and(|n| n.by != By::Repo) }
+    pub fn can_mark(&self, i: u32) -> bool { !self.task(i).is_some_and(Task::is_on) && match self.tab { Tab::Get(_) | Tab::Hot => self.stock.has(i).is_none() && self.danger(i).is_none(), Tab::Up => self.can_renew(i) && !self.is_unsafe(i), Tab::Has => true } }
+    /// There's something left that can be updated without another thought.
+    pub fn can_renew_all(&self) -> bool { self.stock.updates().iter().any(|i| !self.is_unsafe(*i) && !self.task(*i).is_some_and(Task::is_on)) }
     pub fn source(&self, i: u32) -> &str { let f = self.stock.from(i); if self.stock.kind(i) == Kind::Repo { source(f) } else { f } }
     /// What there is to say about where it's from.
     pub fn about_source(&self, i: u32) -> &'static str {
@@ -174,7 +179,7 @@ impl Manager {
             Kind::Flat => "Flatpak 应用商店，和系统隔离运行，占用空间较大",
             Kind::Repo if OFFICIAL.contains(&self.stock.from(i)) => "Arch Linux 官方维护的软件",
             // Put there by hand.
-            Kind::Repo if i >= super::stock::MORE => "",
+            Kind::Repo if i >= MORE => "",
             Kind::Repo => "系统里另外添加的第三方软件仓库",
         }
     }
@@ -192,7 +197,7 @@ impl Manager {
         }
     }
     /// From which version to which, in the updates.
-    pub fn step(&self, i: u32) -> Option<String> { (self.tab == Tab::Up && !self.is_searching() && self.is_old(i)).then(|| format!("{} → {}", self.stock.version(i), self.stock.newest(i))) }
+    pub fn step(&self, i: u32) -> Option<String> { (self.tab == Tab::Up && !self.is_searching() && self.is_old(i)).then(|| self.stock.step(i))? }
 
     // What can be done
 
@@ -246,7 +251,8 @@ impl Manager {
         let j = match j {
             Job::Install(v) => only(v, &|i| self.stock.has(i).is_none()).map(Job::Install),
             Job::Remove(v) => only(v, &|i| self.stock.has(i).is_some()).map(Job::Remove),
-            Job::Renew(v) => only(v, &|i| self.is_old(i)).map(Job::Renew),
+            Job::Renew(v) => only(v, &|i| self.can_renew(i)).map(Job::Renew),
+            Job::All => self.can_renew_all().then_some(Job::All),
             Job::File(p) => Some(Job::File(p)),
         };
         let Some(j) = j else { return };
@@ -255,6 +261,7 @@ impl Manager {
     }
     /// Of one program, what's safe to do right away.
     pub fn install(&mut self, i: u32) { if self.danger(i).is_none() { self.work(Job::Install(vec![i])); } }
+    pub fn renew(&mut self, i: u32) { if !self.is_unsafe(i) { self.work(Job::Renew(vec![i])); } }
     pub fn open(&self, i: u32) { if let Some(e) = self.stock.has(i).and_then(|o| o.entry.as_ref()) { crate::app::launch(&e.file); } }
     pub fn many(&mut self) {
         let v = std::mem::take(&mut self.chosen);
@@ -371,7 +378,7 @@ pub fn start(wake: impl Fn() + Send + Sync + Clone + 'static) -> Start {
     let (t, w) = (Mutex::new(to.clone()), wake.clone());
     let lanes = Lanes::new(move |id, n| { if let Ok(t) = t.lock() { t.send(Msg::Job(id, n)).ok(); } w(); });
     let t = to.clone();
-    let work = work::start(cache.clone(), prefs.aur, move |n| { t.send(Msg::News(n)).ok(); wake(); });
+    let work = work::start(cache.clone(), prefs.aur, prefs.projects, move |n| { t.send(Msg::News(n)).ok(); wake(); });
     work.send(Ask::Open).ok();
     Start { prefs, to, from, work, lanes, cache }
 }

@@ -126,6 +126,14 @@ fn programs(place: &Path, user: bool) -> Vec<Own> {
     v.sort_by(|a, b| a.name.cmp(&b.name));
     v
 }
+/// Something of flatpak's by its full name, which isn't a program but what programs run on, and what it's called.
+pub fn part(full: &str, user: bool) -> Option<(String, Own)> {
+    let at = crate::flat::place_of(full, user).join("deploy");
+    let (deploy, time) = (read(&at)?, at.metadata().map_or(0, |m| m.mtime()));
+    let mut w = full.split('/').skip(1);
+    let title = Some(said(&deploy, "appdata-name")).filter(|n| !n.is_empty()).or_else(|| Some(format!("{} {}", w.next()?, w.nth(1)?)))?;
+    Some((title, Own { flat: true, user, name: full.into(), version: said(&deploy, "appdata-version"), size: size(&deploy), about: said(&deploy, "appdata-summary"), licence: said(&deploy, "appdata-license"), time, ..Default::default() }))
+}
 /// The size flatpak noted, in KiB: after two texts, at a multiple of eight, with the highest byte first. There may be a list of texts in between, but not for programs.
 fn size(d: &[u8]) -> u32 {
     let end = |from: usize| d.get(from..)?.iter().position(|b| *b == 0).map(|n| from + n + 1);

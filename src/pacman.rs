@@ -47,6 +47,8 @@ fn local(s: &str) -> Option<Local> {
     }
     (!l.name.is_empty()).then_some(l)
 }
+/// What pacman has noted about an installed one, under a name like `BASE`.
+pub fn said(l: &Local, what: &str) -> Option<String> { let s = read_text(&Path::new(LOCAL).join(format!("{}-{}", l.name, l.version)).join("desc"))?; s.lines().skip_while(|x| x.strip_prefix('%').and_then(|x| x.strip_suffix('%')) != Some(what)).nth(1).filter(|v| !v.is_empty()).map(str::to_owned) }
 /// What an installed package's menu entries are.
 pub fn entries(name: &str, version: &str) -> Vec<PathBuf> {
     let s = read_text(&Path::new(LOCAL).join(format!("{name}-{version}")).join("files")).unwrap_or_default();
@@ -140,7 +142,7 @@ pub fn trouble(out: &str) -> Trouble {
 /// How pacman and curl say that the disk is full.
 pub const FULL: [&str; 6] = ["not enough free disk space", "No space left on device", "Disk quota exceeded", "Failure writing output to destination", "client returned ERROR on write", "Failed writing received data to disk"];
 /// What would come in which version, and which package that breaks: ":: installing x (2-1) breaks dependency 'x=1' required by y".
-fn breaks(out: &str) -> Vec<(String, String, String)> {
+pub fn breaks(out: &str) -> Vec<(String, String, String)> {
     out.lines().filter_map(|l| {
         let (new, by) = l.strip_prefix(":: installing ")?.split_once(" breaks dependency '")?;
         let (name, version) = new.split_once(" (")?;
@@ -150,10 +152,12 @@ fn breaks(out: &str) -> Vec<(String, String, String)> {
 
 fn pacman(args: &[&str], file: Option<&File>) -> Result<String, String> { pacman_with(args, file, vec![]) }
 /// It also gets the descriptors `more`, under their own numbers.
-fn pacman_with(args: &[&str], file: Option<&File>, more: Vec<i32>) -> Result<String, String> {
+fn pacman_with(args: &[&str], file: Option<&File>, more: Vec<i32>) -> Result<String, String> { pacman_at(None, args, file, more) }
+/// By other lists of what the repositories have than pacman's own, if there's a folder with some.
+fn pacman_at(db: Option<&Path>, args: &[&str], file: Option<&File>, more: Vec<i32>) -> Result<String, String> {
     let mut c = Command::new(PACMAN);
-    let tidy = tidy();
-    if let Some(d) = &tidy { c.arg("-b").arg(d.path()); }
+    let tidy = tidied(Path::new(LOCAL), &db.map_or(Path::new(LOCAL).with_file_name("sync"), |d| d.join("sync")), &bowu_core::cache_dir().join("simi"));
+    if let Some(d) = tidy.as_ref().map(TempDir::path).or(db) { c.arg("-b").arg(d); }
     c.args(args).env("LC_ALL", "C").stdin(match file.and_then(|f| f.try_clone().ok()) { Some(f) => f.into(), None => Stdio::null() });
     // SAFETY: only system calls, on descriptors that stay open until it has started.
     if !more.is_empty() { unsafe { c.pre_exec(move || { for f in &more { libc::fcntl(*f, libc::F_SETFD, 0); } Ok(()) }); } }
@@ -163,15 +167,14 @@ fn pacman_with(args: &[&str], file: Option<&File>, more: Vec<i32>) -> Result<Str
 }
 
 /// The database without what's only half there since the power went while something was being installed. pacman wouldn't touch those packages, not even to ask what it would do. The part that runs as root puts them in order.
-fn tidy() -> Option<TempDir> { tidied(Path::new(LOCAL), &bowu_core::cache_dir().join("simi")) }
-fn tidied(local: &Path, to: &Path) -> Option<TempDir> {
+fn tidied(local: &Path, sync: &Path, to: &Path) -> Option<TempDir> {
     let all: Vec<PathBuf> = std::fs::read_dir(local).ok()?.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect();
     if !all.iter().any(|p| check::is_half(p)) { return None; }
     std::fs::create_dir_all(to).ok()?;
     let d = TempDir::new(to).ok()?;
     let link = |a: &Path, b: &Path| std::os::unix::fs::symlink(a, b).ok();
     std::fs::create_dir(d.path().join("local")).ok()?;
-    link(&local.with_file_name("sync"), &d.path().join("sync"))?;
+    link(sync, &d.path().join("sync"))?;
     link(&local.join("ALPM_DB_VERSION"), &d.path().join("local/ALPM_DB_VERSION"))?;
     // It takes no links for the folders themselves.
     for p in all.iter().filter(|p| !check::is_half(p)) {
@@ -284,6 +287,35 @@ fn versions_of(d: &str, locals: &[Local]) -> Vec<String> {
     }
     v
 }
+/// What updating everything from the repositories would do.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Whole { pub items: Vec<Item>, /** Installed ones that go, and for which new one. */ pub gone: Vec<(Item, Item)> }
+/// By the lists in that folder. If it can't be done, what pacman says about that. What was cut off while it was installed is asked for as well, since pacman doesn't know any more that it's there.
+pub fn whole(db: &Path, locals: &[Local]) -> Result<Whole, String> {
+    let how = format!("{PLAN}|%R");
+    let ask = |more: &[String]| { let mut a = vec!["-Sup", "--print-format", &how, "--"]; a.extend(more.iter().map(String::as_str)); pacman_at(Some(db), &a, None, vec![]) };
+    let half: Vec<String> = std::fs::read_dir(LOCAL).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir() && check::is_half(p)).filter_map(|p| check::name_of(&p).filter(|n| check::is_name(n)).map(str::to_owned)).collect();
+    // No repository may have it.
+    let s = match ask(&half) { Err(_) if !half.is_empty() => ask(&[]), r => r }?;
+    read_whole(&s, locals, &|n| pacman_at(Some(db), &["-Si", "--", n], None, vec![]).is_ok()).ok_or_else(|| "pacman".into())
+}
+/// `there`: whether a repository has something called so. Then nothing takes its place.
+fn read_whole(s: &str, locals: &[Local], there: &dyn Fn(&str) -> bool) -> Option<Whole> {
+    let lines: Vec<&str> = s.lines().filter(|l| l.contains('|')).collect();
+    if lines.is_empty() { return Some(Whole::default()); }
+    let (own, last): (Vec<&str>, Vec<&str>) = lines.iter().map(|l| l.rsplit_once('|')).collect::<Option<Vec<_>>>()?.into_iter().unzip();
+    let (p, _) = read_plan(&own.join("\n"), locals)?;
+    let hit = |a: &Local, b: &Local| a.conflicts.iter().any(|c| versions::fits(&b.name, &b.version, &b.provides, c));
+    let gone = locals.iter().filter(|l| !p.new.iter().any(|n| n.name == l.name)).filter_map(|l| {
+        let by = last.iter().position(|r| r.split_whitespace().any(|r| versions::fits(&l.name, &l.version, &[], r))).filter(|_| !there(&l.name)).or_else(|| p.new.iter().position(|n| hit(n, l) || hit(l, n)))?;
+        Some((Item { repo: "local".into(), name: l.name.clone(), version: l.version.clone() }, p.items[by].clone()))
+    }).collect();
+    Some(Whole { items: p.items, gone })
+}
+/// What there's a newer version of by those lists, if it can't be told what updating it would do. Without what the user holds back.
+pub fn newer(db: &Path) -> Vec<(String, String)> { pacman_at(Some(db), &["-Qu"], None, vec![]).unwrap_or_default().lines().filter(|l| !l.ends_with("[ignored]")).filter_map(|l| { let (n, v) = l.split_once(' ')?; Some((n.to_owned(), v.split_once(" -> ")?.1.to_owned())) }).collect() }
+/// What's installed that these repositories don't have.
+pub fn foreign(db: &Path) -> HashSet<String> { pacman_at(Some(db), &["-Qmq"], None, vec![]).unwrap_or_default().lines().map(str::to_owned).collect() }
 /// Whether what's needed isn't there at all, or this system is too old for it or too new.
 fn lacking(d: String, there: &[String]) -> Trouble {
     if there.is_empty() { return Trouble::Needs(d); }
@@ -396,6 +428,21 @@ pub fn runs_here(arch: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn what_goes_with_an_update() {
+        let l = |n: &str, conflicts: &[&str]| Local { name: n.into(), version: "1-1".into(), conflicts: conflicts.iter().map(|c| (*c).to_owned()).collect(), ..Default::default() };
+        let own = [l("ua", &[]), l("ub", &[]), l("ud", &[]), l("ue", &[]), l("old", &["uc"])];
+        let gone = |s: &str, there: &str| { let w = read_whole(s, &own, &|n| n == there).unwrap(); (w.items.len(), w.gone.iter().map(|(a, b)| format!("{} {} {}", a.name, b.name, b.version)).collect::<Vec<_>>().join(", ")) };
+        assert_eq!(gone("", ""), (0, String::new()));
+        assert_eq!(gone(" there is nothing to do\n", ""), (0, String::new()));
+        // It's replaced, one can't be together with another, or the other way round. What a repository still has is only replaced if it can't stay.
+        let s = "own|ua|2-1|9||||\nown|uc|2-1|9||ub=1||ub ue<1\nown|ud|2-1|9|ue|||\n";
+        assert_eq!(gone(s, ""), (3, "ub uc 2-1, ue ud 2-1, old uc 2-1".into()));
+        assert_eq!(gone(s, "ub"), (3, "ue ud 2-1, old uc 2-1".into()));
+        // What's updated itself doesn't go.
+        assert_eq!(gone("own|ub|2-1|9||||\nown|uc|2-1|9||||ub\n", ""), (2, "old uc 2-1".into()));
+        assert!(read_whole("own|ua\n", &own, &|_| false).is_none());
+    }
+    #[test]
     fn whose_paths_are() {
         let of = |s: &str| owners(s, &["a-bin".into()]);
         assert_eq!(of("/usr/lib/a/ is owned by a-bin 1-1\n/usr/lib/systemd/ is owned by systemd 261-1\n/usr/lib/systemd/ is owned by a-bin 1-1\n/usr/bin/x is owned by y is owned by b 1-1\n"), ["usr/lib/systemd".to_owned(), "usr/bin/x is owned by y".into()].into());
@@ -493,9 +540,9 @@ mod tests {
         let put = |n: &str, f: &str, s: &str| { std::fs::create_dir_all(local.join(n)).unwrap(); std::fs::write(local.join(n).join(f), s).unwrap(); };
         put("a-1-1", "desc", "%NAME%\na\n");
         std::fs::write(local.join("ALPM_DB_VERSION"), "9\n").unwrap();
-        assert!(tidied(&local, &to).is_none());
+        assert!(tidied(&local, &local.with_file_name("sync"), &to).is_none());
         put("b-1-1", "mtree", "x");
-        let t = tidied(&local, &to).unwrap();
+        let t = tidied(&local, &local.with_file_name("sync"), &to).unwrap();
         assert!(t.path().join("local/a-1-1/desc").is_file() && t.path().join("local/ALPM_DB_VERSION").is_file() && !t.path().join("local/b-1-1").exists());
     }
     #[test]

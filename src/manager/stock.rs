@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::fresh::Ups;
 use super::front;
 use super::gather::{self, KNOWN, collate, key, owns, site, slug, variants};
 use super::own::{Entry, Own};
@@ -11,6 +12,8 @@ use crate::versions;
 
 /// Packages from here on are installed ones that no list has.
 pub const MORE: u32 = 1 << 31;
+/// And from here on what flatpak's programs run on. That's only there while there's a newer version of it.
+pub const PARTS: u32 = 3 << 30;
 /// How much less each next place in a ranking counts.
 const RANK: f32 = 15.0;
 /// As many are shown as popular.
@@ -28,13 +31,20 @@ pub enum Sort { Common, Name, Size, Time }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Liked { pub id: String, pub name: String }
 
+/// Who has a newer version. What's in the repositories is only updated all together.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum By { Repo, Aur, /** It's made from a project's last state, and that's another one now. */ Git, Flat }
+/// A newer version of something installed: from which to which, and what flatpak calls all that belongs to it, and whether it's only this user's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct New { pub by: By, was: String, now: String, pub refs: Vec<(String, bool)> }
+
 pub struct Stock {
-    shelf: Shelf, more: Shelf, pub own: Vec<Own>, /** Which of `own` it is, by package. */ have: HashMap<u32, u32>,
-    /** What there's a newer version of. */ ups: Vec<u32>, /** All packages, as they come without a wish. */ ranked: Vec<u32>, /** How many programs there are, each counted once. */ programs: usize,
+    shelf: Shelf, more: Shelf, parts: Shelf, pub own: Vec<Own>, /** What programs run on, as in its shelf. */ under: Vec<Own>, /** Which of `own` it is, by package. */ have: HashMap<u32, u32>,
+    /** What there's a newer version of, and in which order. */ new: HashMap<u32, New>, ups: Vec<u32>, /** All packages, as they come without a wish. */ ranked: Vec<u32>, /** How many programs there are, each counted once. */ programs: usize,
 }
 
 impl Stock {
-    pub fn new(shelf: Shelf, own: Vec<Own>) -> Self {
+    pub fn new(shelf: Shelf, own: Vec<Own>, mut fresh: Ups) -> Self {
         let mut have = HashMap::new();
         let mut rest = vec![];
         for (n, o) in own.iter().enumerate() {
@@ -47,22 +57,25 @@ impl Stock {
         ranked.retain(|i| *i != NONE);
         ranked.extend((0..more.len()).map(|i| MORE + i));
         let programs = (0..).zip(shelf.recs()).filter(|(i, r)| r.lead == *i).count() + more.len() as usize;
-        let mut s = Stock { shelf, more, own, have, ups: vec![], ranked, programs };
-        s.ups = s.newer();
+        fresh.parts.sort_by(|a, b| (&a.0, &a.1.name).cmp(&(&b.0, &b.1.name)));
+        let (parts, under) = (under(&fresh.parts), fresh.parts.into_iter().map(|p| p.1).collect());
+        let mut s = Stock { shelf, more, parts, own, under, have, new: HashMap::new(), ups: vec![], ranked, programs };
+        s.new = s.newer(&fresh.repo, &fresh.git, fresh.lots);
+        s.ups = s.in_order();
         s
     }
     /// What all sources are called.
     pub fn sources(&self) -> impl Iterator<Item = &str> { self.shelf.sources.iter().chain(&self.more.sources).map(|s| &*s.name) }
     /// Gives back what was read to search.
     pub fn rest(&self) { self.shelf.rest(); }
-    fn at(&self, i: u32) -> (&Shelf, u32) { if i >= MORE { (&self.more, i - MORE) } else { (&self.shelf, i) } }
+    fn at(&self, i: u32) -> (&Shelf, u32) { if i >= PARTS { (&self.parts, i - PARTS) } else if i >= MORE { (&self.more, i - MORE) } else { (&self.shelf, i) } }
 
     pub fn rec(&self, i: u32) -> Rec { let (s, i) = self.at(i); s.rec(i) }
     pub fn name(&self, i: u32) -> &str { let (s, i) = self.at(i); s.name(i) }
     pub fn kind(&self, i: u32) -> Kind { let (s, i) = self.at(i); s.kind(i) }
     /// Where it's from, as its source calls itself. Nothing if nobody knows.
     pub fn from(&self, i: u32) -> &str { let (s, i) = self.at(i); s.source(i).map_or("", |s| &s.name) }
-    pub fn has(&self, i: u32) -> Option<&Own> { self.own.get(*self.have.get(&i)? as usize) }
+    pub fn has(&self, i: u32) -> Option<&Own> { if i >= PARTS { return self.under.get((i - PARTS) as usize); } self.own.get(*self.have.get(&i)? as usize) }
     fn entry(&self, i: u32) -> Option<&Entry> { self.has(i)?.entry.as_ref() }
     fn known(&self, i: u32) -> bool { self.rec(i).flags & PROGRAM != 0 }
     /// Whether it's something with a face, and not only a part of something.
@@ -79,7 +92,7 @@ impl Stock {
     pub fn needs(&self, i: u32) -> &str { let (s, n) = self.at(i); Some(s.needs(n)).filter(|u| !u.is_empty()).or_else(|| Some(&self.has(i)?.needs)).unwrap_or("") }
     pub fn why(&self, i: u32) -> &str { let (s, i) = self.at(i); s.why(i) }
     /// Whether it's called something that can be handed to pacman, git or flatpak. The list may say anything.
-    pub fn is_sound(&self, i: u32) -> bool { if self.kind(i) == Kind::Flat { crate::flat::is_id(self.name(i)) } else { [self.name(i), self.base(i)].iter().all(|n| crate::check::is_name(n)) } }
+    pub fn is_sound(&self, i: u32) -> bool { if i >= PARTS { crate::flat::is_full(self.name(i)) } else if self.kind(i) == Kind::Flat { crate::flat::is_id(self.name(i)) } else { [self.name(i), self.base(i)].iter().all(|n| crate::check::is_name(n)) } }
     pub fn base(&self, i: u32) -> &str { let (s, i) = self.at(i); s.base(i) }
     /// A file with a * for the size, or the name of one of the desktop's icons.
     pub fn icon(&self, i: u32) -> &str { let (s, n) = self.at(i); self.entry(i).map(|e| e.icon.as_str()).filter(|i| !i.is_empty()).unwrap_or_else(|| s.icon(n)) }
@@ -109,20 +122,33 @@ impl Stock {
         let (kind, from, name) = (old.kind(i), old.from(i), old.name(i));
         let mut v: Vec<u32> = self.shelf.look(kind == Kind::Flat, name).collect();
         v.sort_by_key(|i| self.from(*i) != from);
-        v.first().copied().or_else(|| self.more.look(kind == Kind::Flat, name).next().map(|i| MORE + i))
+        v.first().copied().or_else(|| self.more.look(kind == Kind::Flat, name).next().map(|i| MORE + i)).or_else(|| self.part(name))
     }
-    pub fn find(&self, flat: bool, name: &str) -> Option<u32> { self.shelf.look(flat, name).next().or_else(|| self.more.look(flat, name).next().map(|i| MORE + i)) }
+    fn part(&self, name: &str) -> Option<u32> { self.under.iter().position(|o| o.name == name).map(|n| PARTS + n as u32) }
+    pub fn find(&self, flat: bool, name: &str) -> Option<u32> { self.shelf.look(flat, name).next().or_else(|| self.more.look(flat, name).next().map(|i| MORE + i)).or_else(|| self.part(name).filter(|_| flat)) }
 
     fn installed(&self) -> Vec<u32> { let mut v: Vec<u32> = self.have.keys().copied().collect(); v.sort_unstable(); v }
     pub fn updates(&self) -> &[u32] { &self.ups }
-    /// What there's a newer version of, programs first. pacman takes a package from the first repository that has it, and only what none has can be from the AUR.
-    fn newer(&self) -> Vec<u32> {
-        let mut v: Vec<u32> = self.installed().into_iter().filter(|i| *i < MORE && self.has(*i).is_some_and(|o| {
-            let new = self.newest(*i);
-            !o.held && !new.is_empty() && !o.version.is_empty() && versions::compare(&o.version, new).is_lt()
-        })).collect();
+    pub fn new_one(&self, i: u32) -> Option<&New> { self.new.get(&i) }
+    /// From which version to which.
+    pub fn step(&self, i: u32) -> Option<String> { let n = self.new.get(&i)?; Some(format!("{} → {}", if n.was.is_empty() { self.version(i) } else { &n.was }, n.now)) }
+    /// What's newer: of the repositories as pacman says, and of the AUR by its list, for what no repository has. The list may be older than what's installed by now.
+    fn newer(&self, repo: &[(String, String)], git: &[super::fresh::Git], lots: Vec<super::fresh::Lot>) -> HashMap<u32, New> {
+        let new = |by, now: &str| New { by, was: String::new(), now: now.into(), refs: vec![] };
+        let mut v: HashMap<u32, New> = self.have.keys().filter(|i| **i < MORE && self.kind(**i) == Kind::Aur).filter_map(|i| {
+            let (o, now) = (self.has(*i).filter(|o| !o.held)?, self.newest(*i));
+            if !now.is_empty() && !o.version.is_empty() && versions::compare(&o.version, now).is_lt() { return Some((*i, new(By::Aur, now))); }
+            git.iter().find(|g| g.name == o.name && g.version == o.version && g.is_new(o.time)).map(|g| (*i, New { was: g.was().into(), ..new(By::Git, g.short()) }))
+        }).collect();
+        v.extend(repo.iter().filter_map(|(n, now)| { let i = self.find(false, n)?; (self.has(i)?.version != *now).then(|| (i, new(By::Repo, now))) }));
+        v.extend(lots.into_iter().filter_map(|l| { let i = self.find(true, &l.name)?; self.has(i)?; Some((i, New { by: By::Flat, was: l.was, now: l.now, refs: l.refs })) }));
+        v
+    }
+    /// Programs first, and what they run on last.
+    fn in_order(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.new.keys().copied().collect();
         let k = self.keys(View::Cards, &v);
-        v.sort_by(|a, b| (!self.is_program(*a), &k[a]).cmp(&(!self.is_program(*b), &k[b])));
+        v.sort_by(|a, b| (*a >= PARTS, !self.is_program(*a), &k[a], a).cmp(&(*b >= PARTS, !self.is_program(*b), &k[b], b)));
         v
     }
     /// What packages are sorted by when it's by name, which is the one that's shown there.
@@ -257,6 +283,11 @@ fn foreign(own: &[Own], which: &[usize]) -> Shelf {
     let han = (0..v.len() as u32).filter(|i| !v[*i as usize].title.is_ascii() || !v[*i as usize].about.is_ascii()).collect();
     Shelf::of(&write(0, &from, &v, &Orders { han, ..Default::default() })).expect("just written")
 }
+/// A list of what programs run on, in this order.
+fn under(v: &[(String, Own)]) -> Shelf {
+    let v: Vec<Draft> = (0..).zip(v).map(|(i, (title, o))| Draft { name: o.name.clone(), title: title.clone(), about: o.about.clone(), version: o.version.clone(), rec: Rec { size: o.size, lead: i, rank: i, next: NONE, ..Default::default() }, ..Default::default() }).collect();
+    Shelf::of(&write(0, &[Source { kind: Kind::Flat, name: "Flatpak".into() }], &v, &Orders::default())).expect("just written")
+}
 /// Nothing at all, for the moment before there's anything.
 pub fn nothing() -> Shelf { Shelf::of(&write(gather::NEVER, &[], &[], &Orders::default())).expect("just written") }
 
@@ -266,18 +297,31 @@ pub mod tests {
     use super::*;
 
     fn own(name: &str, version: &str, size: u32, time: i64) -> Own { Own { name: name.into(), version: version.into(), size, time, ..Default::default() } }
-    pub fn stock() -> Stock {
+    pub fn stock() -> Stock { Stock::new(shelf(0), owned(), Ups { repo: vec![("alpha".into(), "2-1".into())], ..Default::default() }) }
+    pub const BASE: &str = "runtime/org.x.Base/x86_64/1";
+    /// Something newer from everywhere: two of a repository, one of the AUR that's as dangerous as that, and a program of flatpak with what it runs on.
+    pub fn outdated(mark: u8) -> Stock {
+        use super::super::fresh::Lot;
+        let lot = |n: &str, full: &str| Lot { name: n.into(), was: "1".into(), now: "2".into(), refs: vec![(full.into(), false)] };
+        let ups = Ups { repo: vec![("alpha".into(), "2-1".into()), ("lib".into(), "2".into())], lots: vec![lot("org.g.Gamma", "app/org.g.Gamma/x86_64/stable"), lot(BASE, BASE)], parts: vec![("Base".into(), Own { flat: true, ..own(BASE, "1", 1, 1) })], ..Default::default() };
+        Stock::new(shelf(mark), [owned(), vec![own("delta-bin", "1-1", 1, 1)]].concat(), ups)
+    }
+    /// `mark`: how dangerous delta-bin is.
+    fn shelf(mark: u8) -> Shelf {
         let mut v = vec![draft("alpha", "Alpha", "", 0), draft("beta", "beta", "", 0), draft("gamma", "Gamma", "", 0), draft("delta-bin", "Delta", "", 1), draft("gamma", "Gamma", "", 1), draft("new-bin", "New", "", 1), draft("org.g.Gamma", "Gamma", "", 2), draft("org.n.New", "New", "", 2), draft("org.z.Zeta", "Zeta", "", 2)];
         for (i, d) in v.iter_mut().enumerate() { (d.rec.lead, d.rec.rank, d.version, d.rec.flags) = (i as u32, i as u32, "2-1".into(), if d.name == "beta" { 0 } else { PROGRAM }); }
         for (a, b) in [(2, 4), (4, 6), (5, 7)] { v[a].rec.next = b as u32; v[b].rec.lead = v[a].rec.lead; }
         (v[0].rec.size, v[1].rec.size, v[2].rec.size, v[0].rec.cat, v[6].rec.cat, v[2].rec.cat) = (5, 9, 0, 1, 2, 2);
         for (i, votes, popular) in [(3, 100, 5.0), (4, 100, 1.0), (5, 100, 9.0)] { (v[i].rec.votes, v[i].rec.popular) = (votes, popular); }
         v[3].rec.flags |= COMMON;
+        v[3].rec.mark = mark;
         let from = [(Kind::Repo, "extra"), (Kind::Aur, "AUR"), (Kind::Flat, "Flathub")].map(|(kind, n)| Source { kind, name: n.into() });
-        let s = Shelf::of(&write(1, &from, &v, &Orders { cards: vec![3, 0, 2, 5, 8], named: vec![0, 3, 2, 5, 8], all: vec![0, 1, 3, 2, 4, 6, 7, 5, 8], han: vec![] })).unwrap();
+        Shelf::of(&write(1, &from, &v, &Orders { cards: vec![3, 0, 2, 5, 8], named: vec![0, 3, 2, 5, 8], all: vec![0, 1, 3, 2, 4, 6, 7, 5, 8], han: vec![] })).unwrap()
+    }
+    fn owned() -> Vec<Own> {
         let mut mine = own("mine", "1-1", 3, 50);
         mine.entry = Some(Entry { title: "Common Name".into(), ..Default::default() });
-        Stock::new(s, vec![own("alpha", "1-1", 7, 30), own("beta", "2-1", 8, 20), own("lib", "1", 1, 10), mine, Own { flat: true, ..own("org.g.Gamma", "2-1", 2, 40) }])
+        vec![own("alpha", "1-1", 7, 30), own("beta", "2-1", 8, 20), own("lib", "1", 1, 10), mine, Own { flat: true, ..own("org.g.Gamma", "2-1", 2, 40) }]
     }
     fn names(s: &Stock, v: &[u32]) -> Vec<String> { v.iter().map(|i| s.name(*i).to_owned()).collect() }
 
@@ -319,15 +363,36 @@ pub mod tests {
         for b in bad { s.shelf = Shelf::of(&b).unwrap(); assert_eq!((names(&s, &s.popular(&liked, true)).join(" "), names(&s, &s.popular(&liked, false)).join(" ")), ("delta-bin org.z.Zeta org.g.Gamma org.n.New".into(), "delta-bin org.g.Gamma".into())); }
     }
     #[test]
-    fn what_pacman_leaves_alone_isnt_out_of_date() {
-        let ups = |held| { let s = stock(); let mut own = s.own.clone(); own[0].held = held; let s = Stock::new(s.shelf, own); names(&s, s.updates()) };
-        assert_eq!((ups(false), ups(true)), (vec!["alpha".to_owned()], vec![]));
+    fn whatever_is_newer() {
+        use super::super::fresh::{Fresh, Lot};
+        let ups = |held: bool, installed: &str, repo: &[(&str, &str)], more: Ups| {
+            let mut all = owned();
+            all.push(Own { held, ..own("delta-bin", installed, 1, 1) });
+            let s = Stock::new(shelf(0), all, Ups { repo: repo.iter().map(|r| (r.0.into(), r.1.into())).collect(), ..more });
+            s.updates().iter().map(|i| format!("{} {:?} {}", s.title(*i), s.new_one(*i).unwrap().by, s.step(*i).unwrap())).collect::<Vec<_>>().join(", ")
+        };
+        // What's in the repositories is what pacman says, and nothing else.
+        assert_eq!(ups(false, "2-1", &[], Ups::default()), "");
+        assert_eq!(ups(false, "2-1", &[("alpha", "uc 3-1"), ("beta", "2-1"), ("new-bin", "9-1"), ("nobody", "1-1"), ("lib", "2")], Ups::default()), "Alpha Repo 1-1 → uc 3-1, lib Repo 1 → 2");
+        assert_eq!((ups(false, "1-1", &[], Ups::default()), ups(true, "1-1", &[], Ups::default()), ups(false, "3-1", &[], Ups::default())), ("Delta Aur 1-1 → 2-1".into(), String::new(), String::new()));
+        // By now a repository may have what came from the AUR.
+        assert_eq!(ups(false, "1-1", &[("delta-bin", "2-2")], Ups::default()), "Delta Repo 1-1 → 2-2");
+        let git = |v: &str| Ups { git: Fresh::read(&format!("git\tdelta-bin\t{v}\t0\tab12cd3ffff\t9\n")).git, ..Default::default() };
+        assert_eq!((ups(false, "3.r2.0011aabb-1", &[], git("3.r2.0011aabb-1")), ups(false, "3.r2.0011aabb-1", &[], git("3.r1-1")), ups(true, "3.r2.0011aabb-1", &[], git("3.r2.0011aabb-1"))), ("Delta Git 0011aab → ab12cd3".into(), String::new(), String::new()));
+        let lot = |n: &str, was: &str| Lot { name: n.into(), was: was.into(), now: "5".into(), refs: vec![] };
+        let base = BASE;
+        let parts = vec![("Base".to_owned(), Own { flat: true, ..own(base, "4", 1, 1) })];
+        assert_eq!(ups(false, "2-1", &[("lib", "2")], Ups { lots: vec![lot(base, ""), lot("org.g.Gamma", "3"), lot("org.gone.Gone", "")], parts: parts.clone(), ..Default::default() }), "Gamma Flat 3 → 5, lib Repo 1 → 2, Base Flat 4 → 5");
+        // It's in the updates and nowhere else.
+        let s = Stock::new(shelf(0), owned(), Ups { lots: vec![lot(base, "")], parts, ..Default::default() });
+        assert_eq!((s.updates(), s.name(PARTS), s.is_sound(PARTS), s.again(&s, PARTS), s.find(true, base), s.find(false, base), s.same(PARTS), s.main(PARTS)), (&[PARTS][..], base, true, Some(PARTS), Some(PARTS), None, vec![PARTS], PARTS));
+        assert!([View::Cards, View::List].iter().all(|v| [Tab::Get(0), Tab::Has].iter().all(|t| !s.list(*v, *t, Sort::Name, false, &[]).contains(&PARTS)) && s.search(*v, Tab::Has, &seek::words("base")).is_empty()));
     }
     #[test]
     fn a_new_list_has_the_same_again() {
         let (a, b) = (stock(), stock());
         for i in [0, 4, 6, MORE, MORE + 1] { assert_eq!(b.again(&a, i), Some(i)); }
-        assert_eq!(Stock::new(nothing(), vec![]).again(&a, 0), None);
+        assert_eq!(Stock::new(nothing(), vec![], Ups::default()).again(&a, 0), None);
         assert_eq!(names(&a, &a.list(View::Cards, Tab::Get(0), Sort::Common, false, &[])).len(), 6);
     }
     /// SIMI_LIST=<file> cargo test --release -p simi -- --ignored --nocapture this_system
@@ -337,7 +402,7 @@ pub mod tests {
         let t = std::time::Instant::now();
         let now = |s: &str| { eprintln!("{s}: {:.1} ms", t.elapsed().as_secs_f32() * 1000.0); };
         let shelf = Shelf::open(std::path::Path::new(&std::env::var("SIMI_LIST").unwrap())).unwrap();
-        let s = Stock::new(shelf, super::super::own::all());
+        let s = Stock::new(shelf, super::super::own::all(), Ups::default());
         now("there");
         for (n, v, t, o) in [("cards", View::Cards, Tab::Get(0), Sort::Common), ("games", View::Cards, Tab::Get(7), Sort::Common), ("cards by size", View::Cards, Tab::Get(0), Sort::Size), ("installed", View::Cards, Tab::Has, Sort::Name), ("list", View::List, Tab::Get(0), Sort::Common), ("list by name", View::List, Tab::Get(0), Sort::Name), ("list by size", View::List, Tab::Get(0), Sort::Size), ("installed list", View::List, Tab::Has, Sort::Name), ("updates", View::List, Tab::Up, Sort::Name)] {
             let l = s.list(v, t, o, o == Sort::Size, &[]);

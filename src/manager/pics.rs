@@ -156,7 +156,7 @@ mod tests {
     #[ignore = "needs a list, and reads this system"]
     fn the_common_ones_have_a_face() {
         let shelf = crate::manager::shelf::Shelf::open(Path::new(&std::env::var("SIMI_LIST").unwrap())).unwrap();
-        let s = Stock::new(shelf, vec![]);
+        let s = Stock::new(shelf, vec![], Default::default());
         let p = Pics::new(&std::env::var("SIMI_ICONS").unwrap_or_default(), helpers());
         for r in crate::manager::front::all() {
             let i = r.from.iter().find_map(|f| { let n = f[0].strip_prefix(crate::manager::front::FLAT); s.find(n.is_some(), n.unwrap_or(&f[0])) });

@@ -256,7 +256,7 @@ impl<'a> Sent<'a> { pub fn of(b: &'a aur::Built) -> Self { Sent { file: &b.file,
 #[derive(Default)]
 pub struct Put<'a> { /** All that will be installed. */ pub plan: &'a [Item], /** Installed before for building, but these stay. */ pub keep: &'a [String], /** Installed ones that go for it, as the user has agreed to. */ pub gone: &'a [Item], /** Those that are only there for others. */ pub deps: &'a [String] }
 /// The part that runs as root, for as long as it's needed: for one job, or for one after another without another password.
-pub struct Root { child: Child, from: BufReader<std::process::ChildStdout>, /** While no job has it. */ to: Option<ChildStdin>, /** The old lock may go. */ pub left: bool, /** There'll be something to remove at the end. */ cleans: bool }
+pub struct Root { child: Child, from: BufReader<std::process::ChildStdout>, /** While no job has it. */ to: Option<ChildStdin>, /** The old lock may go. */ pub left: bool, /** There'll be something to remove at the end. */ cleans: bool, /** All that pacman has said during the last job. */ pub said: String }
 
 impl Root {
     /// `what` it may do: "install", or "manage" for everything.
@@ -284,7 +284,7 @@ impl Root {
         stop.asking.store(0, Relaxed);
         // Whatever it complains about later.
         std::thread::spawn(move || { let mut b = [0u8; 4096]; while err.read(&mut b).is_ok_and(|n| n > 0) {} });
-        Ok(Root { child: c, from, to, left, cleans: false })
+        Ok(Root { child: c, from, to, left, cleans: false, said: String::new() })
     }
     /// Whether it could take another job.
     pub fn is_there(&mut self) -> bool { self.to.is_some() && matches!(self.child.try_wait(), Ok(None)) }
@@ -321,10 +321,17 @@ impl Root {
         let s = self.head("drop") + &lines_of("want", want) + &lines_of("plan", plan);
         self.job(w, &s, &[], [(0.0, 0.0), (0.0, 0.0), (0.0, 1.0)], plan.len())
     }
+    /// Updates all that the repositories have, which is to be exactly this, with those that go for it. The first span is for fetching the lists.
+    pub fn renew(&mut self, w: &Way, plan: &[Item], gone: &[Item], spans: [Span; 2]) -> R<bool> {
+        let s = self.head("renew") + &lines_of("gone", gone) + &lines_of("plan", plan);
+        self.job(w, &s, &[], [(0.0, 0.0), spans[0], spans[1]], plan.len())
+    }
     /// While it's at it, whoever may stop the job can talk to it.
     fn job(&mut self, w: &Way, head: &str, files: &[Sent], [sent, load, write]: [Span; 3], n: usize) -> R<bool> {
         *w.stop.to.lock().unwrap() = self.to.take();
-        let r = self.send(w, &format!("{head}go\n"), files, sent).and_then(|()| self.wait(w, [load, write], n));
+        let mut said = String::new();
+        let r = self.send(w, &format!("{head}go\n"), files, sent).and_then(|()| self.wait(w, [load, write], n, &mut said));
+        self.said = said;
         self.to = w.stop.to.lock().unwrap().take();
         r
     }
@@ -355,8 +362,8 @@ impl Root {
     }
 
     /// Until the job's over. `n` packages are installed. Whether a script failed.
-    fn wait(&mut self, w: &Way, [load, write]: [Span; 2], n: usize) -> R<bool> {
-        let (mut said, mut l, mut after) = (String::new(), String::new(), false);
+    fn wait(&mut self, w: &Way, [load, write]: [Span; 2], n: usize, said: &mut String) -> R<bool> {
+        let (mut l, mut after) = (String::new(), false);
         let (mut last, mut now, mut part, mut speed, mut safe, mut loads) = ((Instant::now(), 0u64), 0, load.0, 0u64, true, false);
         loop {
             l.clear();
@@ -364,19 +371,19 @@ impl Root {
             let (k, v) = l.trim_end().split_once(' ').unwrap_or((l.trim_end(), ""));
             match k {
                 // pacman is content with either.
-                "done" => return if gaps(&said).iter().all(|n| pacman::is_whole(n) && pacman::is_sound(n)) { Ok(said.contains("command failed to execute correctly")) } else { Err(Trouble::Write.into()) },
+                "done" => return if gaps(said).iter().all(|n| pacman::is_whole(n) && pacman::is_sound(n)) { Ok(said.contains("command failed to execute correctly")) } else { Err(Trouble::Write.into()) },
                 "stopped" => return Err(End::Back),
                 // Whatever it is, it was wanted.
                 "fail" if w.stop.is_on() && safe => return Err(End::Back),
                 "fail" => return Err(match v.split(' ').next().unwrap_or("") {
                     "changed" | "sum" => End::Why(Why::Changed),
                     "space" => Trouble::Space.into(), "locked" => Trouble::Locked.into(), "left" => Trouble::Left.into(),
-                    _ => match trouble(&said) { Trouble::Old if loads && safe => End::Why(Why::Late), Trouble::Other(s) if s.is_empty() => Trouble::Other(v.into()).into(), t => t.into() },
+                    _ => match trouble(said) { Trouble::Old if loads && safe => End::Why(Why::Late), Trouble::Other(s) if s.is_empty() => Trouble::Other(v.into()).into(), t => t.into() },
                 }),
                 "say" => {
                     let v = &crate::formats::clean(&v.replace("\u{1b}[?25h", ""));
                     w.log.add(v);
-                    said += v;
+                    *said += v;
                     said.push('\n');
                     if safe { continue; }
                     if ["installing ", "upgrading ", "reinstalling ", "downgrading ", "removing "].iter().any(|w| v.starts_with(w)) && v.ends_with("...") { part = part.max(along(write, now as f32 / n.max(1) as f32 * 0.7)); now += 1; }

@@ -1,5 +1,5 @@
 //! Fetching what isn't on the disk: the lists of the AUR, and what's popular on Flathub. Nothing in the requests says who
-//! asks or what they have. Without a network what's there stays.
+//! asks or what they have. (Only what's newer of -git packages and Flatpaks can't be asked for without naming them, which is in `fresh`.) Without a network what's there stays.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -37,7 +37,7 @@ const WAITS: &str = "vaur.next";
 const WEEK: Duration = Duration::from_secs(7 * 86400);
 
 /// Whether something is older than that, or isn't there.
-fn is_old(p: &Path, age: Duration) -> bool {
+pub(super) fn is_old(p: &Path, age: Duration) -> bool {
     // One from the future says nothing.
     p.metadata().and_then(|m| m.modified()).map_or(true, |t| SystemTime::now().duration_since(t).map_or(true, |a| a > age))
 }

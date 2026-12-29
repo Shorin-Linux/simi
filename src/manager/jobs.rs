@@ -3,12 +3,14 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use super::file::Program;
 use super::build;
+use super::fresh;
 use super::left;
 use super::recipe::{Make, needs};
+use super::tasks::What;
 use crate::check::{self, Item, Lock};
 use crate::aur::{self, Before, Built, Room, Step};
 use crate::find;
@@ -19,12 +21,17 @@ use crate::pacman::{self, Stays, Trouble};
 
 /// How often it's looked whether somebody else is done.
 const AGAIN: Duration = Duration::from_millis(500);
+/// So often it's begun anew if the repositories change meanwhile.
+const TRIES: usize = 3;
+/// How much of an update is done once everything is fetched.
+const FETCHED: f32 = 0.7;
 
 /// What a job does.
 #[derive(Debug)]
 pub enum Work {
     /** From a repository: what, each as `repo/name`, and those that go for it, as the user has agreed to. */ Get { targets: Vec<String>, gone: Vec<Item> },
-    /** From Flathub. */ Flat(String),
+    /** Updates all that the repositories have, by the lists in our own folder. These may go for something new, as the user has agreed to. */ Renew { cache: PathBuf, gone: Vec<Item> },
+    /** From Flathub. */ Flat(String), /** Updates these of flatpak's, each by its full name and whether it's only this user's. */ Flats(Vec<(String, bool)>),
     /** From the AUR, as it was decided: builds all of it. */ Make { make: Arc<Make>, gone: Vec<Item> },
     /** A package file, as it was shown. */ File { shown: Shown, gone: Vec<Item> },
     /** An AppImage, which only this user has then, and what has to be installed for it to start. */ Image(Box<Program>, Vec<String>),
@@ -34,7 +41,7 @@ pub enum Work {
 impl std::fmt::Debug for Shown { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{} {}", self.name, self.version) } }
 /// pacman's, flatpak's, and what needs neither.
 const LANES: usize = 3;
-impl Work { fn lane(&self) -> usize { match self { Work::Flat(_) | Work::Out { .. } => 1, Work::Image(_, v) if v.is_empty() => 2, _ => 0 } } }
+impl Work { fn lane(&self) -> usize { match self { Work::Flat(_) | Work::Flats(_) | Work::Out { .. } => 1, Work::Image(_, v) if v.is_empty() => 2, _ => 0 } } }
 
 pub enum News {
     /** It's its turn, and this is its log. */ Began(Arc<Log>),
@@ -43,19 +50,20 @@ pub enum News {
     /** What's left to say if it went well, or why it didn't. */ Over(Result<Option<String>, End>),
 }
 
-struct Order { id: u64, title: String, work: Work, /** Although the last time was cut off. */ anyway: bool, stop: Arc<Stop> }
+struct Order { id: u64, title: String, what: What, work: Work, /** Although the last time was cut off. */ anyway: bool, stop: Arc<Stop> }
 #[derive(Default)]
 struct Lane { queue: VecDeque<Order>, now: Option<(u64, Arc<Stop>)>, /** The password is being asked for. */ asks: bool, /** There's a thread. */ on: bool }
 #[derive(Default)]
-struct All { lanes: [Lane; LANES], closed: bool, /** What came of those that were done without a window. */ after: Vec<(String, bool, Result<Option<String>, End>)> }
+struct All { lanes: [Lane; LANES], closed: bool, /** What came of those that were done without a window. */ after: Vec<After> }
+type After = (String, What, Result<Option<String>, End>);
 pub struct Lanes { all: Mutex<All>, calm: Condvar, tell: Box<dyn Fn(u64, News) + Send + Sync> }
 
 impl Lanes {
     pub fn new(tell: impl Fn(u64, News) + Send + Sync + 'static) -> Arc<Self> { Arc::new(Lanes { all: Mutex::default(), calm: Condvar::new(), tell: Box::new(tell) }) }
-    pub fn add(self: &Arc<Self>, id: u64, title: String, work: Work, anyway: bool) {
+    pub fn add(self: &Arc<Self>, id: u64, title: String, what: What, work: Work, anyway: bool) {
         let n = work.lane();
         let mut a = self.all.lock().unwrap();
-        a.lanes[n].queue.push_back(Order { id, title, work, anyway, stop: Arc::default() });
+        a.lanes[n].queue.push_back(Order { id, title, what, work, anyway, stop: Arc::default() });
         if !std::mem::replace(&mut a.lanes[n].on, true) { let s = self.clone(); std::thread::spawn(move || s.run(n)); }
     }
     /// It's told when it has stopped.
@@ -67,7 +75,7 @@ impl Lanes {
         }
     }
     /// There's no window any more: waits for all that was begun, and says what came of it. Nobody would know what a password is for now.
-    pub fn finish(&self) -> Vec<(String, bool, Result<Option<String>, End>)> {
+    pub fn finish(&self) -> Vec<After> {
         let mut a = self.all.lock().unwrap();
         a.closed = true;
         for l in a.lanes.iter().filter(|l| l.asks) { if let Some((_, s)) = &l.now { s.stop(); } }
@@ -94,7 +102,7 @@ impl Lanes {
             let mut a = self.all.lock().unwrap();
             (a.lanes[n].now, a.lanes[n].asks) = (None, false);
             if let Err(e) = &r { log.note(&format!("{e:?}")); }
-            if a.closed && !matches!(r, Err(End::Back)) { a.after.push((o.title, matches!(o.work, Work::Drop { .. } | Work::Out { .. }), r)); continue; }
+            if a.closed && !matches!(r, Err(End::Back)) { a.after.push((o.title, o.what, r)); continue; }
             drop(a);
             (self.tell)(o.id, News::Over(r));
         }
@@ -106,6 +114,7 @@ impl Lanes {
         let r = how();
         let mut a = self.all.lock().unwrap();
         a.lanes[n].asks = false;
+        if r.is_ok() { (self.tell)(id, News::Now(Doing::Prepare, 0.0, true)); }
         if r.is_err() { let rest: Vec<Order> = a.lanes[n].queue.drain(..).collect(); drop(a); for o in rest { (self.tell)(o.id, News::Over(Err(match &r { Err(End::Why(w)) => End::Why(w.clone()), _ => End::Back }))); } }
         r
     }
@@ -116,6 +125,13 @@ impl Lanes {
         let none = |w: Option<Why>| w.map_or(End::Back, End::Why);
         match &o.work {
             Work::Flat(id) => { self.flat(&way, || { let t = flat::take(id)?; flat::install(&t, id, &o.stop, &shown, &tell).map_err(none) })?; return Ok(None); }
+            Work::Flats(v) => {
+                for user in [false, true] {
+                    let v: Vec<String> = v.iter().filter(|f| f.1 == user).map(|f| f.0.clone()).collect();
+                    if !v.is_empty() { self.flat(&way, || flat::renew(&v, user, &o.stop, &shown, &tell).map_err(none))?; }
+                }
+                return Ok(None);
+            }
             Work::Image(i, v) if v.is_empty() => return image(i, &way, 0.0),
             Work::Out { id, user, left } => { self.flat(&way, || flat::remove(id, *user, &o.stop, &shown, &tell).map_err(none))?; return Ok(self.away(left, log)); }
             _ => {}
@@ -144,9 +160,29 @@ impl Lanes {
                 session(root)?;
                 let bad = root.as_mut().unwrap().get(&way, &want, &p.items, &going(gone, &p.conflicts, &l), false, [(0.0, to * 0.75), (to * 0.75, to)])?;
                 if let Work::Image(i, _) = &o.work { return image(i, &way, to); }
-                Ok(bad.then(script))
+                Ok(bad.then(|| script(o.what)))
             }
-            Work::Make { make, gone } => { session(root)?; made(root.as_mut().unwrap(), make, gone, &way).map(|bad| bad.then(script)) }
+            Work::Renew { cache, gone } => {
+                let kernel = has_kernel();
+                for n in 1.. {
+                    let whole = fresh::whole(cache, &pacman::locals())?;
+                    if whole.items.is_empty() { break; }
+                    if !whole.gone.iter().all(|g| gone.iter().any(|o| o.name == g.0.name)) { return Err(End::Why(Why::Say("需要替换的软件有变化，请重试".into()))); }
+                    session(root)?;
+                    let r = root.as_mut().unwrap();
+                    match r.renew(&way, &whole.items, &whole.gone.into_iter().map(|g| g.0).collect::<Vec<_>>(), [(0.0, FETCHED), (FETCHED, 1.0)]) {
+                        Ok(bad) => return Ok(left_to_say(bad, kernel && !has_kernel(), r.said.lines().filter(|l| l.ends_with(NEW)).count())),
+                        // The servers have something else by now than what was looked up.
+                        Err(End::Why(Why::Changed | Why::Late)) if n < TRIES => { tell(install::News::Now(Doing::Prepare, 0.0, true)); let c = cache.clone(); unless(&o.stop, move || fresh::refresh(&c, SystemTime::now()))?; }
+                        Err(End::Why(Why::Changed | Why::Late)) => return Err(End::Why(Why::Say("软件仓库正在更新，请稍后重试".into()))),
+                        Err(End::Why(Why::Pacman(Trouble::Old | Trouble::Needs(_)))) => return Err(End::Why(fresh::why(&r.said))),
+                        Err(End::Why(Why::Pacman(Trouble::Breaks(v)))) => return Err(End::Why(Why::Say(format!("更新后 {} 将无法使用", some(&v))))),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(None)
+            }
+            Work::Make { make, gone } => { if make.is_there(&pacman::locals()) { return Ok(None); } session(root)?; made(root.as_mut().unwrap(), make, gone, &way).map(|bad| bad.then(|| script(o.what))) }
             Work::File { shown, gone } => {
                 if install::stamp(&shown.file) != Some(shown.stamp) { return Err(End::Why(Why::Say("安装包已有变化".into()))); }
                 let l = pacman::locals();
@@ -155,7 +191,7 @@ impl Lanes {
                 session(root)?;
                 let far = p.items.iter().any(|i| i.repo != "local");
                 let bad = root.as_mut().unwrap().put(&way, &[Sent { file: &shown.file, size: shown.file.metadata().map_or(0, |m| m.len()), sum: &shown.sum, name: &shown.name, version: &shown.version }], &Put { plan: &p.items, gone: &going(gone, &p.conflicts, &l), ..Default::default() }, if far { install::FAR } else { [(0.0, 0.3), (0.3, 0.3), (0.3, 1.0)] })?;
-                Ok(bad.then(script))
+                Ok(bad.then(|| script(o.what)))
             }
             Work::Drop { name, may, left } => {
                 // One that has gone with another is just as gone.
@@ -168,7 +204,7 @@ impl Lanes {
                 }
                 Ok(self.away(left, log))
             }
-            Work::Flat(_) | Work::Out { .. } => unreachable!("done above"),
+            Work::Flat(_) | Work::Flats(_) | Work::Out { .. } => unreachable!("done above"),
         }
     }
     /// Waits for another window's flatpak.
@@ -232,7 +268,7 @@ fn made(root: &mut Root, m: &Make, gone: &[Item], w: &Way) -> R<bool> {
     let p = pacman::plan_files(&stays.iter().map(|b| &b.file).collect::<Vec<_>>(), &l)?;
     agreed(&p, &stays.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), gone, &l)?;
     let far = p.items.iter().any(|i| i.repo != "local");
-    let bad = root.put(w, &stays.iter().map(|b| Sent::of(b)).collect::<Vec<_>>(), &Put { plan: &p.items, keep: &m.keep, gone: &going(gone, &p.conflicts, &l), deps: &m.deps() }, if far { [(BUILT, 0.87), (0.87, 0.93), (0.93, 1.0)] } else { [(BUILT, 0.9), (0.9, 0.9), (0.9, 1.0)] })?;
+    let bad = root.put(w, &stays.iter().map(|b| Sent::of(b)).collect::<Vec<_>>(), &Put { plan: &p.items, keep: &m.keep, gone: &going(gone, &p.conflicts, &l), deps: &m.deps().into_iter().filter(|d| !l.iter().any(|l| l.name == *d)).collect::<Vec<_>>() }, if far { [(BUILT, 0.87), (0.87, 0.93), (0.93, 1.0)] } else { [(BUILT, 0.9), (0.9, 0.9), (0.9, 1.0)] })?;
     built.clear();
     Ok(bad)
 }
@@ -245,7 +281,23 @@ fn image(i: &Program, w: &Way, from: f32) -> R<Option<String>> {
 }
 /// Without the repository.
 pub fn names(targets: &[String]) -> Vec<&str> { targets.iter().map(|t| t.rsplit('/').next().unwrap_or(t)).collect() }
-fn script() -> String { "已安装，但安装脚本出错".into() }
+fn script(w: What) -> String { format!("{}，但安装脚本出错", w.done()) }
+/// What there's to know after everything was updated: that a script failed, that what runs now is gone from the disk, and how many files of settings pacman has put beside those the user has changed.
+fn left_to_say(bad: bool, kernel: bool, files: usize) -> Option<String> {
+    let v: Vec<String> = [bad.then(|| "但安装脚本出错".to_owned()), kernel.then(|| "需要重启".into()), (files > 0).then(|| format!("{files} 个配置文件需要手动合并"))].into_iter().flatten().collect();
+    (!v.is_empty()).then(|| format!("{}，{}", What::Renew.done(), v.join("，")))
+}
+const NEW: &str = ".pacnew";
+/// Whether what the kernel that runs may still have to load is there.
+fn has_kernel() -> bool { std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|v| std::path::Path::new("/usr/lib/modules").join(v.trim()).exists()) }
+/// What takes a while and can't be stopped goes on for itself if nobody waits for it any more.
+fn unless<T: Send + 'static>(stop: &Stop, f: impl FnOnce() -> T + Send + 'static) -> R<T> {
+    let (to, from) = std::sync::mpsc::channel();
+    std::thread::spawn(move || to.send(f()).ok());
+    loop {
+        match from.recv_timeout(AGAIN / 5) { Ok(v) => return Ok(v), Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !stop.is_on() => {} Err(_) => return Err(End::Back) }
+    }
+}
 impl From<Why> for End { fn from(w: Why) -> Self { End::Why(w) } }
 
 /// What's in the way of a plan now, other than what the user has agreed to.
@@ -293,10 +345,10 @@ mod tests {
             let mut r = Arc::into_inner(r).unwrap();
             r.files[1].bytes = format!("pkgname={name}\npkgver=1\npkgrel=1\narch=(any)\nmakedepends=({TOOL})\npackage() {{\n  {body}\n  {TOOL} x\n}}\n").into();
             let names = vec![name.to_owned()];
-            Work::Make { make: Arc::new(Make { name: name.into(), parts: vec![super::super::recipe::Part { recipe: Arc::new(r), names: names.clone(), stays: names }], near: near.iter().map(|n| (*n).to_owned()).collect(), keep: vec![], built: Mutex::default() }), gone: vec![] }
+            Work::Make { make: Arc::new(Make { name: name.into(), own: vec![name.into()], skip: false, parts: vec![super::super::recipe::Part { recipe: Arc::new(r), names: names.clone(), stays: names }], near: near.iter().map(|n| (*n).to_owned()).collect(), keep: vec![], built: Mutex::default() }), gone: vec![] }
         };
         let over = Arc::new((Mutex::new(vec![]), Condvar::new()));
-        let window = |name: &str, w: Work| { let (o, n) = (over.clone(), name.to_owned()); let l = Lanes::new(move |_, x| if let News::Over(r) = x { o.0.lock().unwrap().push((n.clone(), format!("{r:?}"))); o.1.notify_all(); }); l.add(1, name.into(), w, false); l };
+        let window = |name: &str, w: Work| { let (o, n) = (over.clone(), name.to_owned()); let l = Lanes::new(move |_, x| if let News::Over(r) = x { o.0.lock().unwrap().push((n.clone(), format!("{r:?}"))); o.1.notify_all(); }); l.add(1, name.into(), What::Install, w, false); l };
         let until = |n: usize| { let mut v = over.0.lock().unwrap(); while v.len() < n { v = over.1.wait(v).unwrap(); } v.clone() };
         assert!(!there(TOOL));
         let first = window("a", make("a", "sleep 3", &[&format!("extra/{TOOL}")]));

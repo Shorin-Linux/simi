@@ -205,11 +205,13 @@ fn bytes(s: &str) -> Option<u64> {
     Some((s[..n].parse::<f64>().ok()? * k) as u64)
 }
 /// A line of what it's about to install: its number, the name, the branch, what's done with it, from where and how much that is.
-fn part(l: &str) -> Option<Part> {
+fn part(l: &str) -> Option<Part> { op(l).map(|o| o.0) }
+/// The same, and whether it isn't here yet.
+fn op(l: &str) -> Option<(Part, bool)> {
     let v: Vec<&str> = l.split('\t').map(bare).filter(|w| !w.is_empty()).collect();
     v.first()?.strip_suffix('.')?.parse::<u32>().ok()?;
     let i = v.iter().position(|w| is_id(w))?;
-    (matches!(*v.get(i + 2)?, "i" | "u") && is_word(v[i + 1])).then(|| Part { id: v[i].into(), branch: v[i + 1].into(), load: v.last().and_then(|w| bytes(w)).unwrap_or(0), size: 0 })
+    (matches!(*v.get(i + 2)?, "i" | "u") && is_word(v[i + 1])).then(|| (Part { id: v[i].into(), branch: v[i + 1].into(), load: v.last().and_then(|w| bytes(w)).unwrap_or(0), size: 0 }, v[i + 2] == "i"))
 }
 
 /// What Flathub says about a program.
@@ -221,13 +223,13 @@ impl Meta {
         let v: &[&str] = match l { "zh_CN" | "zh_SG" => &["zh-Hans-CN", "zh-Hans"], "zh_TW" => &["zh-Hant-TW", "zh-Hant"], "zh_HK" | "zh_MO" => &["zh-Hant-HK", "zh-Hant-TW", "zh-Hant"], "pt_BR" => &["pt-BR"], _ => return vec![l.split('_').next().filter(|l| l.len() > 1 && l.bytes().all(|b| b.is_ascii_lowercase())).unwrap_or("en").to_owned()] };
         v.iter().map(|l| (*l).to_owned()).collect()
     }
-    fn ask(id: &str) -> Meta {
-        let one = |l: String| web::get(&format!("https://flathub.org/api/v2/appstream/{id}?locale={l}"), 4 << 20, 15).ok().and_then(|b| Json::read(str::from_utf8(&b).ok()?)).map(|j| {
-            let of = |k: &str| j.text(k).map(formats::clean).unwrap_or_default();
-            Meta { name: of("name"), about: of("summary"), icon: of("icon"), version: j.list("releases").first().and_then(|r| r.text("version")).map(formats::clean).unwrap_or_default() }
-        });
-        std::thread::scope(|s| Self::languages(&formats::lang()).into_iter().map(|l| s.spawn(|| one(l))).collect::<Vec<_>>().into_iter().filter_map(|t| t.join().ok()?).reduce(Self::or).unwrap_or_default())
+    fn one(id: &str, l: &str) -> Option<Meta> {
+        let b = web::get(&format!("https://flathub.org/api/v2/appstream/{id}?locale={l}"), 4 << 20, 15).ok()?;
+        let j = Json::read(str::from_utf8(&b).ok()?)?;
+        let of = |k: &str| j.text(k).map(formats::clean).unwrap_or_default();
+        Some(Meta { name: of("name"), about: of("summary"), icon: of("icon"), version: j.list("releases").first().and_then(|r| r.text("version")).map(formats::clean).unwrap_or_default() })
     }
+    fn ask(id: &str) -> Meta { std::thread::scope(|s| Self::languages(&formats::lang()).into_iter().map(|l| s.spawn(move || Self::one(id, &l))).collect::<Vec<_>>().into_iter().filter_map(|t| t.join().ok()?).reduce(Self::or).unwrap_or_default()) }
     /// What isn't there in a language comes in English instead. More than one name is only asked for in Chinese.
     fn or(self, o: Meta) -> Meta {
         let han = |s: &str| s.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c));
@@ -380,21 +382,20 @@ fn terminal() -> Option<(File, File)> {
     }
 }
 
-/// Installs it, and gives its version. None as a reason if it was stopped, or the password wasn't given. `log` also learns whether the window shows it.
-pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync), tell: &(dyn Fn(News) + Sync)) -> Result<String, Option<Why>> {
-    let _one = alone().ok_or(Some(Why::Pacman(Trouble::Locked)))?;
-    tell(News::Begun);
-    tell(News::Now(Doing::Prepare, 0.0, true));
-    let before = refs(t.remote.user).ok_or(Some(Why::Flat))?;
+/// What came of having flatpak do something.
+struct Went { fine: bool, parts: Vec<Part>, /** With which of them it was. */ at: usize, part: f32, /** That one had come by then. */ full: bool, err: String, /** It wasn't allowed to go on, or asked something nobody has an answer to. */ refused: bool, odd: bool }
+/// Has flatpak do this, for this user or for all, which `may` allows, and tells how far it is. `known` is what each part takes, as far as that's known. `answer` has one to what it may ask.
+#[allow(clippy::too_many_arguments)]
+fn carry(args: &[&str], user: bool, may: &str, known: &[Part], answer: fn(&str) -> Option<&'static [u8]>, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync), tell: &(dyn Fn(News) + Sync)) -> Result<Went, Option<Why>> {
     // It waits until it may, and it's this one that may then. That's over after some minutes, and it only has the password asked for again if it could ask itself, which takes a terminal.
     let (mut to_it, its) = terminal().ok_or(Some(Why::Flat))?;
     let mut c = {
         let mut c = waiting();
-        c.args(["install", side(t.remote.user), "--no-auto-pin", &t.remote.name, &t.what]).args(&t.runs);
+        c.args(args);
         bowu_core::process::die_with_us(speak(&mut c).stdin(its.try_clone().map_err(|_| Some(Why::Flat))?).stdout(its).stderr(Stdio::piped()));
         c.spawn().map_err(|_| Some(Why::Flat))?
     };
-    if !t.remote.user && let Err(w) = allow("app-install", c.id(), stop, log) { c.kill().ok(); c.wait().ok(); return Err(w); }
+    if !user && let Err(w) = allow(may, c.id(), stop, log) { c.kill().ok(); c.wait().ok(); return Err(w); }
     to_it.write_all(b"\n").ok();
     let (to, from) = mpsc::channel::<(String, bool, bool)>();
     // Each line, and what there is of one that hasn't ended. The answer to a question isn't there to see, and the next line goes on behind that.
@@ -409,7 +410,7 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
             }
             if line.is_empty() { continue; }
             let l = String::from_utf8_lossy(&line).into_owned();
-            if ASKS.contains(&l.as_str()) { line.clear(); }
+            if answer(&l).is_some() { line.clear(); }
             if to.send((l, bad, false)).is_err() { return; }
         }
     }); };
@@ -417,16 +418,23 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
     hear(Box::new(c.stderr.take().unwrap()), true);
     drop(to);
     let (mut parts, mut err, mut at, mut now, mut full, mut part, mut asked, mut refused): (Vec<Part>, String, usize, Doing, Option<Instant>, f32, Option<Instant>, bool) = (vec![], String::new(), 0, Doing::Prepare, None, 0.0, None, false);
-    let (mut open, mut odd): (Option<(String, Instant)>, bool) = (None, false);
+    let (mut open, mut odd, mut new): (Option<(String, Instant)>, bool, bool) = (None, false, false);
     loop {
         let heard = from.recv_timeout(Duration::from_millis(100));
         if let Ok((_, false, _)) = heard { open = None; }
         match heard {
             Ok((_, true, false)) => {}
-            Ok((l, _, false)) => if ASKS.contains(&l.as_str()) { to_it.write_all(b"y\n").ok(); } else { open = Some((l, Instant::now())); },
+            Ok((l, _, false)) => match answer(&l) {
+                Some(a) => {
+                    // An update may need something new to run on, which is more than was allowed so far.
+                    if new && !user && may != INSTALL && let Err(w) = allow("runtime-install", c.id(), stop, log) { c.kill().ok(); c.wait().ok(); return Err(w); }
+                    to_it.write_all(a).ok();
+                }
+                None => open = Some((l, Instant::now())),
+            },
             Ok((l, bad, true)) => if let Some((i, n, of, speed)) = step(&l).filter(|_| !bad) {
-                let v = if parts.len() == n { &parts } else { &t.parts };
-                if i != at { at = i; if let Some(p) = v.get(i - 1) { log(&format!("Installing {}", p.full()), true); } }
+                let v = if parts.len() == n { &parts } else { known };
+                if i != at { at = i; if let Some(p) = v.get(i - 1) { log(&format!("{} {}", if l.starts_with("Up") { "Updating" } else { "Installing" }, p.full()), true); } }
                 let l = loads(v);
                 let (all, of) = (l.iter().sum::<u64>().max(1), of.unwrap_or(0.0));
                 let have = l.iter().take(i - 1).sum::<u64>() + (l.get(i - 1).copied().unwrap_or(0) as f64 * f64::from(of)) as u64;
@@ -435,7 +443,7 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
                 if full.is_none() { now = Doing::Load(have, Some(all), speed); tell(News::Now(now.clone(), part, true)); }
             } else if !l.trim().is_empty() {
                 // Its sizes are those of all languages.
-                if let Some(mut p) = self::part(&l) { if let Some(o) = t.parts.iter().find(|o| (&o.id, &o.branch) == (&p.id, &p.branch)) { p.load = o.load; } parts.push(p); }
+                if let Some((mut p, i)) = op(&l) { new |= i; if let Some(o) = known.iter().find(|o| (&o.id, &o.branch) == (&p.id, &p.branch)) { p.load = o.load; } parts.push(p); }
                 let l = formats::clean(&crate::tongue::bare(&l));
                 log(&l, bad);
                 // It would go on with the next part, and fetch all of them all the same.
@@ -456,16 +464,82 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
         } }
     }
     let fine = c.wait().is_ok_and(|s| s.success());
-    if fine && !stop.is_on() { return have(id).ok_or(Some(Why::Flat)); }
-    if parts.is_empty() { parts = t.parts.clone(); }
+    Ok(Went { fine, parts, at, part, full: full.is_some(), err, refused, odd })
+}
+const INSTALL: &str = "app-install";
+/// Installs it, and gives its version. None as a reason if it was stopped, or the password wasn't given. `log` also learns whether the window shows it.
+pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync), tell: &(dyn Fn(News) + Sync)) -> Result<String, Option<Why>> {
+    let _one = alone().ok_or(Some(Why::Pacman(Trouble::Locked)))?;
+    tell(News::Begun);
+    tell(News::Now(Doing::Prepare, 0.0, true));
+    let before = refs(t.remote.user).ok_or(Some(Why::Flat))?;
+    let args: Vec<&str> = ["install", side(t.remote.user), "--no-auto-pin", &t.remote.name, &t.what].into_iter().chain(t.runs.as_deref()).collect();
+    let mut w = carry(&args, t.remote.user, INSTALL, &t.parts, |q| ASKS.contains(&q).then_some(b"y\n"), stop, log, tell)?;
+    if w.fine && !stop.is_on() { return have(id).ok_or(Some(Why::Flat)); }
+    if w.parts.is_empty() { w.parts = t.parts.clone(); }
     // The part that does it for all users finishes what it's at.
-    let late = full.filter(|_| !refused && !t.remote.user).and_then(|_| parts.get(at.max(1) - 1)).map(Part::full);
+    let late = Some(()).filter(|()| w.full && !w.refused && !t.remote.user).and_then(|()| w.parts.get(w.at.max(1) - 1)).map(Part::full);
     // The program itself comes last.
     let own = |r: &str| matches!(r.split('/').next().and_then(|n| n.strip_prefix(id)), Some("" | ".Locale"));
-    if parts.iter().take(at).any(|p| own(&p.full())) { tell(News::Now(Doing::Clean, part, false)); clean(t.remote.user, &own, &before, late.filter(|l| own(l))); }
+    if w.parts.iter().take(w.at).any(|p| own(&p.full())) { tell(News::Now(Doing::Clean, w.part, false)); clean(t.remote.user, &own, &before, late.filter(|l| own(l))); }
     // Asked again, and closed.
-    if stop.is_on() || refused { return Err(None); }
-    Err(Some(trouble(&err).filter(|_| !odd).map_or(Why::Flat, Why::Pacman)))
+    if stop.is_on() || w.refused { return Err(None); }
+    Err(Some(trouble(&w.err).filter(|_| !w.odd).map_or(Why::Flat, Why::Pacman)))
+}
+/// Updates these, each by its full name, and what they run on along with them. Each part is either the old or the new one, so there's nothing to clear up if it doesn't get to all of them.
+pub fn renew(v: &[String], user: bool, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync), tell: &(dyn Fn(News) + Sync)) -> Result<(), Option<Why>> {
+    let _one = alone().ok_or(Some(Why::Pacman(Trouble::Locked)))?;
+    tell(News::Begun);
+    tell(News::Now(Doing::Prepare, 0.0, true));
+    let args: Vec<&str> = ["update", side(user)].into_iter().chain(v.iter().map(String::as_str)).collect();
+    // One that goes on under another name stays what it is: that's for the user to decide.
+    let answer = |q: &str| if ASKS.contains(&q) { Some(&b"y\n"[..]) } else if q.starts_with("Replace") && q.ends_with("? [Y/n]: ") { Some(&b"n\n"[..]) } else { None };
+    let w = carry(&args, user, if v.iter().any(|r| r.starts_with("app/")) { "app-update" } else { "runtime-update" }, &[], answer, stop, log, tell)?;
+    if stop.is_on() || w.refused { return Err(None); }
+    if w.fine { Ok(()) } else { Err(Some(trouble(&w.err).filter(|_| !w.odd).map_or(Why::Flat, Why::Pacman))) }
+}
+
+/// How everything that's installed is called in full: whether it's a program, its name, for which computers and which branch.
+pub fn is_full(s: &str) -> bool { matches!(s.split('/').collect::<Vec<_>>()[..], ["app" | "runtime", id, arch, branch] if is_id(id) && is_word(arch) && is_word(branch)) }
+/// Whether it's this commit that's installed, of which only the beginning may be known.
+pub fn is_at(full: &str, user: bool, commit: &str) -> bool { !commit.is_empty() && is_full(full) && fs::read_link(places()[usize::from(user)].1.join(full).join("active")).is_ok_and(|l| l.to_str().is_some_and(|l| l.starts_with(commit))) }
+/// Where one is.
+pub fn place_of(full: &str, user: bool) -> PathBuf { places()[usize::from(user)].1.join(full).join("active") }
+/// Something newer than what's installed: by its full name, which commit that is, and in which version if anybody says.
+pub struct New { pub full: String, pub commit: String, pub version: String }
+/// So many programs are asked for their version, and so many at once.
+const VERSIONS: usize = 40;
+const ONCE: usize = 8;
+/// All there is, for all users and for this one. None where not every server could be reached. What the user has told flatpak to leave alone is left out.
+pub fn newer() -> [Option<Vec<New>>; 2] {
+    let there = if is_there() { flathub() } else { vec![] };
+    places().map(|(user, d)| {
+        if !is_there() || !d.join("repo").is_dir() { return Some(vec![]); }
+        let s = ask(&["remote-ls", side(user), "--updates", "--all", "--columns=ref,commit,origin"]);
+        if !s.fine { return None; }
+        let masks: Vec<String> = ask(&["mask", side(user)]).out.lines().map(|l| bare(l).to_owned()).filter(|l| !l.is_empty()).collect();
+        let is_hub = |o: &str| there.iter().any(|r| r.user == user && r.name == o);
+        let v: Vec<(New, bool)> = s.out.lines().filter_map(|l| {
+            let w: Vec<&str> = l.split('\t').map(bare).collect();
+            let (full, commit) = (*w.first()?, *w.get(1)?);
+            let known = full.strip_prefix("app/").and_then(|r| r.strip_suffix("/stable")).is_some() && w.get(2).is_some_and(|o| is_hub(o));
+            (is_full(full) && commit.len() >= 7 && commit.bytes().all(|b| b.is_ascii_hexdigit()) && !masks.iter().any(|m| is_masked(m, full))).then(|| (New { full: full.into(), commit: commit.into(), version: String::new() }, known))
+        }).collect();
+        // What the server lists has no versions. Flathub says them elsewhere.
+        let ids: Vec<String> = v.iter().filter(|n| n.1).filter_map(|n| n.0.full.split('/').nth(1)).take(VERSIONS).map(str::to_owned).collect();
+        let versions: Vec<(&str, String)> = ids.chunks(ONCE).flat_map(|c| std::thread::scope(|s| c.iter().map(|id| s.spawn(move || (&**id, Meta::one(id, "en").map_or(String::new(), |m| m.version)))).collect::<Vec<_>>().into_iter().filter_map(|t| t.join().ok()).collect::<Vec<_>>())).collect();
+        let said = |full: &str| versions.iter().find(|x| full.split('/').nth(1) == Some(x.0)).map_or(String::new(), |x| x.1.clone());
+        Some(v.into_iter().map(|(n, known)| if known { New { version: said(&n.full), ..n } } else { n }).collect())
+    })
+}
+/// As flatpak has it: part of a full name, where nothing stands for anything, and so does a `*`.
+fn is_masked(mask: &str, full: &str) -> bool {
+    let f: Vec<&str> = full.split('/').collect();
+    let (kind, rest) = match mask.split_once('/') { Some((k @ ("app" | "runtime"), r)) => (k, r), _ => ("", mask) };
+    let c = |s: &str| std::ffi::CString::new(s).unwrap_or_default();
+    // SAFETY: both are texts that end.
+    let fits = |p: &str, s: &str| p.is_empty() || unsafe { libc::fnmatch(c(p).as_ptr(), c(s).as_ptr(), 0) == 0 };
+    fits(kind, f[0]) && f[1..].iter().zip(rest.split('/').chain(std::iter::repeat(""))).all(|(s, p)| fits(p, s))
 }
 /// flatpak, but only once it's told to go on, so that it may be allowed something before.
 fn waiting() -> Command { let mut c = Command::new("/bin/sh"); c.args(["-c", "read -r _ && exec \"$@\"", "sh"]).arg(program("flatpak")).env("FLATPAK_FANCY_OUTPUT", "0"); c }
@@ -786,6 +860,33 @@ pub mod tests {
     /// What Flathub says of the rows that name it, right now: whether it's there for this computer, still looked after, and by whom.
     #[test]
     #[ignore = "asks Flathub"]
+    fn what_is_left_alone() {
+        let (one, base) = ("app/org.simi.One/x86_64/stable", "runtime/org.simi.Base/x86_64/1");
+        let of = |m: &str| (is_masked(m, one), is_masked(m, base));
+        assert_eq!((of("org.simi.One"), of("org.simi.*"), of("org.simi.Base//1"), of("org.simi.Base//2"), of("app/*"), of("org.simi"), of("runtime/org.simi.Base/x86_64/1")), ((true, false), (true, true), (false, true), (false, false), (true, false), (false, false), (false, true)));
+        assert!(is_full(one) && is_full(base) && ["", "app/org.simi.One/x86_64", "app/../x86_64/stable", "x/org.simi.One/x86_64/stable", "app/org.simi.One/x86_64/-y", "app/org.simi.One/x86_64/stable/.."].iter().all(|s| !is_full(s)));
+    }
+    /// It only becomes the new version of what it is.
+    #[test]
+    fn updates_and_nothing_else() {
+        let run = |does: &str, stop: bool| {
+            let d = stand_in(&[("does", does), ("got", "")]);
+            let (log, s) = (std::sync::Mutex::new(vec![]), Stop::default());
+            s.now.cancel.store(stop, std::sync::atomic::Ordering::Relaxed);
+            let r = renew(&["app/org.example.App/x86_64/stable".into()], true, &s, &|l, on| if on { log.lock().unwrap().push(l.to_owned()) }, &|_| {});
+            let read = |f: &str| fs::read_to_string(d.path().join(f)).unwrap();
+            assert!(read("asked").contains("update --user app/org.example.App/x86_64/stable\n"), "{}", read("asked"));
+            (r, read("got"), log.into_inner().unwrap())
+        };
+        let ask = |q: &str| format!("printf '%s' '{q}'; read -r a; echo \"$a\" >> got; ");
+        let table = "printf ' 1.\\t \\torg.example.App\\tstable\\tu\\tflathub\\t< 1 MB\\n'; ";
+        assert_eq!(run(&format!("{}{table}{}echo 'Updating 1/1… 100%'", ask("Replace with org.example.New? [Y/n]: "), ask(ASKS[1])), false), (Ok(()), "n\ny\n".into(), vec![format!("Updating org.example.App/{ARCH}/stable")]));
+        assert_eq!(run("echo 'Nothing to update.'", false).0, Ok(()));
+        assert_eq!(run("echo 'error: Could not resolve host' >&2; exit 1", false).0, Err(Some(Why::Pacman(Trouble::Offline))));
+        assert_eq!(run("exec sleep 30", true).0, Err(None));
+        assert_eq!(run(&ask("Password: "), false).0, Err(Some(Why::Flat)));
+    }
+    #[test]
     fn rows() {
         for r in table::all() {
             let Some(id) = &r.flat else { continue };

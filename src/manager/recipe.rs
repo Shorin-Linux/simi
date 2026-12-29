@@ -86,7 +86,7 @@ pub struct Part { pub recipe: Arc<Recipe>, pub names: Vec<String>, pub stays: Ve
 /// All it takes to install a program from the AUR.
 #[derive(Debug)]
 pub struct Make {
-    pub name: String, /** Each before those that need it. */ pub parts: Vec<Part>,
+    pub name: String, /** All that was asked for. */ pub own: Vec<String>, /** It needn't be built if it's there in this version by then. */ pub skip: bool, /** Each before those that need it. */ pub parts: Vec<Part>,
     /** What else has to be there for building, each as `repo/name`, and what of that stays because it belongs to the program. */ pub near: Vec<String>, pub keep: Vec<String>,
     /** What's built already, for when it couldn't be installed. */ pub built: Mutex<Vec<Room>>,
 }
@@ -96,7 +96,9 @@ impl Make {
     /// What will be installed of it, as far as it's known before it's built.
     pub fn as_locals(&self) -> Vec<Local> { self.parts.iter().flat_map(|p| p.stays.iter().map(|n| p.recipe.info.as_local(n))).collect() }
     /// What was only installed because the program needs it.
-    pub fn deps(&self) -> Vec<String> { let own = super::front::together(&self.name); self.parts.iter().flat_map(|p| &p.stays).filter(|n| **n != self.name && !own.contains(n)).cloned().collect() }
+    pub fn deps(&self) -> Vec<String> { self.parts.iter().flat_map(|p| &p.stays).filter(|n| !self.own.contains(n)).cloned().collect() }
+    /// Something else has brought it already.
+    pub fn is_there(&self, l: &[Local]) -> bool { let new = self.as_locals(); self.skip && self.own.iter().all(|n| l.iter().any(|l| l.name == *n && new.iter().any(|w| w.name == l.name && w.version == l.version))) }
 }
 
 /// What's asked for.
@@ -114,7 +116,7 @@ pub fn resolve(w: &Wish, p: &Progress) -> Result<Make, Why> {
     let l = pacman::locals();
     let there = pacman::there(&w.names[1..]);
     let near: Vec<String> = there.iter().map(|t| format!("{}/{}", t.repo, t.name)).collect();
-    let mut make = Make { name: w.names[0].clone(), parts: vec![], keep: there.into_iter().map(|t| t.name).collect(), near, built: Mutex::default() };
+    let mut make = Make { name: w.names[0].clone(), own: w.names.clone(), skip: false, parts: vec![], keep: there.into_iter().map(|t| t.name).collect(), near, built: Mutex::default() };
     let mut want: Vec<String> = w.names.iter().filter(|n| !make.keep.contains(n)).cloned().collect();
     let mut served = HashSet::new();
     while !want.is_empty() {
@@ -271,7 +273,7 @@ fn named(n: &str, d: &str, w: &Wish) -> Result<Option<Found>, Miss> {
     let Some(r) = j.list("results").iter().find(|r| r.text("Name") == Some(n)) else { return Ok(None) };
     Ok(if does(r) { of(r, r.write(), Place::Aur, known, None) } else { None })
 }
-fn is_commit(s: &str) -> bool { matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
+pub(super) fn is_commit(s: &str) -> bool { matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
 
 /// Fetches a repository, whole, as these are small and one of the two servers can't do less. Nothing of it is unpacked, and none of git's own settings or hooks count.
 const TAKE: &str = r#"

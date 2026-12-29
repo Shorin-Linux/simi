@@ -10,6 +10,7 @@ use std::time::Duration;
 use bowu_core::watch::Watcher;
 
 use super::fetch;
+use super::fresh::{self, Fresh};
 use super::gather::{Aur, From};
 use super::helper;
 use super::own::{self, Own};
@@ -17,38 +18,38 @@ use super::shelf::Shelf;
 use super::stock::{Stock, nothing};
 use crate::web::Miss;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Ask {
     /** Reads what there is from last time. */ Open,
     /** Makes the list anew if something it's from has changed, and fetches the AUR's first if that's older than this. */ Renew(Duration),
     /** Something may have been installed or removed. */ Look, /** Something of ours has, so there's always an answer. */ Over,
     /** The AUR's lists are there, or can't be had. True if they're new. Only the thread that fetches them says so. */ Fetched(bool),
     /** The same for the list of all software. */ Made(bool),
+    /** What there's a newer version of. */ Newer(Box<Fresh>),
     /** From now on it's this AUR. */ Aur(Aur),
 }
 pub enum News {
     /** Everything there is now. The list may be missing, but what's installed never is. */ Stock(Box<Stock>, bool),
-    /** That's all for now. */ Done, /** What was done just now is in there. */ Over,
+    /** That's all for now. True if it isn't known whether there's anything newer. */ Done(bool), /** What was done just now is in there. */ Over,
 }
 
 const LIST: &str = "programs";
 /// So long after pacman has let go it's looked again whether somebody else has begun.
 const BUSY: Duration = Duration::from_millis(400);
 
-/// What takes long, done by threads and helpers of their own: fetching the AUR's lists, and making ours. True if there's something new. The tests have others.
+/// What takes long, done by threads and helpers of their own: fetching the AUR's lists, and making ours. True if there's something new. And finding out what's newer. The tests have others.
 #[derive(Clone, Copy)]
-struct Hands { fetch: fn(&Path, Aur) -> bool, make: fn(&Path, Aur) -> bool }
-const HANDS: Hands = Hands { fetch: |c, a| fetch::lists(c, a).is_ok_and(|n| n), make: gather };
+struct Hands { fetch: fn(&Path, Aur) -> bool, make: fn(&Path, Aur) -> bool, look: fn(&Path, Duration, bool) -> Fresh }
+const HANDS: Hands = Hands { fetch: |c, a| fetch::lists(c, a).is_ok_and(|n| n), make: gather, look: fresh::look };
 
-struct Worker<F: Fn(News)> { cache: PathBuf, aur: Aur, tell: F, hands: Hands, /** Of the list the window has. */ stamp: Option<u64>, /** Of what's installed as the window knows it. */ own: Vec<(i64, i64)>, /** For what's done meanwhile. */ me: mpsc::Sender<Ask>, /** Whose lists are coming just now, and what else was asked for since. */ comes: Option<Aur>, then: Option<Duration>, /** The list is being made, and has to be made again after that. */ makes: bool, again: bool }
+struct Worker<F: Fn(News)> { cache: PathBuf, aur: Aur, /** Whether projects are asked for their last state. */ projects: bool, tell: F, hands: Hands, /** Of the list the window has. */ stamp: Option<u64>, /** Of what's installed as the window knows it. */ own: Vec<(i64, i64)>, /** For what's done meanwhile. */ me: mpsc::Sender<Ask>, /** Whose lists are coming just now, and what else was asked for since. */ comes: Option<Aur>, then: Option<Duration>, /** The list is being made, and has to be made again after that. */ makes: bool, again: bool, /** The same for what's newer, with how old it may be. */ looks: bool, after: Option<Duration>, fresh: Fresh }
 
 /// Starts it. What comes of it is told on that thread.
-pub fn start(cache: PathBuf, aur: Aur, tell: impl Fn(News) + Send + 'static) -> mpsc::Sender<Ask> { with(cache, aur, HANDS, tell) }
-fn with(cache: PathBuf, aur: Aur, hands: Hands, tell: impl Fn(News) + Send + 'static) -> mpsc::Sender<Ask> {
+pub fn start(cache: PathBuf, aur: Aur, projects: bool, tell: impl Fn(News) + Send + 'static) -> mpsc::Sender<Ask> { with(cache, aur, projects, HANDS, tell) }
+fn with(cache: PathBuf, aur: Aur, projects: bool, hands: Hands, tell: impl Fn(News) + Send + 'static) -> mpsc::Sender<Ask> {
     let (to, from) = mpsc::channel();
     let me = to.clone();
     std::thread::spawn(move || {
-        let mut w = Worker { cache, aur, tell, hands, stamp: None, own: vec![], me, comes: None, then: None, makes: false, again: false };
+        let mut w = Worker { fresh: Fresh::kept(&cache), cache, aur, projects, tell, hands, stamp: None, own: vec![], me, comes: None, then: None, makes: false, again: false, looks: false, after: None };
         while let Ok(a) = from.recv() { w.go(a); }
     });
     to
@@ -67,10 +68,12 @@ impl<F: Fn(News)> Worker<F> {
                 if own::stamp() != self.own { self.show(); }
                 // There may be newer versions of something as well.
                 self.gather();
+                self.look(Duration::MAX);
             }
             Ask::Renew(age) => {
-                if self.comes.is_none() && !self.makes { sweep(&self.cache); }
+                if self.comes.is_none() && !self.makes && !self.looks { sweep(&self.cache); }
                 self.gather();
+                self.look(age);
                 // One at a time, and asking again doesn't make it quicker.
                 if let Some(a) = self.comes { if a != self.aur { self.then = Some(age); } return; }
                 if fetch::lists_are_old(&self.cache, self.aur, age) {
@@ -87,6 +90,14 @@ impl<F: Fn(News)> Worker<F> {
                 if let Some(age) = self.then.take() { return self.go(Ask::Renew(age)); }
                 self.done();
             }
+            Ask::Newer(f) => {
+                self.looks = false;
+                let new = !f.is(&self.fresh);
+                self.fresh = *f;
+                if new { self.show(); }
+                if let Some(age) = self.after.take() { self.look(age); }
+                self.done();
+            }
             Ask::Made(new) => {
                 self.makes = false;
                 if new { self.show(); }
@@ -95,7 +106,7 @@ impl<F: Fn(News)> Worker<F> {
             }
         }
     }
-    fn done(&self) { if self.comes.is_none() && !self.makes { (self.tell)(News::Done); } }
+    fn done(&self) { if self.comes.is_none() && !self.makes && !self.looks { (self.tell)(News::Done(self.fresh.missed)); } }
     fn show(&mut self) {
         self.own = own::stamp();
         let read = std::thread::spawn(own::all);
@@ -103,7 +114,17 @@ impl<F: Fn(News)> Worker<F> {
         let own: Vec<Own> = read.join().unwrap_or_default();
         self.stamp = shelf.as_ref().map(|s| s.stamp);
         let there = shelf.is_some();
-        (self.tell)(News::Stock(Box::new(Stock::new(shelf.unwrap_or_else(nothing), own)), there));
+        self.fresh = std::mem::take(&mut self.fresh).still();
+        let ups = self.fresh.ups(&own);
+        (self.tell)(News::Stock(Box::new(Stock::new(shelf.unwrap_or_else(nothing), own, ups)), there));
+    }
+    /// Finds out what's newer if that isn't known for what's installed now, or was asked for longer ago than that.
+    fn look(&mut self, age: Duration) {
+        if self.looks { self.after = Some(self.after.map_or(age, |a| a.min(age))); return; }
+        if !fresh::is_due(&self.cache, age, &self.fresh) { return; }
+        self.looks = true;
+        let (cache, projects, me, look) = (self.cache.clone(), self.projects, self.me.clone(), self.hands.look);
+        std::thread::spawn(move || { me.send(Ask::Newer(Box::new(look(&cache, age, projects)))).ok(); });
     }
     /// Has a list made if the one there isn't of what's there now.
     fn gather(&mut self) {
@@ -171,18 +192,19 @@ mod tests {
         use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
         static FETCHED: AtomicU32 = AtomicU32::new(0);
         static MADE: AtomicU32 = AtomicU32::new(0);
+        static LOOKED: AtomicU32 = AtomicU32::new(0);
         const LONG: Duration = Duration::from_millis(1500);
-        let hands = Hands { fetch: |_, _| { FETCHED.fetch_add(1, SeqCst); std::thread::sleep(LONG); true }, make: |_, _| { MADE.fetch_add(1, SeqCst); std::thread::sleep(LONG); true } };
+        let hands = Hands { fetch: |_, _| { FETCHED.fetch_add(1, SeqCst); std::thread::sleep(LONG); true }, make: |_, _| { MADE.fetch_add(1, SeqCst); std::thread::sleep(LONG); true }, look: |_, _, _| { LOOKED.fetch_add(1, SeqCst); std::thread::sleep(LONG); Fresh::default() } };
         let d = tempfile::tempdir().unwrap();
         let (to, from) = mpsc::channel();
-        let w = with(d.path().into(), Aur::Vaur, hands, move |n| { to.send(n).ok(); });
+        let w = with(d.path().into(), Aur::Vaur, true, hands, move |n| { to.send(n).ok(); });
         for _ in 0..4 { w.send(Ask::Renew(Duration::ZERO)).unwrap(); }
         let t = std::time::Instant::now();
         w.send(Ask::Look).unwrap();
         assert!(matches!(from.recv_timeout(Duration::from_secs(20)).unwrap(), News::Stock(..)) && t.elapsed() < LONG / 2, "{:?}", t.elapsed());
-        while !matches!(from.recv_timeout(Duration::from_secs(20)).unwrap(), News::Done) {}
+        while !matches!(from.recv_timeout(Duration::from_secs(20)).unwrap(), News::Done(false)) {}
         // Made once at first, and again as something was asked for meanwhile or had come.
-        assert!(FETCHED.load(SeqCst) == 1 && (2..=3).contains(&MADE.load(SeqCst)), "{FETCHED:?} {MADE:?}");
+        assert!(FETCHED.load(SeqCst) == 1 && (2..=3).contains(&MADE.load(SeqCst)) && LOOKED.load(SeqCst) == 2, "{FETCHED:?} {MADE:?} {LOOKED:?}");
         assert!(from.recv_timeout(Duration::from_millis(100)).is_err());
     }
     /// Damaged or cut short, it's as if there was none, and what's installed is there all the same.
@@ -192,7 +214,7 @@ mod tests {
         for bad in [None, Some(&b""[..]), Some(b"nonsense"), Some(&[0x30; 4096])] {
             if let Some(b) = bad { std::fs::write(d.path().join(LIST), b).unwrap(); }
             let (to, from) = mpsc::channel();
-            let w = start(d.path().into(), Aur::Vaur, move |n| { to.send(n).ok(); });
+            let w = start(d.path().into(), Aur::Vaur, true, move |n| { to.send(n).ok(); });
             w.send(Ask::Open).unwrap();
             let News::Stock(s, there) = from.recv_timeout(Duration::from_secs(20)).unwrap() else { panic!() };
             assert!(!there && s.len() == s.own.len());

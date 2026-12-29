@@ -34,8 +34,8 @@ impl Sort {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-pub struct Prefs { pub view: View, /** Whether there's a sidebar, and how wide. */ pub side: bool, pub wide: f32, /** The order of all programs, and the other way round. */ pub get: (Sort, bool), /** The same of the installed ones. */ pub has: (Sort, bool), pub aur: Aur, /** Who looks at recipes. None until the user has chosen. */ pub ai: Option<Review>, /** Where a server of the user's own is, and what it's asked for. */ pub place: String, pub model: String, /** What the others are asked for. Only set by hand. */ pub models: Vec<(Review, String)>, /** How old lists may be. Only set by hand. */ pub age: Duration, /** What there was to save last time. */ pub was: String }
-impl Default for Prefs { fn default() -> Self { Prefs { view: View::Cards, side: true, wide: SIDE, get: (Sort::Common, false), has: (Sort::Name, false), aur: Aur::Vaur, ai: None, place: String::new(), model: String::new(), models: vec![], age: Duration::from_secs(u64::from(AGE) * 3600), was: String::new() } } }
+pub struct Prefs { pub view: View, /** Whether there's a sidebar, and how wide. */ pub side: bool, pub wide: f32, /** The order of all programs, and the other way round. */ pub get: (Sort, bool), /** The same of the installed ones. */ pub has: (Sort, bool), pub aur: Aur, /** Who looks at recipes. None until the user has chosen. */ pub ai: Option<Review>, /** Where a server of the user's own is, and what it's asked for. */ pub place: String, pub model: String, /** What the others are asked for. Only set by hand. */ pub models: Vec<(Review, String)>, /** How old lists may be. Only set by hand. */ pub age: Duration, /** Whether projects are asked whether there's something newer of what was made from their last state. Only set by hand. */ pub projects: bool, /** What there was to save last time. */ pub was: String }
+impl Default for Prefs { fn default() -> Self { Prefs { view: View::Cards, side: true, wide: SIDE, get: (Sort::Common, false), has: (Sort::Name, false), aur: Aur::Vaur, ai: None, place: String::new(), model: String::new(), models: vec![], age: Duration::from_secs(u64::from(AGE) * 3600), projects: true, was: String::new() } } }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { bowu_core::config_dir().join("simi/config") }
@@ -55,6 +55,7 @@ impl Prefs {
                 "own-address" => p.place = v.into(), "own-model" => p.model = v.into(),
                 k if k.ends_with("-model") => if let Some(r) = Review::ALL.iter().find(|r| k.strip_suffix("-model") == Some(r.1)) && !v.is_empty() { p.models.push((r.0, v.into())); },
                 "list-hours" => if let Ok(n @ 1..=8760) = v.parse::<u64>() { p.age = Duration::from_secs(n * 3600); },
+                "check-git" => p.projects = v != "0",
                 _ => {}
             }
         }
