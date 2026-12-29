@@ -2,7 +2,8 @@
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::FileExt;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -320,21 +321,45 @@ fn alone() -> Option<File> {
     Some(f)
 }
 
+/// The two ends of a terminal nobody sees, ours first.
+fn terminal() -> Option<(File, File)> {
+    let a = File::options().read(true).write(true).custom_flags(libc::O_NOCTTY).open("/dev/ptmx").ok()?;
+    // SAFETY: these only fill in what's here, and the other end is nobody's but ours.
+    unsafe {
+        if libc::unlockpt(a.as_raw_fd()) != 0 { return None; }
+        let b = libc::ioctl(a.as_raw_fd(), libc::TIOCGPTPEER, libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+        if b < 0 { return None; }
+        let b = File::from_raw_fd(b);
+        // All goes through as it is, and in lines as long as they are. Who reads gets one at a time, or the shell would take those that aren't for it.
+        let (mut t, size) = (std::mem::zeroed::<libc::termios>(), libc::winsize { ws_row: 50, ws_col: 1000, ws_xpixel: 0, ws_ypixel: 0 });
+        if libc::tcgetattr(b.as_raw_fd(), &mut t) != 0 { return None; }
+        t.c_lflag &= !libc::ECHO;
+        t.c_oflag &= !libc::OPOST;
+        (libc::tcsetattr(b.as_raw_fd(), libc::TCSANOW, &t) == 0 && libc::ioctl(b.as_raw_fd(), libc::TIOCSWINSZ, &size) == 0).then_some((a, b))
+    }
+}
+
 /// Installs it, and gives its version. None as a reason if it was stopped, or the password wasn't given. `log` also learns whether the window shows it.
 pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync), tell: &(dyn Fn(News) + Sync)) -> Result<String, Option<Why>> {
     let _one = alone().ok_or(Some(Why::Pacman(Trouble::Locked)))?;
     tell(News::Begun);
     tell(News::Now(Doing::Prepare, 0.0, true));
     let before = refs(t.remote.user).ok_or(Some(Why::Flat))?;
-    // It waits until it may, and it's this one that may then.
-    let mut c = Command::new("/bin/sh");
-    c.args(["-c", "read -r _ && exec \"$@\"", "sh"]).arg(program("flatpak")).args(["install", side(t.remote.user), "-y", &t.remote.name, &t.what]).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut c = speak(&mut c).stdin(Stdio::piped()).spawn().map_err(|_| Some(Why::Flat))?;
+    // It waits until it may, and it's this one that may then. That's over after some minutes, and it only has the password asked for again if it could ask itself, which takes a terminal.
+    let (mut to_it, its) = terminal().ok_or(Some(Why::Flat))?;
+    let mut c = {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "read -r _ && exec \"$@\"", "sh"]).arg(program("flatpak")).args(["install", side(t.remote.user), &t.remote.name, &t.what]).env("FLATPAK_FANCY_OUTPUT", "0");
+        bowu_core::process::die_with_us(speak(&mut c).stdin(its.try_clone().map_err(|_| Some(Why::Flat))?).stdout(its).stderr(Stdio::piped()));
+        c.spawn().map_err(|_| Some(Why::Flat))?
+    };
     if !t.remote.user && let Err(w) = allow(c.id(), stop, log) { c.kill().ok(); c.wait().ok(); return Err(w); }
-    c.stdin.take().unwrap().write_all(b"\n").ok();
+    // Yes to all, as `-y` would.
+    to_it.write_all(format!("\n{}", "y\n".repeat(99)).as_bytes()).ok();
     let (to, from) = mpsc::channel::<(String, bool)>();
-    let hear = |r: Box<dyn Read + Send>, bad: bool| { let to = to.clone(); std::thread::spawn(move || { let (mut r, mut b) = (BufReader::new(r), vec![]); while r.read_until(b'\n', &mut b).is_ok_and(|n| n > 0) { if to.send((String::from_utf8_lossy(&b).trim_end().to_owned(), bad)).is_err() { break; } b.clear(); } }); };
-    hear(Box::new(c.stdout.take().unwrap()), false);
+    // The answer to what it asks isn't there to see, so the next line stands behind that.
+    let hear = |r: Box<dyn Read + Send>, bad: bool| { let to = to.clone(); std::thread::spawn(move || { let (mut r, mut b) = (BufReader::new(r), vec![]); while r.read_until(b'\n', &mut b).is_ok_and(|n| n > 0) { if to.send((String::from_utf8_lossy(&b).rsplit("[Y/n]: ").next().unwrap_or("").trim_end().to_owned(), bad)).is_err() { break; } b.clear(); } }); };
+    hear(Box::new(to_it), false);
     hear(Box::new(c.stderr.take().unwrap()), true);
     drop(to);
     let (mut parts, mut err, mut at, mut now, mut full, mut part, mut asked, mut refused): (Vec<Part>, String, usize, Doing, Option<Instant>, f32, Option<Instant>, bool) = (vec![], String::new(), 0, Doing::Prepare, None, 0.0, None, false);
@@ -378,7 +403,8 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
     // The program itself comes last.
     let own = |r: &str| matches!(r.split('/').next().and_then(|n| n.strip_prefix(id)), Some("" | ".Locale"));
     if parts.iter().take(at).any(|p| own(&p.full())) { tell(News::Now(Doing::Clean, part, false)); clean(t.remote.user, &own, &before, late.filter(|l| own(l))); }
-    if stop.is_on() { return Err(None); }
+    // Asked again, and closed.
+    if stop.is_on() || refused { return Err(None); }
     Err(Some(trouble(&err).map_or(Why::Flat, Why::Pacman)))
 }
 /// Asks for the password, if it takes one to install for all users. Flatpak itself never does if it's not to ask anything else either.
@@ -542,7 +568,7 @@ pub mod tests {
         let run = |does: &str, had: &str, more: &[(&str, &str)], stops: bool| {
             let d = stand_in(&[&[("does", does), ("user/refs", had)][..], more].concat());
             let (stop, seen) = (Stop::default(), std::sync::Mutex::new(false));
-            let r = install(&take(), "org.example.App", &stop, &|l, _| if stops && l == "stop" { stop.stop(); }, &|n| if matches!(n, News::Now(Doing::Clean, ..)) { *seen.lock().unwrap() = true; });
+            let r = install(&take(), "org.example.App", &stop, &|l, _| { assert!(!l.contains("[Y/n]") && l != "y", "{l}"); if stops && l == "stop" { stop.stop(); } }, &|n| if matches!(n, News::Now(Doing::Clean, ..)) { *seen.lock().unwrap() = true; });
             let mut left: Vec<String> = fs::read_to_string(d.path().join("user/refs")).unwrap().lines().map(str::to_owned).collect();
             left.sort();
             (r, left, seen.into_inner().unwrap())
@@ -559,13 +585,16 @@ pub mod tests {
         assert_eq!(run(&format!("echo '{other}' >> user/refs; {}{}{slow}", comes(&gl, 1), comes(&app, 6)), &format!("{own}\n"), &[], true).1, [own.clone(), other.clone(), gl.clone()]);
         // It goes on with each part, though it may not.
         let t = Instant::now();
-        assert_eq!(run("echo 'Warning: Flatpak system operation Deploy not allowed for user' >&2; exec sleep 20", "", &[], false), (Err(Some(Why::Flat)), none.clone(), false));
+        assert_eq!(run("echo 'Warning: Flatpak system operation Deploy not allowed for user' >&2; exec sleep 20", "", &[], false), (Err(None), none.clone(), false));
         assert!(t.elapsed() < Duration::from_secs(10));
         for (says, why) in [("Could not resolve hostname", Why::Pacman(Trouble::Offline)), ("min-free-space-size 500MB would be exceeded", Why::Pacman(Trouble::Space)), ("something", Why::Flat)] {
             let plan: String = [&gl, &base, &own, &app].iter().enumerate().map(|(i, r)| { let v: Vec<&str> = r.split('/').collect(); format!(" {}.\t   \t{}\t{}\ti\tflathub\t< 1 MB\n", i + 1, v[0], v[2]) }).collect();
             let fails = format!("cat plan; {}{}{}echo 'error: {says}' >&2; exit 1", comes(&gl, 1), comes(&base, 2), comes(&own, 3));
             assert_eq!(run(&fails, &format!("{base}\n"), &[("plan", &plan)], false), (Err(Some(why)), vec![gl.clone(), base.clone()], true), "{says}");
         }
+        // It has to be able to ask, and yes is the answer.
+        let asks = format!("[ -t 0 ] && [ -t 1 ] || exit 1; for i in 1 2 3; do printf 'Sure? [Y/n]: '; read -r a; [ \"$a\" = y ] || exit 1; done; {}mkdir -p user/app/org.example.App/current/active", comes(&app, 6));
+        assert_eq!(run(&asks, "", &[], false), (Ok("1".into()), vec![app.clone()], false));
         // Nothing goes if all is well.
         let fine = format!("{}{}mkdir -p user/app/org.example.App/current/active", comes(&gl, 1), comes(&app, 6));
         assert_eq!(run(&fine, "", &[], false), (Ok("1".into()), vec![app.clone(), gl.clone()], false));
