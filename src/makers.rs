@@ -9,13 +9,13 @@ pub fn shared(host: &str) -> Option<usize> {
     }
 }
 /// Every part below these is somebody else's.
-const ENDS: [&str; 62] = [
+const ENDS: [&str; 60] = [
     "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "com.hk", "org.hk", "com.tw", "org.tw", "co.jp", "ne.jp", "or.jp", "co.kr", "or.kr", "co.uk", "org.uk", "ac.uk", "com.au", "net.au", "org.au", "com.br", "com.sg", "com.my", "co.in", "co.nz", "co.za", "com.tr", "com.mx", "com.ar", "com.ua", "com.ru",
-    "github.io", "gitlab.io", "gitee.io", "codeberg.page", "sourceforge.io", "pages.dev", "workers.dev", "netlify.app", "vercel.app", "web.app", "firebaseapp.com", "herokuapp.com", "fly.dev", "onrender.com", "readthedocs.io", "wordpress.com", "blogspot.com", "tumblr.com", "wixsite.com", "weebly.com", "notion.site", "sourceforge.net", "launchpad.net", "launchpadlibrarian.net", "itch.io", "gitbook.io", "surge.sh", "neocities.org", "ddns.net", "duckdns.org",
+    "github.io", "gitlab.io", "gitee.io", "codeberg.page", "sourceforge.io", "pages.dev", "workers.dev", "netlify.app", "vercel.app", "web.app", "firebaseapp.com", "herokuapp.com", "fly.dev", "onrender.com", "readthedocs.io", "wordpress.com", "blogspot.com", "tumblr.com", "wixsite.com", "weebly.com", "notion.site", "sourceforge.net", "itch.io", "gitbook.io", "surge.sh", "neocities.org", "ddns.net", "duckdns.org",
 ];
 /// Space anyone can rent, and mail anyone can have. Says nothing about who it is.
-const ANYONE: [&str; 40] = [
-    "amazonaws.com", "cloudfront.net", "aliyuncs.com", "alicdn.com", "myqcloud.com", "qiniucdn.com", "qiniu.com", "googleapis.com", "googleusercontent.com", "windows.net", "azureedge.net", "digitaloceanspaces.com", "backblazeb2.com", "r2.dev", "b-cdn.net", "fastly.net", "akamaized.net", "archive.org", "jsdelivr.net", "unpkg.com", "bit.ly", "dropbox.com", "mediafire.com", "mega.nz", "lanzou.com",
+const ANYONE: [&str; 42] = [
+    "amazonaws.com", "cloudfront.net", "aliyuncs.com", "alicdn.com", "myqcloud.com", "qiniucdn.com", "qiniu.com", "googleapis.com", "googleusercontent.com", "windows.net", "azureedge.net", "digitaloceanspaces.com", "backblazeb2.com", "r2.dev", "b-cdn.net", "fastly.net", "akamaized.net", "archive.org", "jsdelivr.net", "unpkg.com", "bit.ly", "dropbox.com", "mediafire.com", "mega.nz", "lanzou.com", "launchpadlibrarian.net", "launchpadcontent.net",
     "archlinux.org", "debian.org", "ubuntu.com", "fedoraproject.org", "opensuse.org", "example.com", "example.org", "localhost.localdomain", "discord.gg", "t.me", "twitter.com", "x.com", "facebook.com", "medium.com", "reddit.com",
 ];
 const MAIL: [&str; 24] = ["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com", "yahoo.com", "icloud.com", "me.com", "qq.com", "foxmail.com", "163.com", "126.com", "yeah.net", "sina.com", "sina.cn", "sohu.com", "139.com", "aliyun.com", "proton.me", "protonmail.com", "pm.me", "gmx.de", "mail.ru"];
@@ -40,6 +40,8 @@ fn domain(host: &str) -> Option<String> {
     // Beside the projects of everybody there's more of theirs, such as the mail of all who have one.
     if shared(&two).is_some() && !ENDS.contains(&two.as_str()) || two == "githubusercontent.com" { return None; }
     if !ENDS.contains(&two.as_str()) { return (!ANYONE.contains(&two.as_str())).then_some(two); }
+    // Of these everybody has a part.
+    if two == "sourceforge.net" && v.iter().rev().nth(2).is_some_and(|w| ["users", "lists", "downloads", "prdownloads", "dl"].contains(w)) { return None; }
     // Whoever has the name there has the pages. GitLab also gives projects made-up ones, which anyone could take there.
     match (two.as_str(), &v[..]) {
         ("github.io", [own, _, _]) => Some(format!("github.com/{own}")),
@@ -136,12 +138,13 @@ mod tests {
             ("https://foo.github.io/bar", "github.com/foo"), ("https://Foo.github.io", "github.com/foo"), ("https://foo.codeberg.page/", "codeberg.org/foo"), ("https://foo.gitlab.io/bar", "foo.gitlab.io"), ("https://sourceforge.net/projects/foo/files", "sourceforge.net/foo"), ("https://foo.sourceforge.net/", "foo.sourceforge.net"), ("https://downloads.sourceforge.net/project/foo/x.zip", "sourceforge.net/foo"), ("https://x.dl.sourceforge.net/project/foo/x.zip", "sourceforge.net/foo"), ("https://launchpad.net/foo", "launchpad.net/foo"), ("https://raw.githubusercontent.com/a/b/main/LICENSE", "github.com/a/b"),
         ] { assert_eq!(maker(u).as_deref(), Some(m), "{u}"); }
         // There's something of everybody at these.
-        for u in ["https://codeload.github.com/evil/x/zip/main", "https://docs.github.com/", "https://objects.githubusercontent.com/x", "https://gist.githubusercontent.com/evil/x", "https://github.com./evil", "https://github.io/foo", "https://x.pages.github.io/", "https://a.foo.github.io/", "https://downloads.sourceforge.net/x"] { assert_eq!(maker(u), None, "{u}"); }
+        for u in ["https://codeload.github.com/evil/x/zip/main", "https://docs.github.com/", "https://objects.githubusercontent.com/x", "https://gist.githubusercontent.com/evil/x", "https://github.com./evil", "https://github.io/foo", "https://x.pages.github.io/", "https://a.foo.github.io/", "https://downloads.sourceforge.net/x", "https://prdownloads.sourceforge.net/foo/x.zip", "https://bugs.launchpad.net/foo", "https://code.launchpad.net/~evil/foo", "https://ppa.launchpad.net/evil/x", "https://ppa.launchpadcontent.net/evil/x", "https://a.launchpadlibrarian.net/1/x.deb"] { assert_eq!(maker(u), None, "{u}"); }
         // Somebody's pages are theirs, and so are their projects. Nobody else's are.
         let is = |a: &str, b: &str| is_among(&maker(a).unwrap(), &[maker(b).unwrap()]);
         for (a, b) in [("https://ast-grep.github.io/", "https://github.com/ast-grep/ast-grep"), ("https://foo.github.io/bar", "https://foo.github.io/"), ("https://github.com/foo/bar", "https://github.com/foo/bar/releases")] { assert!(is(a, b) && is(b, a), "{a} {b}"); }
         for (a, b) in [("https://evil.github.io/ast-grep", "https://github.com/ast-grep/ast-grep"), ("https://ast.github.io/", "https://github.com/ast-grep/ast-grep"), ("https://foo.github.io/", "https://gitlab.com/foo/bar"), ("https://github.com/foo/bar", "https://github.com/foo/baz"), ("https://foo.gitlab.io/", "https://gitlab.com/foo/bar")] { assert!(!is(a, b) && !is(b, a), "{a} {b}"); }
         assert_eq!((maker_by("A <1+a@users.noreply.github.com>"), maker_by("A <a@gitlab.com>")), (None, None));
+        assert_eq!((maker_by("A <a-devel@lists.sourceforge.net>"), maker_by("A <a@users.sourceforge.net>"), maker_by("A <a@bugs.launchpad.net>")), (None, None, None));
         for u in ["", "https://github.com/foo", "https://github.com", "https://github.io", "https://s3.amazonaws.com/x", "https://x.oss-cn-hangzhou.aliyuncs.com/a", "ftp://a.org", "https://a@b.org/", "https://1.2.3.4/x", "https://localhost/x", "https://sites.google.com/x", "https://a.org:99/", "https://a.org/ b"] { assert_eq!(maker(u), None, "{u}"); }
         assert_eq!(maker_by("Tencent <QQ-Team@tencent.com>").as_deref(), Some("tencent.com"));
         assert_eq!(maker_by("me <someone@qq.com>"), None);
