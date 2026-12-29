@@ -194,6 +194,15 @@ fn infos(s: &str) -> Vec<There> {
     out
 }
 
+/// Which of these paths, each without a `/` before it, belong to installed packages with other names. None if pacman doesn't say.
+pub fn owned(paths: &HashSet<String>, names: &[String]) -> Option<HashSet<String>> {
+    if paths.is_empty() { return Some(HashSet::new()); }
+    let mut c = Command::new(PACMAN);
+    c.args(["-Qo", "--"]).args(paths.iter().map(|p| format!("/{p}"))).env("LC_ALL", "C").stdin(Stdio::null()).stderr(Stdio::null());
+    Some(owners(&String::from_utf8_lossy(&c.output().ok()?.stdout), names))
+}
+fn owners(s: &str, names: &[String]) -> HashSet<String> { s.lines().filter_map(|l| l.rsplit_once(" is owned by ")).filter(|(_, o)| !o.split(' ').next().is_some_and(|o| names.iter().any(|n| n == o))).map(|(p, _)| p.trim_matches('/').to_owned()).collect() }
+
 /// What pacman would do.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan { pub items: Vec<Item>, /** To download. */ pub bytes: u64, /** Installed ones it can't be together with. */ pub conflicts: Vec<String>, /** Installed ones that what it brings from a repository needs, and which there's an update for. */ pub old: Vec<String> }
@@ -330,6 +339,12 @@ pub fn runs_here(arch: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn whose_paths_are() {
+        let of = |s: &str| owners(s, &["a-bin".into()]);
+        assert_eq!(of("/usr/lib/a/ is owned by a-bin 1-1\n/usr/lib/systemd/ is owned by systemd 261-1\n/usr/lib/systemd/ is owned by a-bin 1-1\n/usr/bin/x is owned by y is owned by b 1-1\n"), ["usr/lib/systemd".to_owned(), "usr/bin/x is owned by y".into()].into());
+        assert!(of("").is_empty());
+    }
     /// Two that need each other, and by then something else has the first one's name.
     #[test]
     #[ignore = "asks pacman"]

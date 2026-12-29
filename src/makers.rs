@@ -62,6 +62,19 @@ pub fn maker_by(s: &str) -> Option<String> {
     (!MAIL.contains(&d.as_str())).then_some(d)
 }
 
+/// Whether nobody but the project's owner could have put it there. On most of these sites, what somebody else offers a project can be had under the project's own address: by its commit, as a request, or attached to a comment.
+pub fn is_owners(url: &str) -> bool {
+    let Some((_, host, path)) = address(url) else { return false };
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    if shared(host) != Some(2) || matches!(host, "sourceforge.net" | "sr.ht" | "git.sr.ht") { return true; }
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let v: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != "-").skip(2).collect();
+    // By a tag or a branch, which only the owner can make.
+    let named = |v: &[&str]| match v { ["refs", "tags" | "heads", _, ..] | ["tag" | "branch", _, ..] => true, ["refs" | "commit", ..] | [] => false, [n, ..] => { let n = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar", ".tgz", ".zip"].iter().find_map(|e| n.strip_suffix(e)).unwrap_or(n); n.len() < 4 || !n.bytes().all(|b| b.is_ascii_hexdigit()) } };
+    if host == "raw.githubusercontent.com" { return named(&v); }
+    match v[..] { ["releases" | "downloads" | "package_files", ..] => true, ["raw" | "archive" | "get", ..] => named(&v[1..]), _ => false }
+}
+
 /// Whether an address is that of one of these projects, each `host/owner/project`, and nothing in it or beside it.
 pub fn is_project(url: &str, places: &[String]) -> bool { address(url).is_some_and(|(safe, host, path)| safe && places.iter().any(|p| p.split_once('/').is_some_and(|(h, under)| host == h && shared(h) == Some(under.split('/').count()) && path.get(1..).is_some_and(|q| q.strip_suffix(".git").unwrap_or(q).eq_ignore_ascii_case(under))))) }
 /// Whether an address is at one of these places: `host`, or `host/owner/project`.
@@ -88,6 +101,11 @@ mod tests {
         assert_eq!(maker_by("me <someone@qq.com>"), None);
         assert_eq!(maker_by("Google LLC"), None);
         assert_eq!(maker_by("X (https://x.org/a)").as_deref(), Some("x.org"));
+    }
+    #[test]
+    fn put_there_by_its_owner() {
+        for ok in ["https://a.com/x", "https://github.com/a/b/releases/download/deadbeef/x.deb", "https://github.com/a/b/releases/latest/download/x", "https://github.com/a/b/archive/refs/tags/v1.tar.gz", "https://github.com/a/b/archive/v1.2.tar.gz", "https://github.com/a/b/raw/main/x", "https://raw.githubusercontent.com/a/b/v1/x", "https://raw.githubusercontent.com/a/b/refs/heads/main/x", "https://gitlab.com/a/b/-/archive/v1/b-v1.tar.gz", "https://gitlab.com/a/b/-/releases/v1/downloads/x", "https://codeberg.org/a/b/raw/branch/main/x", "https://sourceforge.net/projects/a/files/x"] { assert!(is_owners(ok), "{ok}"); }
+        for no in ["https://github.com/a/b/archive/145f6b3a1f9239e82e587ad60a17290227ae1b55.tar.gz", "https://github.com/a/b/archive/145f6b3.zip", "https://github.com/a/b/archive/refs/pull/1/head.tar.gz", "https://github.com/a/b/raw/refs/pull/1/head/x", "https://raw.githubusercontent.com/a/b/145f6b3a1f9239e82e587ad60a17290227ae1b55/x", "https://raw.githubusercontent.com/a/b/refs/pull/1/merge/x", "https://github.com/a/b/files/1/x.zip", "https://github.com/a/b/suites/1/artifacts/1", "https://gitlab.com/a/b/uploads/0123/x", "https://gitlab.com/a/b/-/archive/145f6b3a/x.zip", "https://gitlab.com/a/b/-/jobs/1/artifacts/raw/x", "https://codeberg.org/a/b/raw/commit/145f6b3a/x", "https://codeberg.org/a/b/attachments/x", "https://github.com/a/b", "x"] { assert!(!is_owners(no), "{no}"); }
     }
     #[test]
     fn only_from_these_places() {

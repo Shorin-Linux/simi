@@ -1,6 +1,6 @@
 //! Recipes from the AUR and from VAUR, a copy of it whose recipes were looked through before. What one says is only believed once makepkg has read it where it can't do anything, and it's built the same way.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use bowu_core::ops::Progress;
 use bowu_core::process::{self, TempDir};
 
-use crate::{audit, makers};
+use crate::{audit, makers, pacman};
 use crate::pacman::{FULL, Local, Trouble};
 use crate::table::Row;
 use crate::web::{self, Json, Miss};
@@ -95,8 +95,6 @@ impl Info {
         out
     }
     fn scripts(&self) -> Vec<String> { self.beside("install") }
-    /// Most call what they download after its version as well.
-    pub fn unnumbered(&self, name: &str) -> String { let v = self.version.rsplit_once('-').map_or(self.version.as_str(), |v| v.0); let v = v.split_once(':').map_or(v, |v| v.1); name.replace(&format!("-{v}"), "") }
     /// What a package says about itself that isn't what the recipe does. That's what was shown.
     pub fn differs(&self, name: &str, pkginfo: &str) -> Option<String> {
         let said = |k: &str| -> Vec<&str> { pkginfo.lines().filter_map(|l| l.split_once('=')).filter(|(n, _)| n.trim() == k).map(|(_, v)| v.trim()).collect() };
@@ -386,7 +384,8 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[(&Recipe, &Room)], p: &Pro
     // Before the recipe can get at them.
     let theirs = if r.row.is_some() { None } else {
         let mut t = audit::Theirs::default();
-        for f in &far { let l = open(&d.join("from").join(&f.name)).and_then(|f| crate::read::list(&f, &stopped)).ok_or_else(|| other(&""))?; t.add(&r.info.unnumbered(&f.name), l); }
+        // What isn't sure to be theirs is as good as what comes with the recipe.
+        for f in far.iter().filter(|f| makers::is_owners(&f.url)) { let l = open(&d.join("from").join(&f.name)).and_then(|f| crate::read::list(&f, &stopped)).ok_or_else(|| other(&""))?; t.add(l); }
         Some(t)
     };
     let mut needs = r.info.needs(&r.names);
@@ -412,7 +411,8 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[(&Recipe, &Room)], p: &Pro
         let (l, file) = l;
         if !r.names.contains(&l.name) { continue; }
         // It could have come out differently from what the recipe says.
-        if let Some(w) = audit::wrong(&audit::Made { parts: &l.parts, name: &l.name, info: &r.info, known: &known, makers: theirs.as_ref() }) { return odd(&w); }
+        let Some(others) = (if let Allowed::Makers(m) = allowed { others(&l, &r.names, m) } else { Some(HashSet::new()) }) else { return odd("?") };
+        if let Some(w) = audit::wrong(&audit::Made { parts: &l.parts, name: &l.name, info: &r.info, known: &known, makers: theirs.as_ref(), others: &|s| others.contains(s) }) { return odd(&w); }
         made.push(Built { size: file.metadata().map_err(|e| other(&e))?.len(), file, sum: l.sum, name: l.name, version: l.version });
     }
     if stopped() { return Err(other(&"")); }
@@ -420,6 +420,14 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[(&Recipe, &Room)], p: &Pro
     // It may be kept for a while.
     for n in ["work", "from", WITH] { fs::remove_dir_all(d.join(n)).ok(); }
     Ok((room, made))
+}
+/// What of a package is called like somebody else's, or is where others have something already. None if that can't be known.
+fn others(l: &crate::read::List, names: &[String], makers: &[String]) -> Option<HashSet<String>> {
+    let mut v: HashSet<String> = pacman::there(&[l.name.clone(), l.name.trim_end_matches("-bin").to_owned()]).into_iter().filter(|t| !crate::find::is_by(&t.url, makers)).map(|t| t.name).collect();
+    // A program itself, and for the rest the first folder that isn't for all.
+    let at: HashSet<String> = l.parts.iter().filter_map(|p| { let n = if p.path.starts_with("opt/") { 2 } else if ["usr/bin/", "usr/lib/", "usr/share/"].iter().any(|d| p.path.starts_with(d)) { 3 } else { return None }; Some(p.path.split('/').take(n).collect::<Vec<_>>().join("/")) }).collect();
+    v.extend(pacman::owned(&at, names)?);
+    Some(v)
 }
 /// Puts a package's files where the next one is built with them.
 fn unpack(d: &Path, f: &fs::File) -> Option<()> {

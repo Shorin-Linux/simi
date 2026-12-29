@@ -85,7 +85,12 @@ fn by_name(names: &[String], makers: &[String], locals: &[Local]) -> Answer {
     let names: Vec<String> = names.iter().filter(|n| !AGED.contains(&n.as_str())).cloned().collect();
     let names = names.as_slice();
     if names.is_empty() || makers.is_empty() { return Answer::None; }
-    if let Some(t) = same(names, makers, &pacman::there(names)) { return from_repo(None, &[t], locals); }
+    let there = pacman::there(names);
+    if let Some(t) = same(names, makers, &there) { return from_repo(None, &[t], locals); }
+    // It would take the place of somebody else's.
+    let names = nobodys(names, &there);
+    let names = names.as_slice();
+    if names.is_empty() { return Answer::None; }
     // Whether it's only that one: the AUR would answer then.
     let nobody = |m| if m == Miss::Down && aur::ask(Place::Aur, &names[..1]) == Err(Miss::Down) { Answer::Offline } else { Answer::Server };
     let l = match aur::ask(Place::Vaur, names) { Ok(l) => l, Err(m) => return nobody(m) };
@@ -100,13 +105,16 @@ fn by_name(names: &[String], makers: &[String], locals: &[Local]) -> Answer {
     Answer::None
 }
 
+/// Those that no repository has a package for.
+fn nobodys(names: &[String], there: &[There]) -> Vec<String> { names.iter().filter(|n| !there.iter().any(|t| t.name == **n)).cloned().collect() }
+
 /// Whose it is, by all it says about itself.
 pub fn makers(f: &Facts) -> Vec<String> {
     let mut v: Vec<String> = maker(&f.url).into_iter().chain(f.by.iter().filter_map(|b| maker_by(b))).collect();
     v.dedup();
     v
 }
-fn is_by(url: &str, makers: &[String]) -> bool { maker(url).is_some_and(|m| makers.contains(&m)) }
+pub fn is_by(url: &str, makers: &[String]) -> bool { maker(url).is_some_and(|m| makers.contains(&m)) }
 
 /// The same name as others would write it, the most alike first.
 pub fn alike(name: &str) -> Vec<String> {
@@ -258,6 +266,8 @@ mod tests {
         assert_eq!(matched(["foo", "https://github.com/one", ""], &[["foo", "https://github.com/one/foo"]]), None);
         assert_eq!(matched(["foo", "", "a <a@qq.com>"], &[["foo", "https://im.qq.com/foo"]]), None);
         assert_eq!(matched(["foo", "", ""], &[["foo", ""]]), None);
+        // Then one from elsewhere may not take its place.
+        assert_eq!(nobodys(&alike("sudo")[..2], &[There { name: "sudo".into(), url: "https://www.sudo.ws".into(), ..Default::default() }]), ["sudo-bin"]);
         // The vendor alone isn't enough either.
         assert_eq!(matched(["obsidian-server", "https://obsidian.md", ""], &[["obsidian", "https://obsidian.md"]]), None);
     }

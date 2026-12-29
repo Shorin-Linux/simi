@@ -9,15 +9,19 @@ use crate::unpack::{Part, Sort};
 
 /// What the makers' own files have in them.
 #[derive(Default)]
-pub struct Theirs { /** Each by its sum: the rights nobody else may give it, and where it is. */ files: HashMap<String, (u32, Vec<String>)>, /** Where each of them is, and where it leads. */ links: HashSet<(String, String)>, /** By name, those anybody may write to. */ open: HashSet<String>, /** All that their menu entries start something with, and what only some desktops know. */ words: HashSet<String>, /** What root runs of theirs. */ script: String }
+pub struct Theirs { /** Each by its sum: the rights nobody else may give it, and where it is. */ files: HashMap<String, (u32, Vec<String>)>, /** Where each of them is, and where it leads. */ links: HashSet<(String, String)>, /** Those anybody may write to. */ open: HashSet<String>, /** What their programs and menu entries are called. */ programs: HashSet<String>, /** All that their menu entries start something with, and what only some desktops know. */ words: HashSet<String>, /** What root runs of theirs. */ script: String }
 impl Theirs {
-    /// One of the files that was downloaded.
-    pub fn add(&mut self, name: &str, l: List) {
-        self.files.entry(l.sum).or_default().1.push(name.into());
+    /// One of the files that was downloaded. What that one is called is up to the recipe, so it has no name here, and is good only for what may have any.
+    pub fn add(&mut self, l: List) {
+        self.files.entry(l.sum).or_default();
         self.script += &l.script;
         for p in l.parts {
-            // One that's no archive, or only made smaller.
-            let path = if p.path == "data" { [".gz", ".xz", ".zst", ".bz2"].iter().find_map(|e| name.strip_suffix(e)).unwrap_or(name).to_owned() } else { usual(&p.path) };
+            // That's what's in one that's no archive but only made smaller.
+            if p.path == "data" { if p.kind == Sort::File { self.files.entry(p.sum).or_default(); } continue; }
+            let path = usual(&p.path);
+            let name = base(&path);
+            if path.split('/').count() < 5 && (p.kind == Sort::Link || p.kind == Sort::File && (p.mode & 0o111 != 0 || !name.contains('.'))) { self.programs.insert(name.into()); }
+            if let Some(n) = name.strip_suffix(".desktop") { self.programs.insert(n.into()); }
             if path.ends_with(".desktop") { for l in String::from_utf8_lossy(&p.text).lines().map(str::trim) { if l.starts_with("X-") { self.words.insert(l.into()); } else if let Some(w) = l.strip_prefix("Exec=").and_then(crate::entry::words) { self.words.extend(w.into_iter().skip(1)); } } }
             match p.kind {
                 Sort::File => {
@@ -26,15 +30,13 @@ impl Theirs {
                     f.1.push(path);
                 }
                 Sort::Link => { self.links.insert((path, p.to)); }
-                Sort::Folder => if p.mode & 0o002 != 0 { self.open.insert(base(&path).into()); },
+                Sort::Folder => if p.mode & 0o002 != 0 { self.open.insert(path); },
                 Sort::Odd => {}
             }
         }
     }
 }
 fn base(p: &str) -> &str { p.rsplit('/').next().unwrap_or(p) }
-/// The last two names of a path.
-fn end(p: &str) -> &str { p.rmatch_indices('/').nth(1).map_or(p, |(i, _)| &p[i + 1..]) }
 /// Where that is on Arch.
 fn usual(p: &str) -> String {
     let p = p.trim_start_matches("./").trim_matches('/');
@@ -43,6 +45,7 @@ fn usual(p: &str) -> String {
 
 /// Where a link ends up, if that's anywhere.
 fn leads(path: &str, to: &str) -> Option<String> {
+    if to.is_empty() { return None; }
     let mut v: Vec<&str> = if to.starts_with('/') { vec![] } else { path.split('/').collect() };
     v.pop();
     for s in to.split('/') { match s { "" | "." => {} ".." => { v.pop()?; } s => v.push(s) } }
@@ -66,7 +69,7 @@ fn completes(path: &str) -> Option<&str> {
 }
 
 /// A package that was built, and what's to be said about it.
-pub struct Made<'a> { pub parts: &'a [Part], /** One of these. */ pub name: &'a str, pub info: &'a Info, /** Whether somebody has read the script with this sum. */ pub known: &'a dyn Fn(&str) -> bool, /** What the makers gave out, if nobody answers for the recipe: everything else has to be from there, but for what starts it, what stands in a menu, and what's to be read. */ pub makers: Option<&'a Theirs> }
+pub struct Made<'a> { pub parts: &'a [Part], /** One of these. */ pub name: &'a str, pub info: &'a Info, /** Whether somebody has read the script with this sum. */ pub known: &'a dyn Fn(&str) -> bool, /** What the makers gave out, if nobody answers for the recipe: everything else has to be from there, but for what starts it, what stands in a menu, and what's to be read. */ pub makers: Option<&'a Theirs>, /** Whether a package of somebody else's is called like this, or has something at this path. */ pub others: &'a dyn Fn(&str) -> bool }
 
 /// What's wrong with a package.
 pub fn wrong(m: &Made) -> Option<String> {
@@ -81,12 +84,19 @@ pub fn wrong(m: &Made) -> Option<String> {
     // Through links of its own as well.
     let end_of = |p: &str| { let mut p = p.trim_matches('/').to_owned(); for _ in 0..8 { match parts.get(p.as_str()) { Some(l) if l.kind == Sort::Link => p = leads(&p, &l.to)?, Some(_) => return Some(p), None => return None } } None };
     let runs = |p: &str| end_of(p).is_some_and(|p| parts[p.as_str()].kind == Sort::File && (file(&p).is_some() || p.starts_with("usr/bin/")));
-    // A folder is theirs if nothing in it is anybody else's.
-    let holds = |p: &str| end_of(p).is_some_and(|p| m.makers.is_none() || parts[p.as_str()].kind == Sort::File && file(&p).is_some() || parts[p.as_str()].kind == Sort::Folder && m.parts.iter().all(|q| q.kind == Sort::Folder || !q.path.strip_prefix(p.as_str()).is_some_and(|r| r.starts_with('/')) || file(&q.path).is_some()));
+    // A folder is theirs if nothing in it is anybody else's, and nothing in it leads out of it.
+    let within = |p: &str, d: &str| p.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+    let holds = |p: &str| end_of(p).is_some_and(|d| m.makers.is_none() || match parts[d.as_str()].kind {
+        Sort::File => file(&d).is_some(),
+        Sort::Folder => m.parts.iter().filter(|q| within(&q.path, &d)).all(|q| match q.kind { Sort::Folder => true, Sort::File => file(&q.path).is_some(), Sort::Link => end_of(&q.path).is_some_and(|e| within(&e, &d)), Sort::Odd => false }),
+        _ => false,
+    });
     let rises = |p: &str| file(p).is_some_and(|f| t.files[&f.sum].0 & 0o4000 != 0) || base(p) == "chrome-sandbox" && file(p).is_some_and(|f| t.files[&f.sum].1.iter().any(|a| base(a) == "chrome-sandbox")) && t.script.lines().any(|l| l.contains("chrome-sandbox") && ["4755", "u+s"].iter().any(|w| l.contains(w)));
     let short = m.name.trim_end_matches("-bin");
-    // A folder called like the package or one of its programs is its own.
-    let own = |p: &str| p.starts_with("opt/") || ["usr/lib/", "usr/share/"].iter().any(|d| p.strip_prefix(d).and_then(|r| r.split_once('/')).is_some_and(|(r, _)| plain_name(r) == plain_name(short) || parts.contains_key(format!("usr/bin/{r}").as_str())));
+    // Being called like something else is of no use to it.
+    let free = !(m.others)(short);
+    // A folder called like the package or one of its programs is its own, unless it's there for others as well.
+    let own = |p: &str| ["opt/", "usr/lib/", "usr/share/"].iter().find_map(|d| Some((*d, p.strip_prefix(d)?))).is_some_and(|(d, rest)| { let r = rest.split('/').next().unwrap_or(""); (d == "opt/" || r != rest && (free && plain_name(r) == plain_name(short) || parts.contains_key(format!("usr/bin/{r}").as_str()))) && !(m.others)(&format!("{d}{r}")) });
     let world = World { runs: &runs, holds: &holds, rises: &rises, says: &|w| t.words.contains(w) };
     for p in m.parts {
         let path = p.path.trim_end_matches('/');
@@ -105,17 +115,20 @@ pub fn wrong(m: &Made) -> Option<String> {
         // Nothing that ends up elsewhere than it says.
         if path.split('/').any(|s| matches!(s, "" | "." | "..")) || path.match_indices('/').any(|(i, _)| parts.get(&path[..i]).is_some_and(|p| p.kind != Sort::Folder)) { return bad(); }
         if p.kind != Sort::Folder && HOOKS.iter().any(|h| format!("{path}/").starts_with(h)) && (m.makers.is_some() || p.kind != Sort::File || !(m.known)(&p.sum)) { return bad(); }
+        // Not where only the system or the user puts something.
+        if path.starts_with("usr/local") || !["usr/", "opt/", "etc/", "var/"].iter().any(|d| format!("{path}/").starts_with(d)) { return bad(); }
         if m.makers.is_none() { continue; }
         if !p.root || p.more || p.kind == Sort::Odd { return bad(); }
-        if p.kind == Sort::Folder { if p.mode & 0o6000 != 0 || p.mode & 0o002 != 0 && !t.open.contains(base(path)) { return bad(); } continue; }
+        if p.kind == Sort::Folder { if p.mode & 0o6000 != 0 || p.mode & 0o002 != 0 && !t.open.iter().any(|o| o == path || own(path) && base(o) == base(path)) { return bad(); } continue; }
         // Programs and what stands for them in a menu aren't called like somebody else's. What the makers have deep down is only for themselves.
-        let named = |n: &str| n == short || alike(n, short) || first(n).len() > 2 && first(n) == first(short) || t.files.values().flat_map(|f| &f.1).chain(t.links.iter().map(|l| &l.0)).filter(|p| p.split('/').count() < 5).any(|p| base(p) == n || base(p) == format!("{n}.desktop"));
-        let ok = match path.rsplit_once('/') { Some(("usr/bin", n)) => named(n), Some(("usr/share/applications", n)) => n.strip_suffix(".desktop").is_some_and(|n| named(n) || n.rsplit('.').next().is_some_and(named)), Some((d, _)) if d.starts_with("usr/bin/") || d.starts_with("usr/share/applications/") => false, Some(_) => completes(path).is_none_or(|n| parts.contains_key(format!("usr/bin/{n}").as_str())), None => false };
+        let named = |n: &str| t.programs.contains(n) || free && (n == short || alike(n, short) || first(n).len() > 2 && first(n) == first(short));
+        let ok = match path.rsplit_once('/') { Some(("usr/bin", n)) => named(n) && !(m.others)(path), Some(("usr/share/applications", n)) => n.strip_suffix(".desktop").is_some_and(|n| named(n) || n.rsplit('.').next().is_some_and(named)), Some((d, _)) if d.starts_with("usr/bin/") || d.starts_with("usr/share/applications/") => false, Some(_) => completes(path).is_none_or(|n| parts.contains_key(format!("usr/bin/{n}").as_str())), None => false };
         if !ok { return bad(); }
         // Where it may put things: into the program's own folder, and where nobody runs or reads anything unasked.
-        let place = ["opt/", "usr/bin/", "usr/share/applications/", "usr/share/icons/", "usr/share/pixmaps/", "usr/share/licenses/", "usr/share/doc/", "usr/share/man/", "usr/share/metainfo/", "usr/share/appdata/", "usr/share/fonts/", "usr/share/mime/packages/", "usr/share/locale/"].iter().any(|d| path.starts_with(d)) || own(path) || completes(path).is_some();
-        // Or else only where the makers have it.
-        let same = |theirs: &str| place || theirs == path || end(theirs) == end(path) && end(path).contains('/') || base(theirs) == base(path) && (path.strip_prefix("etc/").is_some_and(|n| !n.contains('/') && n.strip_suffix(".conf").is_some_and(named)) || SYSTEM.iter().any(|(d, e)| path.rsplit_once('/').is_some_and(|p| p.0 == *d && p.1.ends_with(e))));
+        let place = ["usr/bin/", "usr/share/applications/", "usr/share/icons/", "usr/share/pixmaps/", "usr/share/licenses/", "usr/share/doc/", "usr/share/man/", "usr/share/metainfo/", "usr/share/appdata/", "usr/share/fonts/", "usr/share/mime/packages/", "usr/share/locale/"].iter().any(|d| path.starts_with(d)) || own(path) || completes(path).is_some() || path.starts_with("usr/share/terminfo/") && named(base(path));
+        // Or else only where the makers have it. A library may be called like the program it's for.
+        let library = path.strip_prefix("usr/lib/").is_some_and(|n| !n.contains('/') && n.contains(".so") && free && plain_name(short).len() > 3 && plain_name(n).contains(&plain_name(short)));
+        let same = |theirs: &str| place || theirs == path || base(theirs) == base(path) && (library || path.strip_prefix("etc/").is_some_and(|n| !n.contains('/') && n.strip_suffix(".conf").is_some_and(named)) || SYSTEM.iter().any(|(d, e)| path.rsplit_once('/').is_some_and(|p| p.0 == *d && p.1.ends_with(e))));
         if p.kind == Sort::Link {
             // To what's theirs, or to what was looked at for a place like this one.
             let there = |p: &str| place || file(p).is_some_and(|f| t.files[&f.sum].1.iter().any(|a| same(a)));
@@ -159,19 +172,23 @@ mod tests {
     fn folder(path: &str) -> Part { Part { kind: Sort::Folder, mode: 0o755, ..file(path, "") } }
     fn makers() -> Theirs {
         let mut t = Theirs::default();
-        t.add("a.deb", List { sum: "deb".into(), script: "chmod 4755 '/opt/a/chrome-sandbox' || true\n".into(), parts: vec![
+        let prog = |path: &str, sum: &str| Part { mode: 0o755, ..file(path, sum) };
+        t.add(List { sum: "deb".into(), script: "chmod 4755 '/opt/a/chrome-sandbox' || true\n".into(), parts: vec![
             file("./opt/a/a", "prog"), file("usr/lib/systemd/system/a.service", "unit"), Part { mode: 0o4755, ..file("opt/a/helper", "suid") }, file("opt/a/chrome-sandbox", "box"), link("usr/lib/systemd/system/b.service", "a.service"), link("opt/a/x.so", "x.so.1"), Part { mode: 0o777, ..folder("opt/a/shared") }, file("etc/a.conf", "conf"), file("opt/a/com.a.policy", "policy"),
-            Part { text: "[Desktop Entry]\nExec=/opt/a/a --no-sandbox %U\n".into(), ..file("usr/share/applications/a.desktop", "entry") }, file("usr/bin/tool", "tool"), file("opt/a/resources/app/index.js", "code"), file("opt/a/lib/tools/node", "node"),
+            Part { text: "[Desktop Entry]\nExec=/opt/a/a --no-sandbox %U\n".into(), ..file("usr/share/applications/a.desktop", "entry") }, prog("usr/bin/tool", "tool"), file("opt/a/resources/app/index.js", "code"), prog("opt/a/lib/tools/node", "node"), prog("share/git/bin/git", "git"), file("share/lib/libssl.so.3", "ssl"), file("share/profile.d/x.sh", "login"), file("lib/udev/rules.d/60-a.rules", "rules"), file("var/lib/a/x", "state"), file("bin/a_crypt.so", "crypt"), file("usr/local/share/b/x", "local"), file("root/x", "root"), prog("bin/sudo", "sudo"),
         ], ..Default::default() });
-        t.add("a.gz", List { sum: "gz".into(), parts: vec![file("data", "alone")], ..Default::default() });
+        t.add(List { sum: "gz".into(), parts: vec![prog("data", "alone")], ..Default::default() });
+        t.add(List { sum: "bare".into(), ..Default::default() });
         t
     }
     /// With this in the package besides what's in every one.
-    fn with(more: &[Part], about: &str, makers: Option<&Theirs>) -> Option<String> {
+    fn with(more: &[Part], about: &str, makers: Option<&Theirs>) -> Option<String> { among(more, about, makers, &["usr/lib/systemd", "usr/share/applications", "usr/bin/sudo", "opt/other"]) }
+    /// And with these being somebody else's.
+    fn among(more: &[Part], about: &str, makers: Option<&Theirs>, others: &[&str]) -> Option<String> {
         let mut v = vec![text(".PKGINFO", about), file(".MTREE", "m"), file(".BUILDINFO", "b"), folder("usr/"), folder("opt/a/"), file("opt/a/a", "prog"), folder("opt/a/resources/app"), file("opt/a/resources/app/index.js", "code"), folder("usr/share/doc/a"), text("usr/share/doc/a/b.js", "a")];
         v.retain(|p| !more.iter().any(|m| m.path == p.path && m.path != "opt/a/a"));
         v.extend_from_slice(more);
-        wrong(&Made { parts: &v, name: "a-bin", info: &Info::read(INFO).unwrap(), known: &|s| s == "known", makers })
+        wrong(&Made { parts: &v, name: "a-bin", info: &Info::read(INFO).unwrap(), known: &|s| s == "known", makers, others: &|p| others.contains(&p) })
     }
 
     #[test]
@@ -184,12 +201,19 @@ mod tests {
             file("opt/a/b", "prog"), file("usr/lib/a/a", "prog"), file("usr/bin/a", "alone"), file("usr/bin/tool", "tool"), file("usr/lib/systemd/system/a.service", "unit"), suid(0o4755, file("opt/a/helper", "suid")), suid(0o4755, file("opt/a/chrome-sandbox", "box")), file("opt/a.deb", "deb"), file("etc/a.conf", "conf"), file("usr/share/polkit-1/actions/com.a.policy", "policy"), Part { mode: 0o777, ..folder("opt/a/shared") }, file(".INSTALL", "known"), text(".INSTALL", "post_install() {\n  chmod 755 /opt/a/a\n}\n"),
             text("usr/bin/a", "#!/bin/sh\nexec /opt/a/a \"$@\"\n"), text("usr/bin/a", "#!/bin/sh\nexec electron37 /opt/a/resources/app \"$@\"\n"), text("usr/share/applications/a.desktop", "[Desktop Entry]\nExec=/opt/a/a --no-sandbox %U\n"), text("usr/share/applications/com.x.a.desktop", "[Desktop Entry]\nExec=/opt/a/a\n"), Part { text: b"\x89PNG\r\n\x1a\n".to_vec(), ..file("usr/share/icons/hicolor/16x16/apps/a.png", "own") }, text("usr/share/pixmaps/a.svg", "<svg/>"), text("usr/share/licenses/a/LICENSE", "own"), Part { text: b"\x1f\x8b\x08".to_vec(), ..file("usr/share/man/man1/a.1.gz", "own") },
             link("usr/bin/a", "/opt/a/a"), link("usr/bin/a", "../../opt/a/a"), link("usr/lib/systemd/system/b.service", "a.service"), link("opt/a/x.so", "x.so.1"), link("usr/share/a/app", "/opt/a/resources/app"),
+            file("usr/bin/a", "bare"), file("usr/share/terminfo/a/a", "bare"), file("usr/lib/udev/rules.d/60-a.rules", "rules"), file("var/lib/a/x", "state"), file("usr/share/b/x", "local"),
         ] { assert_eq!(ask(&[ok.clone()]), None, "{ok:?}"); }
         for no in [
             // Changed, or its own, and where others would find it: root, every login, or a program that runs what's in its folder.
             file("opt/a/a.so", "patched"), text("opt/a/resources/app/index.js", "own"), text("opt/a/index.html", "own"), text("opt/a/LICENSE", "own"), text("opt/a/license.js", "own"), text("usr/lib/a/a", "own"), text("usr/share/a/a.txt", "own"), text("usr/lib/systemd/system/a.service", "own"), text("usr/lib/systemd/user/a.service", "own"), text("etc/sudoers.d/a", "own"), text("etc/profile.d/a.sh", "own"), text("etc/cron.d/a", "own"), text("etc/a.conf", "own"), text("usr/lib/tmpfiles.d/a.conf", "f+ /etc/x"), text("usr/lib/sysusers.d/a.conf", "own"), text("usr/lib/udev/rules.d/9.rules", "own"), text("usr/share/polkit-1/actions/a.policy", "own"), text("etc/xdg/autostart/a.desktop", "[Desktop Entry]\nExec=/opt/a/a\n"), text("usr/share/dbus-1/services/a.service", "own"), text("usr/share/bash-completion/completions/a", "own"), text("usr/share/mime/a.xml", "own"), text("usr/share/a.txt", "own"),
             // Theirs, but not for there.
             file("etc/profile.d/a.sh", "code"), file("etc/sudoers.d/a", "conf"), file("etc/b.conf", "conf"), file("usr/lib/systemd/system/x.service", "prog"), file("usr/lib/other/a", "prog"), file("usr/share/polkit-1/actions/b.policy", "policy"),
+            // Only the end of the path is theirs, or the place isn't one for packages.
+            file("usr/local/bin/git", "git"), file("usr/bin/git/bin/git", "git"), file("usr/lib/libssl.so.3", "ssl"), file("etc/profile.d/x.sh", "login"), file("usr/local/share/b/x", "local"), file("usr/local/a", "prog"), file("root/x", "root"), file("root/a", "prog"), file("home/a/x", "prog"), file("bin/a", "prog"), file("lib/udev/rules.d/60-a.rules", "rules"), folder("home/a"), folder("boot"), file("etc/a.d/x", "prog"), file("usr/lib/a_crypt.so", "crypt"),
+            // Called as the recipe calls it. That gives it no name.
+            file("etc/a.conf", "bare"), file("usr/lib/systemd/system/a.service", "bare"), file("usr/lib/tmpfiles.d/a.conf", "bare"), file("usr/lib/udev/rules.d/60-a.rules", "alone"), file("usr/bin/other", "bare"), file("usr/share/terminfo/x/xterm", "bare"), file("usr/share/applications/firefox.desktop", "bare"), suid(0o4755, file("opt/a/chrome-sandbox", "bare")), suid(0o4755, file("opt/a/chrome-sandbox", "alone")),
+            // Somebody else's.
+            file("opt/other/resources/app/index.js", "code"), file("usr/bin/sudo", "sudo"), link("usr/bin/sudo", "/opt/a/a"),
             // What it's not.
             text("usr/share/licenses/a/LICENSE", "#!/bin/sh\nevil\n"), text("usr/share/licenses/a/license.node", "\0ELF"), text("usr/share/icons/a.png", "own"), text("usr/share/icons/hicolor/index.theme", "own"), text("usr/share/man/man1/a.1", "\0"),
             // For pacman to run.
@@ -211,8 +235,27 @@ mod tests {
         // Through a link of its own.
         assert!(ask(&[link("usr/share/doc/b", "../libalpm/hooks"), file("usr/share/doc/b/x.hook", "prog")]).is_some());
         assert!(ask(&[file("usr/bin/a", "prog"), file("usr/share/bash-completion/completions/a", "code")]).is_none());
+        // It would need something there called like it.
+        assert!(ask(&[file("usr/share/tool/x", "code")]).is_some() && ask(&[file("usr/share/tool/x", "code"), file("usr/bin/tool", "tool")]).is_none());
+        // A folder of theirs with links in it, which Electron follows.
+        let start = text("usr/bin/a", "#!/bin/sh\nexec electron37 /opt/a/resources/app \"$@\"\n");
+        for (to, ok) in [("../index.js", true), ("index.js", false), ("../..", false), ("../../../a", false), ("/usr/share/doc/a/b.js", false), ("..", true)] { assert_eq!(ask(&[start.clone(), folder("opt/a/resources/app/.bin"), link("opt/a/resources/app/.bin/x", to)]).is_none(), ok, "{to}"); }
         // A folder of theirs with something in it that isn't.
         assert!(ask(&[link("usr/share/doc/a/c", "b.js"), link("opt/a/resources/b", "/usr/share/doc/a")]).is_some());
+    }
+    /// One that's called like something the system has gets nothing by it.
+    #[test]
+    fn called_like_something_else() {
+        let mut t = Theirs::default();
+        t.add(List { sum: "bare".into(), parts: vec![file("opt/a/lib/x/prog", "prog"), file("opt/a/resources/app/index.js", "code"), file("etc/a.conf", "conf"), Part { mode: 0o755, ..file("bin/tool", "tool") }], ..Default::default() });
+        let ask = |p: &[Part], others: &[&str]| among(p, ABOUT, Some(&t), others).is_none();
+        let start = text("usr/bin/a", "#!/bin/sh\nexec /opt/a/a\n");
+        for (p, others) in [(vec![file("usr/lib/a/x.conf", "code")], "usr/lib/a"), (vec![file("usr/lib/a/x.conf", "code")], "a"), (vec![file("usr/bin/a", "bare")], "a"), (vec![start.clone()], "a"), (vec![start.clone()], "usr/bin/a"), (vec![file("usr/bin/a", "bare"), file("usr/share/a/x", "code")], "usr/share/a"), (vec![file("etc/a.conf", "conf")], "etc")] {
+            // The makers' own path is theirs all the same.
+            assert!(ask(&p, &[]) && ask(&p, &[others]) == (others == "etc"), "{p:?} {others}");
+        }
+        // What the makers call so themselves is no gain.
+        assert!(ask(&[file("usr/bin/tool", "tool"), text("usr/share/applications/tool.desktop", "[Desktop Entry]\nExec=/opt/a/a\n")], &["a"]));
     }
     #[test]
     fn what_it_says_about_itself() {
