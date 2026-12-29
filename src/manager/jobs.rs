@@ -101,7 +101,8 @@ impl Lanes {
             let r = self.one(n, &o, &log, &mut root);
             let mut a = self.all.lock().unwrap();
             (a.lanes[n].now, a.lanes[n].asks) = (None, false);
-            if let Err(e) = &r { log.note(&format!("{e:?}")); }
+            // What isn't as the recipe says is in there already, line by line.
+            if let Err(e) = &r && !matches!(e, End::Why(Why::Odd(..))) { log.note(&format!("{e:?}")); }
             if let Err(End::Back) = &r { stays_after_all(&o, &mut a.lanes[n].queue); }
             if a.closed && !matches!(r, Err(End::Back)) { a.after.push((o.title, o.what, r)); continue; }
             drop(a);
