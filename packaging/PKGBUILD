@@ -53,7 +53,7 @@ package() {
   install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/simi"
   cd crates/simi/data
   install -Dm644 org.simi.install.policy -t "$pkgdir/usr/share/polkit-1/actions"
-  install -Dm644 simi.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 simi.desktop simi-link.desktop -t "$pkgdir/usr/share/applications"
   install -Dm644 simi.xml -t "$pkgdir/usr/share/mime/packages"
   install -Dm644 apps.png -t "$pkgdir/usr/share/simi"
   install -Dm644 simi.thumbnailer -t "$pkgdir/usr/share/thumbnailers"

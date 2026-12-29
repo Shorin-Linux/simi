@@ -319,10 +319,13 @@ pub mod tests {
     use bowu_core::theme::Theme;
     use std::sync::{Arc, Mutex, mpsc};
 
-    pub fn app(font: f32) -> App {
+    pub fn opened(font: f32, path: &str, link: Option<Option<crate::flat::Ref>>) -> App {
         let v = [0.5, 0.5, 0.5, 1.0];
         let theme = Theme { airy: true, chrome: v, view: v, text: v, accent: v, accent_text: v, menu: v, border: v, selected: v, icon_theme: "none".into(), font: "Noto Sans CJK SC".into(), font_size: font };
-        let mut s = App::new(theme, (crate::drawing("--pictures", |_| {}), crate::drawing("--icon", |_| {})), bowu_ui::window::Waker::idle(), format!("/x/{}.rpm", "a-very-long-name-".repeat(9)).into(), { let (a, b) = mpsc::channel(); (b, a) }, None, Arc::default(), std::time::Instant::now());
+        App::new(theme, (crate::drawing("--pictures", |_| {}), crate::drawing("--icon", |_| {})), bowu_ui::window::Waker::idle(), path.into(), { let (a, b) = mpsc::channel(); (b, a) }, (None, link), Arc::default(), std::time::Instant::now())
+    }
+    pub fn app(font: f32) -> App {
+        let mut s = opened(font, &format!("/x/{}.rpm", "a-very-long-name-".repeat(9)), None);
         s.facts = Some(Facts { kind: Kind::Arch, name: "a-very-long-name-".repeat(6), marks: vec![], version: "1:2.3.4-5".into(), arch: "x86_64".into(), about: "说明很长".repeat(30), url: String::new(), by: vec![], size: 5 << 30, depends: vec![], conflicts: vec![], provides: vec![], script: "post_install() {\n  true\n}\n".repeat(40) });
         s.needs = (0..40).map(|i| format!("lib-number-{i}")).collect();
         s.sign = Some(Sign::By("Somebody With A Very Long Name Indeed, Who Signs Everything There Is".into()));

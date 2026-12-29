@@ -65,8 +65,9 @@ fn main() {
         Some("--version") => return println!("simi {}", option_env!("BOWU_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))),
         _ => {}
     }
+    let link = flat::link(&a.to_string_lossy());
     let path = a.to_str().and_then(bowu_core::from_uri).unwrap_or_else(|| PathBuf::from(&a));
-    let path = std::path::absolute(&path).unwrap_or(path);
+    let path = if link.is_some() { path } else { std::path::absolute(&path).unwrap_or(path) };
     // Nobody else of this user's may look over our shoulder, or into the pipe that leads to root.
     // SAFETY: only tells the kernel.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0); }
@@ -83,7 +84,7 @@ fn main() {
     // They take longer to start than anything else that's needed.
     own.prepare();
     pics.prepare();
-    let file = app::begin(&path, &to, wake);
+    let file = match &link { Some(r) => { app::follow(r.clone(), &to, wake); None } None => app::begin(&path, &to, wake) };
     // The very first window has to be right too.
     if !bowu_core::theme::is_known() { bowu_core::theme::refresh_interface(); }
     let theme = bowu_core::theme::load();
@@ -93,7 +94,7 @@ fn main() {
     let r = bowu_ui::window::run("simi", "安装软件包", None, START, START, &family, |w| {
         *waker.lock().unwrap() = Some(w.waker());
         w.wake_after(app::LATEST.saturating_sub(began.elapsed()));
-        app::App::new(theme, (pics, own), w.waker(), path, (from, to), file, job, began)
+        app::App::new(theme, (pics, own), w.waker(), path, (from, to), (file, link), job, began)
     });
     // The window is gone, but pacman mustn't be left half way. What can still be stopped is.
     let job = running.lock().ok().and_then(|mut j| j.take());

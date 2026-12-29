@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=simi
+Name[zh_CN]=安装软件包
+Name[zh_TW]=安裝套件
+Exec=simi %u
+Icon=simi
+MimeType=x-scheme-handler/flatpak+https;
+NoDisplay=true
+StartupNotify=true

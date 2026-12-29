@@ -58,7 +58,7 @@ pub enum Page {
 pub struct App {
     pub theme: Theme, pub icons: Icons, pics: Pictures, /** For the package's own icon, which a stranger made: it's drawn by one that can do nothing else, in a folder where it finds nothing else. */ own: Pictures, room: Option<crate::thumb::Room>, shown: RefCell<HashMap<(PathBuf, u32), Option<Rc<Pixels>>>>, asked: RefCell<Vec<(PathBuf, u32)>>, pub scale: Cell<f32>,
     /** Pictures that have come. */ came: usize, /** Those that can't be drawn. */ bad: HashSet<PathBuf>, began: Instant, pub waker: Waker, pub to: mpsc::Sender<Msg>, from: mpsc::Receiver<Msg>,
-    pub path: PathBuf, pub file_name: String, pub file: Option<(File, install::Stamp)>,
+    pub path: PathBuf, pub file_name: String, pub file: Option<(File, install::Stamp)>, /** What a link leads to, which has no file. */ link: Option<flat::Ref>,
     /** For an AppImage, instead of a page. */ pub stage: Option<Stage>, /** Where that begins in the window. */ pub origin: [f32; 2], /** To go on although the last time was cut off. */ pub left: bool,
     pub page: Page, pub facts: Option<Facts>, /** What the menu calls it. */ pub called: Option<String>, pub face: Option<PathBuf>, /** Its icon's name, once it's installed. */ mark: Option<String>, /** All of the file has been read. */ pub whole: bool, /** Whether to go on waiting for the package's own icon. */ patient: bool,
     pub locals: Option<Vec<Local>>, sum: Option<Option<String>>, pub plan: Option<Result<Plan, Trouble>>, pub sign: Option<Sign>,
@@ -99,13 +99,14 @@ pub const OWN: u32 = 1 << 24;
 impl Made { fn next(&self) -> u32 { self.count.set((self.count.get() + 1) % OWN); OWN + self.count.get() } }
 
 impl App {
-    pub fn new(theme: Theme, (pics, own): (Pictures, Pictures), waker: Waker, path: PathBuf, (from, to): (mpsc::Receiver<Msg>, mpsc::Sender<Msg>), file: Option<(File, install::Stamp)>, job: Running, began: Instant) -> Self {
+    pub fn new(theme: Theme, (pics, own): (Pictures, Pictures), waker: Waker, path: PathBuf, (from, to): (mpsc::Receiver<Msg>, mpsc::Sender<Msg>), (file, link): (Option<(File, install::Stamp)>, Option<Option<flat::Ref>>), job: Running, began: Instant) -> Self {
         // What was sent before there was one.
         waker.wake();
         let file_name = crate::formats::clean(&path.file_name().unwrap_or(path.as_os_str()).to_string_lossy());
-        let stage = stage::is_for(&file_name, file.as_ref().map(|f| &f.0)).then(Stage::new);
+        // Whatever a link ends in.
+        let stage = (link.is_none() && stage::is_for(&file_name, file.as_ref().map(|f| &f.0))).then(Stage::new);
         App {
-            stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, own, room: None, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, bad: HashSet::new(), began, waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
+            stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, own, room: None, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, bad: HashSet::new(), began, waker, to, from, path, file_name, file, link: link.flatten(), page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
             locals: None, sum: None, plan: None, sign: None, case: None, offer: None, old: None, hurdle: None, flat: None, needs: vec![], asking: false, job, since: began, made: Made::default(), motion: None, moving: None, lines: vec![], heard: 0, came_up: (began, false), measured: None, turn: false, last: None, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, pressed: began, first: None, tree: None, mouse: None, family: String::new(),
         }
     }
@@ -190,7 +191,7 @@ impl App {
     }
     fn is_flat(&self) -> bool { self.facts.as_ref().is_some_and(|f| f.kind == formats::Kind::Flat) }
     fn search(&mut self) {
-        if self.is_flat() { self.page = Page::Ask; if let Some(Some(r)) = self.file.as_ref().and_then(|f| flat::read(&f.0)) { let w = self.waker.clone(); ask_flathub(r, self.to.clone(), move || w.wake()); } return; }
+        if self.is_flat() { self.page = Page::Ask; if let Some(r) = self.link.clone().or_else(|| flat::read(&self.file.as_ref()?.0)?) { let w = self.waker.clone(); ask_flathub(r, self.to.clone(), move || w.wake()); } return; }
         self.page = Page::Search;
         if let (Some(c), Some(l)) = (self.case.clone(), self.locals.clone()) { self.spawn(move || Msg::Found(c.find(&l))); }
     }
@@ -531,6 +532,9 @@ pub fn begin(path: &std::path::Path, to: &mpsc::Sender<Msg>, wake: impl Fn() + S
     Some((f, stamp))
 }
 
+/// The same for a link: what it leads to, if that's anything.
+pub fn follow(r: Option<flat::Ref>, to: &mpsc::Sender<Msg>, wake: impl Fn() + Send + Clone + 'static) { match r { Some(r) => ask_flathub(r, to.clone(), wake), None => { to.send(Msg::Bad("不支持此安装包")).ok(); } } }
+
 /// What's known of a .flatpakref's program right away, and the rest as it comes.
 fn ask_flathub(r: flat::Ref, to: mpsc::Sender<Msg>, wake: impl Fn() + Send + Clone + 'static) {
     let facts = |id: &str, m: &flat::Meta| Msg::Said(Said::Facts(Box::new(Facts { kind: formats::Kind::Flat, name: id.into(), version: m.version.clone(), about: m.about.clone(), ..Default::default() })));
@@ -707,6 +711,21 @@ mod tests {
         assert_eq!(from.recv().unwrap(), (false, 4));
         drop(s);
         assert!(!d.exists());
+    }
+
+    /// Whatever it ends in, a link isn't a file.
+    #[test]
+    fn a_link() {
+        for (l, last) in [("flatpak+https://evil.com/x.AppImage", "x.AppImage"), ("flatpak+https://evil.com/a/x.deb?y#z", "x.deb?y#z"), ("flatpak+https://evil.com/a/", "a"), ("flatpak+https://evil.com/a/..", "flatpak+https://evil.com/a/.."), ("flatpak+https://dl.flathub.org/repo/appstream/\u{202e}a.b.c.flatpakref", "a.b.c.flatpakref"), ("flatpak+https:", "flatpak+https:")] {
+            let s = crate::view::tests::opened(11.0, l, flat::link(l));
+            assert!(s.stage.is_none() && s.link.is_none() && s.file_name == last, "{l}: {}", s.file_name);
+        }
+        assert!(crate::view::tests::opened(11.0, "/a/x.AppImage", None).stage.is_some());
+        let l = "flatpak+https://dl.flathub.org/repo/appstream/a.b.c.flatpakref";
+        assert_eq!(crate::view::tests::opened(11.0, l, flat::link(l)).link.as_ref().map(|r| r.id.as_str()), Some("a.b.c"));
+        let (to, from) = mpsc::channel();
+        follow(None, &to, || {});
+        assert!(matches!(from.try_recv(), Ok(Msg::Bad("不支持此安装包"))));
     }
 
     /// Draws it, as far as what can be pressed goes.

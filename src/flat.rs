@@ -47,6 +47,13 @@ pub fn read(f: &File) -> Option<Option<Ref>> {
     let s = str::from_utf8(&b[..n]).ok()?.trim_start_matches('\u{feff}').trim_start();
     s.starts_with("[Flatpak Ref]").then(|| if n == b.len() { None } else { named(s) })
 }
+/// The link behind the button on Flathub's pages. Any page can open one, so only a program's name is taken from it. None if it's no such link, and within it none if it isn't one of Flathub's.
+pub fn link(s: &str) -> Option<Option<Ref>> {
+    let scheme = s.split_once(':')?.0.to_ascii_lowercase();
+    if !scheme.starts_with("flatpak+") || scheme.contains('/') { return None; }
+    let id = ADDRESS.iter().find_map(|a| s.strip_prefix("flatpak+")?.strip_prefix(a)?.strip_prefix("/appstream/")?.strip_suffix(".flatpakref")).filter(|i| is_id(i));
+    Some(id.map(|i| Ref { id: i.into(), branch: "stable".into() }))
+}
 fn named(s: &str) -> Option<Ref> {
     let of = |k: &str| s.lines().skip(1).take_while(|l| !l.starts_with('[')).filter_map(|l| l.split_once('=')).find(|l| bare(l.0) == k).map(|l| bare(l.1));
     let r = Ref { id: of("Name")?.into(), branch: of("Branch").unwrap_or("stable").into() };
@@ -496,6 +503,32 @@ pub mod tests {
         assert_eq!((of(b"[Flatpak Ref]"), of(b""), of(b"!<arch>\n"), of(b"[Flatpak Ref]\xff"), of(b"[Flatpak Repo]\n")), (Some(None), None, None, None, None));
         // Longer than any of them.
         assert_eq!(of((file(&[]) + &"#".repeat(1 << 16)).as_bytes()), Some(None));
+    }
+    #[test]
+    fn links() {
+        let id = "org.localsend.localsend_app";
+        let good = Ref { id: id.into(), branch: "stable".into() };
+        for a in ["dl.flathub.org", "flathub.org"] { assert_eq!(link(&format!("flatpak+https://{a}/repo/appstream/{id}.flatpakref")), Some(Some(good.clone()))); }
+        let of = |id: &str| link(&format!("flatpak+https://dl.flathub.org/repo/appstream/{id}.flatpakref"));
+        assert_eq!(of("a.b.c-d").unwrap().unwrap().id, "a.b.c-d");
+        for i in ["", ".", "..", "a.b", "--user", "-a.b.c", "a.b.c d", "a.b.c/d", "../a.b.c", "../../beta-repo/appstream/a.b.c", "a.b.%63", "a.b.c%00", "a.b.c%2f..", "a.b.c?", "a.b.c?x=1", "a.b.c#", "a.b.c;x", "a.b.c\n", "a.b.c\0", "\u{202e}a.b.c", "a.b.\u{441}", "a.b.c.", "a.b.c//x", "a.b.c\\d", "a.b.$(id)", "app/a.b.c/x86_64/stable", "a.b.c//stable", &"a.".repeat(200), &"x".repeat(1 << 17)] { assert_eq!(of(i), Some(None), "{i}"); }
+        let end = format!("/repo/appstream/{id}.flatpakref");
+        for h in ["", "dl.flathub.org:443", "dl.flathub.org:", "a@dl.flathub.org", "a:b@dl.flathub.org", "dl.flathub.org@evil.com", "evil.com", "dl.flathub.org.evil.com", "evil.com/dl.flathub.org", "evil.com/?dl.flathub.org", "evil.com#dl.flathub.org", "dl.flathub.org.", "DL.flathub.org", "beta.flathub.org", "xn--flathub.org", "dl.flathub.org\\@evil.com", "/dl.flathub.org", "dl.flathub.org/", " dl.flathub.org"] { assert_eq!(link(&format!("flatpak+https://{h}{end}")), Some(None), "{h}"); }
+        let whole = format!("flatpak+https://dl.flathub.org{end}");
+        for m in ["?", "#", "?a=b", "#a", "/", "/..", "%20", " ", "\n", "\0", ".sig", "x"] { assert_eq!(link(&format!("{whole}{m}")), Some(None), "{m:?}"); }
+        for s in ["flatpak+https:", "flatpak+https://", "flatpak+https:dl.flathub.org", "FLATPAK+HTTPS://dl.flathub.org", "Flatpak+https://dl.flathub.org", "flatpak+http://dl.flathub.org", "flatpak+file:///", "flatpak+https:///dl.flathub.org", "flatpak+https:/dl.flathub.org", "flatpak+flatpak+https://dl.flathub.org", "flatpak+:"] { assert_eq!(link(&format!("{s}{end}")), Some(None), "{s}"); }
+        for s in [&whole[..whole.len() - 1], "flatpak+https://dl.flathub.org/repo/flathub.flatpakrepo", &format!("flatpak+https://dl.flathub.org/repo/{id}.flatpakref"), &format!("flatpak+https://dl.flathub.org/repo/appstream/./{id}.flatpakref"), &format!("flatpak+https://dl.flathub.org/repo/../repo/appstream/{id}.flatpakref"), &format!("flatpak+https://dl.flathub.org/beta-repo/appstream/{id}.flatpakref"), &whole.replace("flatpakref", "FlatpakRef"), &whole.replace("appstream", "Appstream")] { assert_eq!(link(s), Some(None), "{s}"); }
+        // Those are for files, whatever they're called.
+        for s in ["", "x", "/a/flatpak+https:/x", "./flatpak+x:y", &format!(" {whole}"), &whole["flatpak+".len()..], &format!("file:///{whole}"), "flatpak:x", "appstream://a.b.c", "/a/b.flatpakref"] { assert_eq!(link(s), None, "{s}"); }
+    }
+    /// Links have an entry of their own, so files stay with one that never gets an address.
+    #[test]
+    fn the_entry_for_links() {
+        let of = |s: &str, k: &str| s.lines().filter_map(|l| l.split_once('=')).filter(|l| l.0 == k).map(|l| l.1.to_owned()).collect::<Vec<_>>();
+        let (link, file) = (include_str!("../data/simi-link.desktop"), include_str!("../data/simi.desktop"));
+        assert_eq!((of(link, "MimeType"), of(link, "Exec"), of(link, "NoDisplay")), (vec!["x-scheme-handler/flatpak+https;".into()], vec!["simi %u".into()], vec!["true".into()]));
+        for k in ["Name", "Name[zh_CN]", "Name[zh_TW]", "Icon"] { assert_eq!(of(link, k), of(file, k)); }
+        assert_eq!((of(file, "Exec"), file.contains("x-scheme-handler")), (vec!["simi %f".into()], false));
     }
     #[test]
     fn in_which_language() {
