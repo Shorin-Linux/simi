@@ -1,6 +1,7 @@
 //! Whether a recipe only packs what a program's makers give out, or changes how that behaves. Nobody has looked at one that's found by its name, so whatever can't be told counts as a change.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// What a recipe's own files may be: they're only there for the menu, or to read.
 const BESIDE: [&str; 21] = ["desktop", "png", "svg", "xpm", "ico", "xml", "install", "service", "conf", "sysusers", "tmpfiles", "md", "txt", "html", "pdf", "rtf", "1", "asc", "sig", "license", "changelog"];
@@ -19,8 +20,8 @@ const TOOLS: [&str; 75] = [
 const RUN: [&str; 6] = ["pkgver", "verify", "prepare", "build", "check", "package"];
 const HOOKS: [&str; 6] = ["pre_install", "post_install", "pre_upgrade", "post_upgrade", "pre_remove", "post_remove"];
 /// What root may do once a package is installed that touches nothing: it says something or looks at something.
-const LOOKS: [&str; 44] = [
-    "echo", "printf", "cat", "msg", "msg2", "true", "false", ":", "local", "declare", "readonly", "export", "unset", "set", "return", "exit", "break", "continue", "test", "[", "grep", "cut", "tr", "head", "tail", "sort", "uniq", "wc", "id", "uname", "which", "hash", "sleep", "tput", "getent", "basename", "dirname", "readlink", "realpath", "ls", "stat", "pidof", "pgrep", "read",
+const LOOKS: [&str; 46] = [
+    "echo", "printf", "cat", "msg", "msg2", "true", "false", ":", "local", "declare", "readonly", "export", "unset", "set", "return", "exit", "break", "continue", "test", "[", "grep", "cut", "tr", "head", "tail", "sort", "uniq", "wc", "id", "uname", "which", "hash", "sleep", "tput", "getent", "basename", "dirname", "readlink", "realpath", "ls", "stat", "pidof", "pgrep", "read", "vercmp", "nproc",
 ];
 /// What changes the program in a recipe with these files. None if it's only packed.
 pub fn changes(files: &[(String, Vec<u8>)]) -> Option<String> {
@@ -164,24 +165,35 @@ fn starts_in(s: &str) -> impl Iterator<Item = &str> { s.lines().flat_map(|l| l.m
 
 /// One command: its words without quotes, and the files it writes to.
 #[derive(Default, Debug, Clone, PartialEq)]
-struct Command { /** Something was set before it, and a word like `if` means nothing special any more. */ led: bool, words: Vec<String>, to: Vec<String>, /** Where it adds something to a file. */ more: Vec<String>, /** The text it gets, by its number. */ text: Option<usize>, /** The file it gets. */ input: Option<String>, /** What it gets something from. */ from: Option<Box<Command>> }
+struct Command { /** Something was set before it, and a word like `if` means nothing special any more. */ led: bool, words: Vec<String>, /** Those words that have a variable without quotes, which may become several or none. */ loose: Vec<String>, /** Every variable in it has a value now. */ settled: bool, /** What it sets. */ sets: Vec<String>, /** What has a value by then, whatever ran before. */ sure: Arc<Vec<String>>, to: Vec<String>, /** Where it adds something to a file. */ more: Vec<String>, /** The text it gets, by its number. */ text: Option<usize>, /** The file it gets. */ input: Option<String>, /** What it gets something from. */ from: Option<Box<Command>> }
 impl Command { fn steps(&self) -> usize { std::iter::successors(self.from.as_deref(), |c| c.from.as_deref()).count() } }
 /// The commands of a shell script: those of each function, and the others under "". A `(` and a `)` are commands of their own.
-struct Script { all: HashMap<String, Vec<Command>>, /** Everything a variable is ever set to, a `?` for what's not known. */ sets: HashMap<String, Vec<String>>, texts: Vec<String>, /** So much is looked at. One made to take for ever isn't. */ left: std::cell::Cell<u32> }
+struct Script { all: HashMap<String, Vec<Command>>, /** Everything a variable is ever set to, a `?` for what's not known. */ sets: HashMap<String, Vec<String>>, /** Those that may lose their value again. */ unsure: HashSet<String>, texts: Vec<String>, /** So much is looked at. One made to take for ever isn't. */ left: std::cell::Cell<u32> }
 
-struct Reader<'a> { s: &'a [u8], i: usize, out: HashMap<String, Vec<Command>>, within: Vec<(String, usize)>, depth: usize, /** How many a `case` is within. */ cases: usize, /** Brackets within brackets. */ deep: usize, /** The texts that come after this line. */ here: Vec<Here>, sets: HashMap<String, Vec<String>>, texts: Vec<String>, /** What the shell calculates. That may run commands too, in the brackets behind a name. */ sums: Vec<String>, /** Variables that have another one's name. */ names: Vec<String> }
+struct Reader<'a> { s: &'a [u8], i: usize, out: HashMap<String, Vec<Command>>, within: Vec<(String, usize)>, depth: usize, /** How many a `case` is within. */ cases: usize, /** Brackets within brackets. */ deep: usize, /** The texts that come after this line. */ here: Vec<Here>, sets: HashMap<String, Vec<String>>, texts: Vec<String>, /** What the shell calculates. That may run commands too, in the brackets behind a name. */ sums: Vec<String>, /** Variables that have another one's name. */ names: Vec<String>, /** How many brackets and words like `if` it's within, which may be left out. */ maybe: usize, /** It depends on the command before. */ chain: bool, /** What has a value here, whatever runs. */ sure: Arc<Vec<String>>, /** Those that may lose their value again. */ unsure: HashSet<String>, /** As it was before a function began. */ outside: Vec<(usize, bool, Arc<Vec<String>>)>, /** A function begins. */ body: bool }
 /// A text within the script: the line it ends with, its number, whether variables and commands in it mean nothing, and whether tabs before it don't count.
 struct Here { end: String, n: usize, plain: bool, tabs: bool }
 /// A `{`, a `,` and a `}` that give several words, which only those without quotes do.
 const OPEN: char = '\x01'; const OR: char = '\x02'; const CLOSE: char = '\x03';
 /// A `$` that stands for nothing, as it was quoted.
 const SIGN: char = '\x04';
+/// Whether there's a list in it, which gives several words even within quotes.
+fn is_list(w: &str) -> bool { w.contains("$@") || w.contains("${@") || w.contains('$') && w.contains("[@]") }
+/// Before a `$` that isn't within quotes.
+const BARE: char = '\x05';
 /// The text as it is once the shell is through with it.
 fn plainly(s: &str) -> String { s.replace(SIGN, "$") }
-fn unmarked(s: &str) -> String { s.replace(OPEN, "{").replace(OR, ",").replace(CLOSE, "}") }
+fn unmarked(s: &str) -> String { braces(s).replace(BARE, "") }
+fn braces(s: &str) -> String { s.replace(OPEN, "{").replace(OR, ",").replace(CLOSE, "}") }
 /// The words that `a{b,c}` gives. None if they can't be told.
 fn several(s: &str) -> Option<Vec<String>> {
-    let Some(a) = s.find(OPEN) else { return Some(vec![unmarked(s)]) };
+    // What bash makes of a comma next to brackets that don't belong together or have none is hard to tell.
+    if s.contains(OR) && s.contains([OPEN, CLOSE]) {
+        let mut open: Vec<bool> = vec![];
+        for c in s.chars() { match c { OPEN => open.push(false), OR => if let Some(o) = open.last_mut() { *o = true; }, CLOSE => if !open.pop()? { return None; }, _ => {} } }
+        if !open.is_empty() { return None; }
+    }
+    let Some(a) = s.find(OPEN) else { return Some(vec![braces(s)]) };
     let (mut deep, mut parts, mut from, mut end) = (0, vec![], a + 1, None);
     for (i, c) in s[a..].char_indices().map(|(i, c)| (a + i, c)) {
         match c { OPEN => deep += 1, CLOSE => { deep -= 1; if deep == 0 { parts.push(&s[from..i]); end = Some(i + 1); break; } } OR if deep == 1 => { parts.push(&s[from..i]); from = i + 1; } _ => {} }
@@ -189,7 +201,7 @@ fn several(s: &str) -> Option<Vec<String>> {
     let rest = |f: usize| several(&s[f..]);
     let mut out = vec![];
     match end {
-        Some(e) if parts.len() > 1 => for p in parts { for p in several(p)? { for r in rest(e)? { out.push(unmarked(&s[..a]) + &p + &r); if out.len() > 200 { return None; } } } },
+        Some(e) if parts.len() > 1 => for p in parts { for p in several(p)? { for r in rest(e)? { out.push(braces(&s[..a]) + &p + &r); if out.len() > 200 { return None; } } } },
         // `{1..3}` is as good as something unknown, but it mustn't be an option.
         Some(_) if parts[0].contains("..") && (a == 0 || s.starts_with('-')) => return None,
         _ => for r in rest(a + 1)? { out.push(format!("{}{{{r}", &s[..a])); },
@@ -198,7 +210,14 @@ fn several(s: &str) -> Option<Vec<String>> {
 }
 impl Reader<'_> {
     fn at(&self, n: usize) -> u8 { self.s.get(self.i + n).copied().unwrap_or(0) }
-    fn put(&mut self, c: Command) {
+    fn put(&mut self, mut c: Command) {
+        const NAMED: [&str; 11] = ["local", "declare", "export", "readonly", "typeset", "unset", "read", "mapfile", "readarray", "getopts", "printf"];
+        let named = c.words.first().and_then(|w| NAMED.iter().position(|n| n == w));
+        let mut new = if c.words.is_empty() { std::mem::take(&mut c.sets) } else { vec![] };
+        for w in c.words.iter().skip(1).filter(|_| named.is_some()) { let n = w.split(['=', '[', '+']).next().unwrap_or(w).to_owned(); if named < Some(5) && w.contains('=') { new.push(n); } else { self.unsure.insert(n); } }
+        c.sure = self.sure.clone();
+        // Of more than anybody has, those after them just aren't sure.
+        if self.maybe == 0 && !self.chain && !new.is_empty() && self.sure.len() < 300 { Arc::make_mut(&mut self.sure).extend(new); }
         match c.words.first().map(String::as_str) {
             Some("local" | "declare" | "export" | "readonly" | "typeset" | "unset") => for w in &c.words[1..] { self.learn(w); self.named(w); },
             Some("read") => for w in c.words[1..].iter().map(String::as_str).chain(["REPLY"]) { self.learn(&format!("{w}=?")); self.named(w); },
@@ -220,14 +239,18 @@ fn named(&mut self, w: &str) {
         if self.deep > 80 { return None; }
         let mark = |s: &mut Self, w: &str| if end == b')' { s.put(Command { words: vec![w.into()], ..Default::default() }); };
         mark(self, "(");
-        let here = self.here.len();
+        let (here, before) = (self.here.len(), (self.maybe, self.chain, self.sure.clone()));
+        if end == b')' { (self.maybe, self.chain) = (0, false); }
         self.part(end)?;
+        if end == b')' { (self.maybe, self.chain, self.sure) = before; }
         // One that would only begin behind the bracket.
         if self.here.len() != here { return None; }
         mark(self, ")");
         self.deep -= 1;
         Some(())
     }
+    /// What comes now runs whatever became of the last one, unless that was only a sign.
+    fn end(&mut self, c: &mut Command) { let any = !c.words.is_empty() || !c.sets.is_empty(); self.put(std::mem::take(c)); if any { self.chain = false; } }
     fn part(&mut self, end: u8) -> Option<()> {
         let mut c = Command::default();
         loop {
@@ -236,17 +259,19 @@ fn named(&mut self, w: &str) {
                 b' ' | b'\t' => self.i += 1,
                 b'\\' if self.at(1) == b'\n' => self.i += 2,
                 b'#' => while !matches!(self.at(0), 0 | b'\n') { self.i += 1; },
-                b'\n' => { self.put(std::mem::take(&mut c)); self.i += 1; self.skip_texts()?; }
+                b'\n' => { self.end(&mut c); self.i += 1; self.skip_texts()?; }
                 b';' if self.at(1) == b';' && self.cases > 0 => { self.put(std::mem::take(&mut c)); self.i += 2; self.pattern()?; }
                 // Only some of what's before that, or a long line would take for ever.
-                b'|' if self.at(1) != b'|' => { self.put(c.clone()); if c.steps() > 8 { c.from = None; } c = Command { from: Some(Box::new(c)), ..Default::default() }; self.i += 1 + usize::from(self.at(1) == b'&'); }
-                b';' | b'|' => { self.put(std::mem::take(&mut c)); self.i += 1; }
-                b'&' if self.at(1) != b'>' => { self.put(std::mem::take(&mut c)); self.i += 1; }
+                b'|' if self.at(1) != b'|' => { self.chain = true; self.put(c.clone()); if c.steps() > 8 { c.from = None; } c = Command { from: Some(Box::new(c)), ..Default::default() }; self.i += 1 + usize::from(self.at(1) == b'&'); }
+                b';' => { self.end(&mut c); self.i += 1; }
+                b'|' => { self.chain = true; self.put(std::mem::take(&mut c)); self.i += 1; }
+                b'&' if self.at(1) != b'>' => { self.chain = true; self.put(std::mem::take(&mut c)); self.i += 1; }
                 b')' if end == b')' => { self.put(c); self.i += 1; return Some(()); }
                 b')' => return None,
                 b'(' if self.at(1) == b')' && c.words.len() == 1 => {
                     self.i += 2;
                     self.within.push((c.words.pop()?, self.depth));
+                    self.body = true;
                     // It could also be anything else that has an end, which then isn't found.
                     loop { match self.at(0) { b' ' | b'\t' => self.i += 1, b'\n' if self.here.is_empty() => self.i += 1, b'#' => while !matches!(self.at(0), 0 | b'\n') { self.i += 1; }, _ => break } }
                     if self.at(0) != b'{' || !matches!(self.at(1), b' ' | b'\t' | b'\n') { return None; }
@@ -258,6 +283,13 @@ fn named(&mut self, w: &str) {
                     let (marked, plain) = self.marked()?;
                     let w = unmarked(&marked);
                     if c.led && plain && c.words.is_empty() && ["{", "}", "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "!", "time", "esac", "case", "[[", "for"].contains(&w.as_str()) { return None; }
+                    if plain && c.words.is_empty() { match w.as_str() {
+                        "{" if std::mem::take(&mut self.body) => { self.outside.push((self.maybe, self.chain, self.sure.clone())); (self.maybe, self.chain) = (0, false); }
+                        "{" | "if" | "while" | "until" | "case" | "for" => self.maybe += 1,
+                        "}" if self.within.last().is_some_and(|w| w.1 + 1 == self.depth) => (self.maybe, self.chain, self.sure) = self.outside.pop()?,
+                        "}" | "fi" | "done" | "esac" => self.maybe = self.maybe.checked_sub(1)?,
+                        _ => {}
+                    } }
                     match (w.as_str(), plain && c.words.is_empty()) {
                         ("{", true) => self.depth += 1,
                         ("}", true) => { self.depth = self.depth.checked_sub(1)?; self.put(std::mem::take(&mut c)); while self.within.last().is_some_and(|w| w.1 == self.depth) { self.within.pop(); } }
@@ -278,13 +310,13 @@ fn named(&mut self, w: &str) {
                             let (n, mut v) = (self.word()?.0, vec![]);
                             self.blank();
                             if !matches!(self.at(0), b'\n' | b';') && !self.s[self.i..].starts_with(b"in") { return None; }
-                            while { self.blank(); !matches!(self.at(0), 0 | b'\n' | b';') } { if self.at(0) == b'#' { return None; } let w = self.marked()?.0; v.extend(several(&w).unwrap_or(vec!["?".into()])); }
+                            while { self.blank(); !matches!(self.at(0), 0 | b'\n' | b';') } { if self.at(0) == b'#' { return None; } let w = self.marked()?.0; v.extend(several(&w).unwrap_or(vec!["?".into()]).iter().map(|w| unmarked(w))); }
                             if v.first().is_none_or(|w| w != "in") || v.iter().any(|w| w.contains(['$', '*', '?', '[', '{'])) { v = vec![String::new(), "?".into()]; }
                             for w in &v[1..] { self.learn(&format!("{n}={w}")); }
                         }
                         // What's in it was read as part of the word.
-                        _ if c.words.is_empty() && is_set(&w) => { self.learn(&w); self.named(&w); c.led = true; }
-                        _ => c.words.extend(several(&marked)?.into_iter().filter(|w| !w.is_empty() || !marked.contains(OPEN))),
+                        _ if c.words.is_empty() && is_set(&w) => { self.learn(&w); self.named(&w); c.led = true; c.sets.push(w.split(['=', '[', '+']).next().unwrap_or("").to_owned()); }
+                        _ => for m in several(&marked)?.into_iter().filter(|w| !w.is_empty() || !marked.contains(OPEN)) { let w = unmarked(&m); if m.contains(BARE) || is_list(&w) { c.loose.push(w.clone()); } c.words.push(w); },
                     }
                     // A number that says what's redirected.
                     if matches!(self.at(0), b'<' | b'>') && c.words.last().is_some_and(|w| w.len() == 1 && w.as_bytes()[0].is_ascii_digit()) { c.words.pop(); }
@@ -402,7 +434,7 @@ fn named(&mut self, w: &str) {
                         while matches!(self.at(0), b' ' | b'\t') || self.at(0) == b'\n' && self.here.is_empty() { self.i += 1; }
                         match self.at(0) {
                             b')' => break, b'#' => while !matches!(self.at(0), 0 | b'\n') { self.i += 1; }, b'(' | b'<' | b'>' | b'&' | b'|' | b';' => return None,
-                            _ => for v in several(&self.marked()?.0).unwrap_or(vec!["?".into()]) {
+                            _ => for v in several(&self.marked()?.0).unwrap_or(vec!["?".into()]).iter().map(|v| unmarked(v)) {
                                 let v = match v.strip_prefix('[').and_then(|v| v.split_once("]=")) { Some((k, v)) => { self.sums.push(k.into()); v.to_owned() } None => v };
                                 self.learn(&format!("{name}={}", if v.contains(['*', '?']) { "?" } else { &v }));
                             },
@@ -421,7 +453,7 @@ fn named(&mut self, w: &str) {
                 b',' => { w.push(OR as u8); self.i += 1; }
                 b'}' => { w.push(CLOSE as u8); self.i += 1; }
                 0 | b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')' | b'<' | b'>' => break,
-                _ => self.inner(&mut w)?,
+                _ => { if self.at(0) == b'$' { w.push(BARE as u8); } self.inner(&mut w)? }
             }
         }
         self.deep -= 1;
@@ -434,7 +466,17 @@ fn named(&mut self, w: &str) {
             (b'\\', n, _) if n != 0 => { if !matches!(n, b'$' | b'`' | b'"' | b'\\' | b'\n') { w.push(b'\\'); } if n != b'\n' { w.push(sign(n)); } self.i += 2; }
             (b'$', b'(', b'(') => { self.i += 3; self.sum()?; /* Some number. */ w.extend(b"${#_}"); }
             (b'$', b'[', _) | (b'$', b'\\', b'\n') => return None,
-            (b'$', b'(', _) => { self.i += 2; self.commands(b')')?; w.extend(b"$()"); }
+            // That's all of it, whatever follows.
+            (b'$', b'$', _) => { w.extend(b"${$}"); self.i += 2; }
+            (b'$', b'(', _) => {
+                self.i += 2;
+                let from = self.i;
+                self.commands(b')')?;
+                let run = String::from_utf8_lossy(&self.s[from..self.i - 1]).trim().to_owned();
+                // Those that only ever say a number.
+                let number = ["vercmp ", "id -u", "nproc"].iter().any(|n| run.starts_with(n)) && !run.contains([';', '|', '&', '\n', '<', '>', '`']) && !run.contains("$(");
+                w.extend(if number { &b"${#_}"[..] } else { b"$()" });
+            }
             (b'`', ..) => return None,
             (b'$', b'{', _) => {
                 self.i += 2;
@@ -456,6 +498,16 @@ fn named(&mut self, w: &str) {
                 w.extend(b"${");
                 w.extend(v);
                 w.push(b'}');
+            }
+            // Where its name ends has to stay to be seen once the quotes are gone.
+            (b'$', n, _) if n.is_ascii_alphabetic() || n == b'_' => {
+                let rest = &self.s[self.i + 1..];
+                let k = rest.iter().position(|c| !c.is_ascii_alphanumeric() && *c != b'_').unwrap_or(rest.len());
+                if rest[k..].starts_with(b"\\\n") { return None; }
+                let far = rest[k..].iter().position(|c| !matches!(c, b'"' | b'\'' | b'\\' | b'\n')).unwrap_or(0);
+                let close = far > 0 && (rest[k + far].is_ascii_alphanumeric() || rest[k + far] == b'_');
+                if close { w.extend(b"${"); w.extend(&rest[..k]); w.push(b'}'); } else { w.push(b'$'); w.extend(&rest[..k]); }
+                self.i += 1 + k;
             }
             (b, ..) => { w.push(b); self.i += 1; }
         }
@@ -486,12 +538,12 @@ impl Script {
     /// None if it's written in a way that isn't understood here. A shell goes on after a 0, which is the end here.
     fn read(s: &str) -> Option<Self> {
         if s.contains(['\0', '\r', OPEN, OR, CLOSE, SIGN]) { return None; }
-        let mut r = Reader { s: s.as_bytes(), i: 0, out: HashMap::new(), within: vec![], depth: 0, cases: 0, deep: 0, here: vec![], sets: HashMap::new(), texts: vec![], sums: vec![], names: vec![] };
+        let mut r = Reader { s: s.as_bytes(), i: 0, out: HashMap::new(), within: vec![], depth: 0, cases: 0, deep: 0, here: vec![], sets: HashMap::new(), texts: vec![], sums: vec![], names: vec![], maybe: 0, chain: false, sure: Arc::default(), unsure: HashSet::new(), outside: vec![], body: false };
         r.commands(0)?;
         if !(r.within.is_empty() && r.depth == 0 && r.cases == 0 && r.here.is_empty()) { return None; }
         // They may be set in there too, to a number.
         for s in r.sums.clone() { if s.contains("++") || s.contains("--") || s.replace("==", "").replace("!=", "").replace("<=", "").replace(">=", "").contains('=') { for n in names(&s) { r.learn(&format!("{n}=0")); r.learn(&format!("{n}=1")); } } }
-        let t = Script { all: r.out, sets: r.sets, texts: r.texts, left: std::cell::Cell::new(200_000) };
+        let t = Script { all: r.out, sets: r.sets, unsure: r.unsure, texts: r.texts, left: std::cell::Cell::new(200_000) };
         let named = |n: &String| t.sets.get(n).into_iter().flatten().all(|v| { let v = v.trim_end_matches("[@]"); !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') });
         (r.sums.iter().all(|s| t.is_sum(s, 0)) && r.names.iter().all(named)).then_some(t)
     }
@@ -546,15 +598,94 @@ impl Script {
         v.push(how.trim_start_matches(['/', '%', '#', '^', ',', ':']).into());
         Some(v)
     }
-    /// Whether a word may turn out to be an option, or several words with one among them.
-    fn may_be_option(&self, w: &str) -> bool {
-        w.match_indices('$').any(|(at, _)| {
-            let n = w[at + 1..].trim_start_matches('{');
-            let k = n.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(n.len());
-            let first = at == 0 || n[k..].starts_with('[') || w[..at].ends_with('}');
-            self.sets.get(&n[..k]).is_some_and(|v| v.iter().any(|v| { let v = self.full(v, 0); v.match_indices('-').any(|(i, _)| if i == 0 { first } else { !v[..i].ends_with(|c: char| c.is_alphanumeric() || "_/.)}+-".contains(c)) }) }))
+    /// Everything a text may be once the variables in it have their values. None if that can't be told.
+    fn may_be(&self, s: &str, sure: &[String], deep: u8) -> Option<Vec<String>> {
+        if deep > 6 || self.is_over() || s == "?" { return None; }
+        let (mut out, mut rest) = (vec![String::new()], s);
+        while let Some((a, b)) = rest.split_once('$') {
+            let (v, after) = if let Some(b) = b.strip_prefix('{') { let (n, after) = b.split_once('}')?; (self.values(n, sure, deep)?, after) }
+                else if b.starts_with(['#', '?']) { (vec!["1".into()], &b[1..]) }
+                else { let k = b.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(b.len()); (self.values(&b[..k], sure, deep)?, &b[k..]) };
+            out = out.iter().flat_map(|o| v.iter().map(move |v| format!("{o}{a}{v}"))).collect();
+            out.sort_unstable();
+            out.dedup();
+            if out.len() > 200 { return None; }
+            rest = after;
+        }
+        Some(out.into_iter().map(|o| o + rest).collect())
+    }
+    /// The same for what's between the brackets of a `${}`.
+    fn values(&self, s: &str, sure: &[String], deep: u8) -> Option<Vec<String>> {
+        if s.starts_with('#') { return Some(vec!["1".into()]); }
+        let (n, how) = s.split_at(s.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(s.len()));
+        let how = match how.strip_prefix('[') { Some(h) => h.split_once(']')?.1, None => how };
+        if how.contains('$') || n.is_empty() || n == "_" || n.starts_with(|c: char| c.is_ascii_digit()) { return None; }
+        let mut v = vec![];
+        for (_, all) in self.sets.iter().filter(|(k, _)| k.split('[').next() == Some(n)) { for a in all { v.extend(self.may_be(a, sure, deep + 1)?); } }
+        match n {
+            "pkgdir" | "srcdir" | "startdir" => v = vec!["/build".into(), String::new()],
+            "CARCH" => v = vec!["x86_64".into(), String::new()],
+            "pkgbase" if v.is_empty() => { v = self.values("pkgname", sure, deep + 1)?; v.push(String::new()); }
+            // It may have been set somewhere else, or not yet.
+            _ if !v.is_empty() || is_nothing(n) => if v.is_empty() || self.unsure.contains(n) || !sure.iter().any(|s| s == n) { v.push(String::new()); },
+            _ => return None,
+        }
+        let Some(sign) = how.chars().next() else { return Some(v) };
+        let part = how.trim_start_matches(sign);
+        let cuts = |v: &String, end: bool| -> Vec<String> { if part.contains(['*', '?', '[', '\\']) { v.char_indices().map(|c| c.0).chain([v.len()]).map(|k| if end { v[..k].into() } else { v[k..].into() }).collect() } else { vec![v.clone(), if end { v.strip_suffix(part) } else { v.strip_prefix(part) }.unwrap_or(v).into()] } };
+        Some(match sign {
+            ',' if part.is_empty() => v.iter().flat_map(|v| [v.clone(), v.to_lowercase()]).collect(),
+            '^' if part.is_empty() => v.iter().flat_map(|v| [v.clone(), v.to_uppercase()]).collect(),
+            '%' => v.iter().flat_map(|v| cuts(v, true)).collect(),
+            '#' => v.iter().flat_map(|v| cuts(v, false)).collect(),
+            '/' => { let (a, b) = part.split_once('/').unwrap_or((part, "")); if a.is_empty() || a.starts_with(['#', '%']) || a.contains(['*', '?', '[', '\\']) || b.contains(['&', '\\']) { return None; } v.iter().flat_map(|v| [v.replace(a, b), v.replacen(a, b, 1)]).collect() }
+            ':' | '-' | '=' | '+' if let Some(w) = how.trim_start_matches(':').strip_prefix(['-', '=', '+']) => { v.push(w.into()); v.push(String::new()); v }
+            _ => return None,
         })
     }
+    /// Whether a word may turn out to be something else than it looks like: an option, several words, or none. Each that it can be is looked at like one that's written there. One that can be anything mustn't stand where it could be an option, but for `install`, which gets names of all kinds: it's looked at what came of that.
+    fn turns(&self, c: &Command, root: bool, check: &dyn Fn(&Command) -> Option<String>) -> Option<String> {
+        const RISKY: [&str; 12] = ["sed", "awk", "tar", "bsdtar", "find", "sort", "install", "xargs", "desktop-file-install", "desktop-file-edit", "unzip", "ar"];
+        const BOTH: [&str; 14] = ["=", "==", "!=", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge", "-nt", "-ot", "-ef"];
+        const ONE: [&str; 20] = ["-n", "-z", "-e", "-f", "-d", "-r", "-w", "-x", "-s", "-L", "-h", "-b", "-c", "-p", "-S", "-t", "-u", "-g", "-k", "-O"];
+        let first = c.words.first()?.as_str();
+        let (risky, says, asks) = (RISKY.contains(&first), first == "printf", ["test", "["].contains(&first));
+        if c.settled || !(risky || says || asks || root && !LOOKS.contains(&first)) { return None; }
+        let bad = |w: &str| Some(format!("{first} {w}"));
+        for (i, w) in c.words.iter().enumerate().take(if says { 2 } else { usize::MAX }).skip(1).filter(|w| w.1.contains('$')) {
+            let loose = c.loose.contains(w);
+            let begin = if ["srcdir", "pkgdir", "startdir"].iter().any(|d| w.strip_prefix('$').is_some_and(|w| w.trim_start_matches('{').strip_prefix(d).is_some_and(|w| w.trim_start_matches('}').starts_with('/')))) { "/" } else { w.split('$').next().unwrap_or("") };
+            if says || asks {
+                // Only `-v` and a name behind it do more than say or ask something. Behind the last variable a name has nothing but these, and a bracket ends it.
+                let tail = &w[w.rfind(['}', '$']).unwrap_or(0) + 1..];
+                let op = |k: usize, o: &[&str]| c.words.get(k).is_some_and(|w| o.contains(&w.as_str()));
+                let value = !loose && if says { !tail.ends_with(']') && tail.contains(|c: char| !c.is_ascii_alphanumeric() && !"_[]".contains(c)) } else { op(i + 1, &BOTH) || op(i - 1, &BOTH) || op(i - 1, &ONE) || c.words.len() == if first == "[" { 3 } else { 2 } };
+                if value || !loose && !begin.is_empty() && !begin.starts_with('-') { continue; }
+                if self.may_be(w, &c.sure, 0).is_none_or(|v| v.iter().flat_map(|v| if loose { v.split_whitespace().collect() } else { vec![v.as_str()] }).any(|v| v.starts_with("-v") || v.starts_with("-R"))) { return bad(w); }
+                continue;
+            }
+            let Some(mut may) = self.may_be(w, &c.sure, 0) else {
+                // Its name, or what makes it one, isn't all there.
+                let half = begin.starts_with('-') && !begin.contains('=') || begin.is_empty() && gaps(w).trim_start_matches('*').starts_with('-');
+                if half || risky && (root || !first.contains("install")) && (loose || begin.is_empty()) { return bad(w); }
+                continue;
+            };
+            // One after the other.
+            for (at, _) in w.match_indices("[@]") { if let Some(k) = w[..at].rfind('{') { may.extend(self.values(&w[k + 1..at], &c.sure, 0).into_iter().flatten()); } }
+            may.sort_unstable();
+            may.dedup();
+            for m in may {
+                let v: Vec<String> = if loose { m.split_whitespace().map(str::to_owned).collect() } else { vec![m] };
+                // Where it leads is looked at for all of them together.
+                if !root && !v.iter().any(|v| v.starts_with('-')) { continue; }
+                let words = c.words[..i].iter().cloned().chain(v).chain(c.words[i + 1..].iter().cloned()).collect();
+                if let Some(x) = check(&Command { words, settled: true, sure: c.sure.clone(), from: c.from.clone(), text: c.text, input: c.input.clone(), ..Default::default() }) { return Some(x); }
+            }
+        }
+        None
+    }
+    /// What runs if the variable that has the program in it turns out to have none.
+    fn without(&self, n: &str, c: &Command) -> Option<Command> { (c.words.len() > 1 && (self.unsure.contains(n) || !c.sure.iter().any(|s| s == n))).then(|| Command { words: c.words[1..].to_vec(), loose: c.loose.clone(), sure: c.sure.clone(), ..Default::default() }) }
     /// A path as seen from a folder, always written in the same way.
     fn at(&self, folder: &str, p: &str) -> String {
         let p = self.full(p, 0);
@@ -747,11 +878,13 @@ impl Script {
         if first.is_empty() { return Some("?".into()); }
         if self.all.contains_key(first) { return None; }
         if let Some(n) = first.strip_prefix('$').map(|n| n.trim_matches(['{', '}'])) {
+            if let Some(x) = self.without(n, c).and_then(|c| self.roots(&c, deep + 1)) { return Some(x); }
             return match self.sets.get(n) {
                 Some(v) if v.iter().all(|v| matches!(v.split_whitespace().next(), Some("echo" | "printf"))) => None,
                 _ => Some(first.into()),
             };
         }
+        if let Some(x) = self.turns(c, true, &|c| self.roots(c, deep + 1)) { return Some(x); }
         // As they'll be. One that isn't known has a `$` left.
         let w: Vec<String> = c.words.iter().map(|w| self.full(w, 0)).collect();
         let w: Vec<&str> = w.iter().map(String::as_str).collect();
@@ -790,7 +923,7 @@ impl Script {
             // Within the program's own folder, or a name for it.
             "rm" | "rmdir" | "unlink" => only(&["-r", "-f", "-rf", "-fr"]) && at(&["/opt/"]),
             "mkdir" => only(&["-p"]) && at(&["/opt/"]),
-            "chown" | "chgrp" => only(&["-R", "-h"]) && rest.len() > 1 && !rest[0].starts_with('/') && { let r = &rest[1..]; r.iter().all(|p| p.len() > 5 && p.starts_with("/opt/") && !format!("{p}/").contains("/../")) },
+            "chown" | "chgrp" => only(&["-R", "-h"]) && rest.len() > 1 && ["root", "root:root", "root.root", ":root", "0", "0:0"].contains(&rest[0]) && { let r = &rest[1..]; r.iter().all(|p| p.len() > 5 && p.starts_with("/opt/") && !format!("{p}/").contains("/../")) },
             // The part of a browser that has to be root's, as its makers have it.
             "chmod" => only(&["-R"]) && rest.split_first().is_some_and(|(m, p)| {
                 let own = !p.is_empty() && p.iter().all(|p| p.len() > 5 && p.starts_with("/opt/") && !format!("{p}/").contains("/../") && !p.contains(['*', '?', '[', '{']));
@@ -818,15 +951,16 @@ impl Script {
         if self.all.contains_key(first) { return None; }
         // One that a variable has, whichever that is.
         if let Some(n) = first.strip_prefix('$').map(|n| n.trim_matches(['{', '}'])) && let Some(v) = self.sets.get(n) {
+            if let Some(x) = self.without(n, c).and_then(|c| self.wrong(&c, at, ours, deep + 1)) { return Some(x); }
             const SETS: [&str; 10] = ["local", "declare", "export", "read", "unset", "test", "[", "set", "shopt", "cd"];
-            return v.iter().find_map(|v| if v.trim().is_empty() || v.starts_with('$') || SETS.contains(&v.split_whitespace().next().unwrap_or("")) { Some(first.into()) } else { self.wrong(&Command { words: v.split_whitespace().map(str::to_owned).chain(c.words[1..].iter().cloned()).collect(), ..Default::default() }, at, ours, deep + 1) });
+            return v.iter().find_map(|v| if v.trim().is_empty() || v.starts_with('$') || SETS.contains(&v.split_whitespace().next().unwrap_or("")) { Some(first.into()) } else { self.wrong(&Command { words: v.split_whitespace().map(str::to_owned).chain(c.words[1..].iter().cloned()).collect(), loose: c.loose.clone(), sure: c.sure.clone(), ..Default::default() }, at, ours, deep + 1) });
         }
         if !TOOLS.contains(&first) {
             return Some(first.into());
         }
         // Those with an option that runs something or writes elsewhere.
-        if ["sed", "awk", "tar", "bsdtar", "find", "sort", "install", "xargs", "desktop-file-install", "desktop-file-edit", "unzip"].contains(&first) && let Some(x) = w[1..].iter().find(|x| self.may_be_option(x)) { return Some(format!("{first} {x}")); }
-        let within = |i: usize| self.wrong(&Command { words: c.words[i..].to_vec(), ..Default::default() }, at, ours, deep + 1);
+        if let Some(x) = self.turns(c, false, &|c| self.wrong(c, at, ours, deep + 1)) { return Some(x); }
+        let within = |i: usize| self.wrong(&Command { words: c.words[i..].to_vec(), loose: c.loose.clone(), sure: c.sure.clone(), settled: c.settled, ..Default::default() }, at, ours, deep + 1);
         let bad = |w: &str| Some(format!("{first} {w}"));
         match first {
             "sed" => {
@@ -853,6 +987,8 @@ impl Script {
                 if put.is_some_and(|p| p.is_empty() || x.contains(p)) || !paths && ["sed", "awk", "tar", "bsdtar", "sort", "install", "find", "xargs"].contains(x) { return bad(x); }
                 return within(i);
             }
+            // What it's to run would be in another word.
+            "find" if ["-exec", "-execdir", "-ok", "-okdir"].contains(w.last()?) => return bad("-exec"),
             "find" => for i in 1..w.len() {
                 if w[i].starts_with("-fprint") || w[i] == "-fls" { return bad(w[i]); }
                 if !matches!(w[i - 1], "-exec" | "-execdir" | "-ok" | "-okdir") { continue; }
@@ -1264,6 +1400,8 @@ package() { cp -r usr "$pkgdir"; }
             "for i do touch2 /m;done # '\n",
             "a=(1); unset 'a[=$(touch2 /m)]'",
             "find {/etc/passwd,-exec,,touch2,/m,\\;}",
+            "tar {-cf},/dev/null,--checkpoint=1,--checkpoint-action=exec=touch2${IFS}/m,/etc/passwd}", "find /etc/passwd {-exec},touch2,x}", "find /etc/passwd -{},exec}",
+            "x=$${'X'\nE\ntouch2 /m\nX\npost_install() { :; }", "x=$$$${'X'\nE\ntouch2 /m\nX\npost_install() { :; }",
             "cat <<E\nE\\\n\ntouch2 /m\nE\n",
             "tar {-cf,/dev/null,--checkpoint=1,--checkpoint-action=exec=touch2${IFS}/m,/etc/passwd}",
             "find {/etc/passwd,-exec,touch2,/m,\\;}",
@@ -1300,6 +1438,27 @@ package() { cp -r usr "$pkgdir"; }
             "/opt/a/a --eval 'x'", "sh /opt/a/a", "cp /usr/share/doc/a/x /etc/sudoers.d/a", "cp /opt/a/x /etc/cron.d/a", "ln -sf /opt/a/a /usr/bin/ls", "chmod 4755 /usr/bin/bash", "chmod 4755 /opt/a/node", "chmod +s /opt/a/../../usr/bin/bash", "chmod 777 /etc/shadow", "chmod 755 /opt/../etc", "chown $1 /opt/a/b", "chown -R a:a /etc", "setcap cap_setuid+ep /opt/a/node", "useradd -o -u 0 a", "usermod -aG wheel a", "gpasswd -a a wheel",
             "systemctl link /usr/share/doc/a/a.service", "systemctl enable /usr/share/doc/a/a.service", "systemctl edit a", "systemctl $x", "echo 'f+ /etc/x' | systemd-tmpfiles --create -", "systemd-tmpfiles --create /usr/share/doc/a/x", "systemd-sysusers --inline 'u a 0'", "ldconfig -f /usr/share/doc/a/x", "rm -rf /", "rm -rf /opt/../home", "rm -rf $x/a", "rm -rf /home/*", "echo x > /etc/profile.d/a.sh", "echo x | tee /etc/x", "sed -i s/a/b/ /etc/passwd", "sed 'w /etc/x' /opt/a/x", "find / -exec sh {} +", "export PATH=/opt/a", "export LD_PRELOAD=/opt/a/x.so", "LD_LIBRARY_PATH=/opt/a ls", "PATH=/opt/a\nls", "sort -o /etc/x y", "install -m440 /opt/a/x /etc/sudoers.d/a", "tar -xf /opt/a/x.tar -C /", "magick a /etc/x", "$1", "\"$@\"",
         ] { assert!(i(no).is_some(), "{no}"); }
+        // What's in a variable only counts if it has to be there, and it may be more than one word.
+        for no in [
+            "x=\"/opt/a /etc\"; rm -rf $x", "(x=/opt/a); rm -rf \"$x/etc\"", "false && x=/opt/a; rm -rf \"$x/etc\"", "false ||\nfalse && x=/opt/a\nrm -rf \"$x/etc\"", "x=/opt/a; unset x; rm -rf \"$x/etc\"", "x=/opt/a | :; rm -rf \"$x/etc\"", "x=/opt/a & rm -rf \"$x/etc\"",
+            "if false; then x=/opt/a; fi; rm -rf \"$x/etc\"", "for i in 1; do x=/opt/a; done; rm -rf \"$x/etc\"", "x=/opt/a; x=; rm -rf \"$x/etc\"", "local x; rm -rf \"$x/etc\"", "rm -rf \"$x/etc\"; x=/opt/a", "x=/opt/a :; rm -rf \"$x/etc\"", "x=/opt/a\nlocal x\nchown root \"$x/etc\"", "read -r x\nrm -rf /opt/$x", "rm -rf /opt/$1", "rm -rf /opt/$(echo a/../../etc)",
+            "chown $1 /opt/a/b", "chown nobody /opt/a/b", "chgrp a /opt/a/b", "x=nobody; chown \"$x\" /opt/a/b", "x=echo; unset x; $x cp /opt/a/a /etc/a", "{ x=/opt/a; } | :; rm -rf \"$x/etc\"", "$(x=/opt/a); rm -rf \"$x/etc\"", "f() { x=/opt/a; }; rm -rf \"$x/etc\"",
+        ] { assert!(i(no).is_some(), "{no}"); }
+        assert!(of("pkgname=a\n", &[("a.install", "f() {\n  x=/opt/a\n}\npost_install() {\n  rm -rf \"$x/etc\"\n}\n")]).is_some() && of("pkgname=a\n", &[("a.install", "x=/opt/a\npost_install() {\n  if true; then\n    rm -rf \"$x/etc\"\n  fi\n}\n")]).is_none());
+        for ok in ["x=/opt/a; if true; then :; fi; rm -rf \"$x/etc\"", "local x=/opt/a y=b\n[ -d \"$x\" ] && rm -rf \"$x/$y\"", "[ \"$(vercmp \"$2\" 1.0)\" -lt 0 ] && echo a", "[ $(vercmp $2 1.0) -lt 0 ] && echo a", "b=$(tput bold)\nprintf \"$b==> $1\\n\"", "case \"$1\" in\n a) echo a ;;\nesac\n[ -z \"$1\" ] || echo b"] { assert_eq!(i(ok), None, "{ok}"); }
+    }
+    /// A word that turns out to be an option.
+    #[test]
+    fn what_a_word_may_be() {
+        let any = ["$x", "${x}", "\"$x\"", "${x:-}", "${x-}", "${x+y}", "${x:0:0}", "${x%%*}", "${x/*/}", "${x^}", "$1", "$@", "\"$@\"", "$!", "${!}", "$_", "${_}", "$(:)", "$pkgbase", "$srcdir", "$IFS", "''", "$''"];
+        let some = [("", "$(echo W)"), ("x=W\n", "$x"), ("x=W\n", "\"$x\""), ("x=W\ny=$x\n", "$y"), ("x=(a W)\n", "${x[1]}"), ("x=(a W)\n", "\"${x[@]}\""), ("x=aW\n", "${x#a}"), ("x=aaW\n", "${x:2}"), ("x=a\n", "${x/a/W}"), ("", "${x:-W}"), ("read -r x <<< W\n", "$x"), ("x=\"a W\"\n", "$x"), ("set -- W\n", "$1"), ("for x in W; do :; done\n", "$x"), ("x=$(cat <<< W)\n", "$x"), ("y=W; x=y\n", "${!x}"), ("[[ W =~ (.*) ]] || :\n", "${BASH_REMATCH[1]}")];
+        let line = |w: &str| [format!("find /etc/passwd {w} evil /m \\;"), format!("[ {} 'a[$(evil /m)]' ] || :", w.replace("-exec", "-v").replace("exec", "v")), format!("tar -cf /dev/null {} /etc/passwd", w.replace("-exec", "-Ievil").replace("exec", "Ievil"))];
+        let words = any.iter().flat_map(|e| [(String::new(), format!("-{e}exec")), (String::new(), format!("{e}-exec"))]).filter(|w| !["$xe", "$_e", "$pkgbasee", "$srcdire", "$IFSe"].iter().any(|n| w.1.contains(n))).chain(some.iter().map(|(b, w)| (b.replace('W', "-exec"), w.replace('W', "-exec"))));
+        for (b, w) in words { for (k, l) in line(&w).into_iter().enumerate() {
+            let b = if k == 1 { b.replace("-exec", "-v") } else if k == 2 { b.replace("-exec", "-Ievil") } else { b.clone() };
+            assert!(of(&format!("pkgname=a\npackage() {{\n{b}{l}\n}}\n"), &[]).is_some() && of("pkgname=a\n", &[("a.install", &format!("post_install() {{\n{b}{l}\n}}\n"))]).is_some(), "{b}{l}");
+        } }
+        for ok in ["for f in *.png; do install -Dm644 \"$f\" -t \"$pkgdir/usr/share/pixmaps\"; done", "_n=a\ntar -xf \"$_n-$pkgver.tar\" -C \"$pkgdir/opt\"", "[ -n \"$x\" ] || :", "[ \"$CARCH\" = x86_64 ] && _a=b", "find \"$pkgdir\" -name \"$pkgname*\" -exec chmod 644 {} +", "sed -i \"s/@v@/$pkgver/\" a.desktop"] { assert_eq!(of(&format!("pkgname=a\npkgver=1\npackage() {{\n{ok}\n}}\n"), &[("a.desktop", ""), ("a.png", "")]), None, "{ok}"); }
     }
     /// Where others would find them: root, every login, or pacman.
     #[test]
