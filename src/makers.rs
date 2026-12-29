@@ -40,7 +40,18 @@ fn domain(host: &str) -> Option<String> {
     // Beside the projects of everybody there's more of theirs, such as the mail of all who have one.
     if shared(&two).is_some() && !ENDS.contains(&two.as_str()) || two == "githubusercontent.com" { return None; }
     if !ENDS.contains(&two.as_str()) { return (!ANYONE.contains(&two.as_str())).then_some(two); }
-    (v.len() > 2).then(|| v[v.len() - 3..].join("."))
+    // Whoever has the name there has the pages. GitLab also gives projects made-up ones, which anyone could take there.
+    match (two.as_str(), &v[..]) {
+        ("github.io", [own, _, _]) => Some(format!("github.com/{own}")),
+        ("codeberg.page", [own, _, _]) => Some(format!("codeberg.org/{own}")),
+        ("github.io", _) => None,
+        _ => (v.len() > 2).then(|| v[v.len() - 3..].join(".")),
+    }
+}
+/// Whether that's one of these, or one is somebody and the other a project of theirs.
+pub fn is_among(who: &str, makers: &[String]) -> bool {
+    let has = |a: &str, b: &str| b.strip_prefix(a).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+    makers.iter().any(|m| has(m, who) || has(who, m))
 }
 
 /// Where SourceForge has what its projects give out.
@@ -122,10 +133,14 @@ mod tests {
     fn whose_it_is() {
         for (u, m) in [
             ("https://im.qq.com/linuxqq", "qq.com"), ("https://www.wps.cn", "wps.cn"), ("http://a.b.com.cn/x", "b.com.cn"), ("https://GitHub.com/Foo/Bar.git", "github.com/foo/bar"), ("https://github.com/foo/bar/releases/tag/1", "github.com/foo/bar"),
-            ("https://foo.github.io/bar", "foo.github.io"), ("https://sourceforge.net/projects/foo/files", "sourceforge.net/foo"), ("https://foo.sourceforge.net/", "foo.sourceforge.net"), ("https://downloads.sourceforge.net/project/foo/x.zip", "sourceforge.net/foo"), ("https://x.dl.sourceforge.net/project/foo/x.zip", "sourceforge.net/foo"), ("https://launchpad.net/foo", "launchpad.net/foo"), ("https://raw.githubusercontent.com/a/b/main/LICENSE", "github.com/a/b"),
+            ("https://foo.github.io/bar", "github.com/foo"), ("https://Foo.github.io", "github.com/foo"), ("https://foo.codeberg.page/", "codeberg.org/foo"), ("https://foo.gitlab.io/bar", "foo.gitlab.io"), ("https://sourceforge.net/projects/foo/files", "sourceforge.net/foo"), ("https://foo.sourceforge.net/", "foo.sourceforge.net"), ("https://downloads.sourceforge.net/project/foo/x.zip", "sourceforge.net/foo"), ("https://x.dl.sourceforge.net/project/foo/x.zip", "sourceforge.net/foo"), ("https://launchpad.net/foo", "launchpad.net/foo"), ("https://raw.githubusercontent.com/a/b/main/LICENSE", "github.com/a/b"),
         ] { assert_eq!(maker(u).as_deref(), Some(m), "{u}"); }
         // There's something of everybody at these.
-        for u in ["https://codeload.github.com/evil/x/zip/main", "https://docs.github.com/", "https://objects.githubusercontent.com/x", "https://gist.githubusercontent.com/evil/x", "https://github.com./evil", "https://downloads.sourceforge.net/x"] { assert_eq!(maker(u), None, "{u}"); }
+        for u in ["https://codeload.github.com/evil/x/zip/main", "https://docs.github.com/", "https://objects.githubusercontent.com/x", "https://gist.githubusercontent.com/evil/x", "https://github.com./evil", "https://github.io/foo", "https://x.pages.github.io/", "https://a.foo.github.io/", "https://downloads.sourceforge.net/x"] { assert_eq!(maker(u), None, "{u}"); }
+        // Somebody's pages are theirs, and so are their projects. Nobody else's are.
+        let is = |a: &str, b: &str| is_among(&maker(a).unwrap(), &[maker(b).unwrap()]);
+        for (a, b) in [("https://ast-grep.github.io/", "https://github.com/ast-grep/ast-grep"), ("https://foo.github.io/bar", "https://foo.github.io/"), ("https://github.com/foo/bar", "https://github.com/foo/bar/releases")] { assert!(is(a, b) && is(b, a), "{a} {b}"); }
+        for (a, b) in [("https://evil.github.io/ast-grep", "https://github.com/ast-grep/ast-grep"), ("https://ast.github.io/", "https://github.com/ast-grep/ast-grep"), ("https://foo.github.io/", "https://gitlab.com/foo/bar"), ("https://github.com/foo/bar", "https://github.com/foo/baz"), ("https://foo.gitlab.io/", "https://gitlab.com/foo/bar")] { assert!(!is(a, b) && !is(b, a), "{a} {b}"); }
         assert_eq!((maker_by("A <1+a@users.noreply.github.com>"), maker_by("A <a@gitlab.com>")), (None, None));
         for u in ["", "https://github.com/foo", "https://github.com", "https://github.io", "https://s3.amazonaws.com/x", "https://x.oss-cn-hangzhou.aliyuncs.com/a", "ftp://a.org", "https://a@b.org/", "https://1.2.3.4/x", "https://localhost/x", "https://sites.google.com/x", "https://a.org:99/", "https://a.org/ b"] { assert_eq!(maker(u), None, "{u}"); }
         assert_eq!(maker_by("Tencent <QQ-Team@tencent.com>").as_deref(), Some("tencent.com"));

@@ -165,7 +165,7 @@ fn sources(i: &Info, allowed: &Allowed) -> Result<(Vec<Far>, Vec<String>), Strin
         if !url.contains("://") { if url != s || url != name || url.contains(':') { return no(); } near.push(name); continue; }
         // Also refuses whatever else there may be.
         if !makers::address(&url).is_some_and(|a| a.0 || summed) { return no(); }
-        let ok = match allowed { Allowed::Row(r) => makers::is_at(&url, &r.hosts), Allowed::Makers(m) => makers::maker(&url).is_some_and(|w| m.contains(&w)) };
+        let ok = match allowed { Allowed::Row(r) => makers::is_at(&url, &r.hosts), Allowed::Makers(m) => makers::maker(&url).is_some_and(|w| makers::is_among(&w, m)) };
         if !ok { return no(); }
         // What isn't sure to be theirs counts as the recipe's own, and that may only be a picture or something to read.
         if matches!(allowed, Allowed::Makers(_)) && !makers::is_owners(&url) && !is_small_thing(&url) { return no(); }

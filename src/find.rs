@@ -117,7 +117,7 @@ pub fn makers(f: &Facts) -> Vec<String> {
     v.dedup();
     v
 }
-pub fn is_by(url: &str, makers: &[String]) -> bool { maker(url).is_some_and(|m| makers.contains(&m)) }
+pub fn is_by(url: &str, makers: &[String]) -> bool { maker(url).is_some_and(|m| crate::makers::is_among(&m, makers)) }
 
 /// The same name as others would write it, the most alike first.
 pub fn alike(name: &str) -> Vec<String> {
