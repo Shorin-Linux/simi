@@ -59,7 +59,7 @@ pub enum Page {
 pub struct App {
     pub theme: Theme, pub icons: Icons, pics: Pictures, /** For the package's own icon, which a stranger made: it's drawn by one that can do nothing else, in a folder where it finds nothing else. */ own: Pictures, room: Option<crate::thumb::Room>, shown: RefCell<HashMap<(PathBuf, u32), Option<Rc<Pixels>>>>, asked: RefCell<Vec<(PathBuf, u32)>>, pub scale: Cell<f32>,
     /** Pictures that have come. */ came: usize, /** Those that can't be drawn. */ bad: HashSet<PathBuf>, began: Instant, pub waker: Waker, pub to: mpsc::Sender<Msg>, from: mpsc::Receiver<Msg>,
-    pub path: PathBuf, pub file_name: String, pub file: Option<(File, install::Stamp)>, /** What a link leads to, which has no file. */ link: Option<flat::Ref>,
+    pub path: PathBuf, pub file_name: String, pub file: Option<(File, install::Stamp)>, /** What a link leads to, which has no file. */ link: Option<flat::Ref>, /** For that: when its 安装 could first be pressed. */ offered: Option<Instant>,
     /** For an AppImage, instead of a page. */ pub stage: Option<Stage>, /** Where that begins in the window. */ pub origin: [f32; 2], /** To go on although the last time was cut off. */ pub left: bool,
     pub page: Page, pub facts: Option<Facts>, /** What the menu calls it. */ pub called: Option<String>, pub face: Option<PathBuf>, /** Its icon's name, once it's installed. */ mark: Option<String>, /** All of the file has been read. */ pub whole: bool, /** Whether to go on waiting for the package's own icon. */ patient: bool,
     pub locals: Option<Vec<Local>>, sum: Option<Option<String>>, pub plan: Option<Result<Plan, Trouble>>, pub sign: Option<Sign>,
@@ -77,6 +77,8 @@ const PATIENCE: Duration = Duration::from_millis(600);
 pub const LATEST: Duration = Duration::from_millis(400);
 /// The second press of a double click comes within that.
 const TWICE: Duration = Duration::from_millis(500);
+/// A page can open its link while somebody is typing or clicking. For so long 安装 can be seen before it takes anything.
+const CALM: Duration = Duration::from_secs(1);
 const ICONS: Duration = Duration::from_millis(200);
 /// A line's way up into its place.
 const RISE: Duration = Duration::from_millis(250);
@@ -107,7 +109,7 @@ impl App {
         // Whatever a link ends in.
         let stage = (link.is_none() && stage::is_for(&file_name, file.as_ref().map(|f| &f.0))).then(Stage::new);
         App {
-            stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, own, room: None, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, bad: HashSet::new(), began, waker, to, from, path, file_name, file, link: link.flatten(), page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
+            stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, own, room: None, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, bad: HashSet::new(), began, waker, to, from, path, file_name, file, link: link.flatten(), offered: None, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
             locals: None, sum: None, plan: None, sign: None, case: None, offer: None, old: None, hurdle: None, flat: None, needs: vec![], asking: false, job, since: began, made: Made::default(), motion: None, moving: None, lines: vec![], heard: 0, came_up: (began, false), measured: None, turn: false, last: None, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, pressed: began, first: None, tree: None, mouse: None, family: String::new(),
         }
     }
@@ -357,8 +359,12 @@ impl App {
         let last = self.last.as_ref().filter(|l| !l.is_over());
         // It doesn't close a page that nobody has seen.
         let calm = !self.turn && last.is_none() || on.is_some() || a != Act::Leave;
-        (calm && self.allows(a) && last.is_none_or(|l| seen(&l.page).as_ref() == Some(&now))).then_some(a)
+        (calm && self.allows(a) && !self.is_sudden(a) && last.is_none_or(|l| seen(&l.page).as_ref() == Some(&now))).then_some(a)
     }
+    /// Whether a press can only be meant for something else, as nobody has read yet what a link has brought.
+    fn is_sudden(&self, a: Act) -> bool { a == Act::Main && self.link.is_some() && matches!(self.page, Page::Ask) && self.offered.is_none_or(|t| t.elapsed() < CALM) }
+    /// That time begins with the first frame it can be pressed in.
+    fn offers(&mut self, t: &view::El) { if self.link.is_some() && self.offered.is_none() && matches!(self.page, Page::Ask) && t.find(&|e| e.action == Some(Act::Main)).is_some() { self.offered = Some(Instant::now()); } }
     /// What can be pressed may be somewhere else at once, while nobody is that quick.
     fn keep(&mut self, new: &view::El) {
         if self.last.as_ref().is_some_and(|l| !l.has_come()) || self.tree.as_ref().is_none_or(|o| spots(o) == spots(new)) { return; }
@@ -369,7 +375,7 @@ impl App {
     fn press(&mut self, x: f32, y: f32) {
         // Clicked twice, what has just been started isn't cancelled by it. That's only for the very next press.
         let again = self.first.take().is_some_and(|(p, at)| at.elapsed() < TWICE && p.is_on(x, y));
-        self.down = self.under(x, y).filter(|_| !again);
+        self.down = self.under(x, y).filter(|p| !again && !self.is_sudden(p.act));
         (self.pressed, self.at) = (Instant::now(), None);
     }
     /// What's to be done once the button is let go there.
@@ -669,6 +675,7 @@ impl Program for App {
             if old == p.quads { self.last = None; } else { p.quads = mix(&old, &p.quads, l.at(), l.pace()); w.redraw_briefly(); }
         }
         p.quads.splice(0..0, ground);
+        self.offers(&t);
         // Something else may be under the pointer now.
         if let Some((x, y)) = self.mouse { self.hot = t.hit(x, y, &|e| e.action.is_some()).map_or(String::new(), |e| e.key.clone()); }
         self.tree = Some(t);
@@ -750,6 +757,7 @@ mod tests {
         t.layout(p, 1.0, [0.0, 0.0, view::SIZE.0, view::SIZE.1]);
         s.last.take_if(|l| l.is_over());
         s.keep(&t);
+        s.offers(&t);
         s.turn = false;
         s.tree = Some(t);
     }
@@ -820,6 +828,46 @@ mod tests {
             let (mut s, at) = started(&mut p, from, button, to);
             assert!(s.allows(Act::Leave));
             assert_eq!(click(&mut s, (at.0 - 15.0, at.1)), Some(Act::Leave), "{from}");
+        }
+    }
+    /// Somebody may be typing or clicking when a page opens its link.
+    #[test]
+    fn a_link_that_comes_suddenly() {
+        let mut p = Painter::new("Noto Sans CJK SC");
+        let l = "flatpak+https://dl.flathub.org/repo/appstream/a.b.c.flatpakref";
+        for link in [true, false] {
+            let mut s = crate::view::tests::opened(14.667, if link { l } else { "/a/b.flatpakref" }, link.then(|| flat::link(l)).flatten());
+            s.facts = Some(Facts { kind: formats::Kind::Flat, name: "a.b.c".into(), ..Default::default() });
+            s.page = Page::Ask;
+            // However long it takes until it's known what comes.
+            s.began -= CALM * 5;
+            show(&mut s, &mut p);
+            later(&mut s);
+            assert!(s.enter().is_none() && s.offered.is_none());
+            s.flat = pages().into_iter().find_map(|p| if let Page::Match(o) = p.1 { Some(o) } else { None });
+            assert!(s.ready() && s.enter().is_none(), "not drawn yet");
+            show(&mut s, &mut p);
+            later(&mut s);
+            let at = middle(&s, "安装");
+            let off = middle(&s, "取消");
+            let click = |s: &mut App, (x, y): (f32, f32)| { s.press(x, y); s.release(x, y) };
+            let works = (Some(Act::Main), Some(Act::Main));
+            for on in [None, Some(Act::Main)] {
+                s.at = on;
+                assert_eq!((s.enter(), click(&mut s, at)), if link { (None, None) } else { works });
+                assert_eq!(click(&mut s, off), Some(Act::Leave));
+            }
+            if !link { assert!(s.offered.is_none()); continue; }
+            // It has to be pressed after that, not only let go.
+            s.press(at.0, at.1);
+            *s.offered.as_mut().unwrap() -= CALM;
+            assert_eq!(s.release(at.0, at.1), None);
+            assert_eq!((s.enter(), click(&mut s, at)), works);
+            // Only once.
+            show(&mut s, &mut p);
+            later(&mut s);
+            (s.first, s.at) = (None, None);
+            assert_eq!((s.enter(), click(&mut s, at)), works);
         }
     }
     #[test]
