@@ -131,7 +131,8 @@ impl Log {
         self.note(l);
         let Ok(mut s) = self.said.lock() else { return };
         // Questions are answered already, and nobody is to think it waits for them.
-        for l in l.lines().filter(|l| !l.trim().is_empty() && !l.trim_end().ends_with("[Y/n]") && !l.trim_end().ends_with("[y/N]")) {
+        // What comes after one may be in the same line.
+        for l in l.lines().map(|l| ["[Y/n]", "[y/N]"].iter().filter_map(|q| Some(l.rsplit_once(q)?.1.trim_start())).min_by_key(|l| l.len()).unwrap_or(l)).filter(|l| !l.trim().is_empty()) {
             s.0 += 1;
             // Some may turn out to be nothing but colours.
             if s.1.len() >= LINES * 2 { s.1.pop_front(); }
@@ -439,6 +440,8 @@ mod tests {
         let (log, mut seen) = (Log::default(), 0);
         log.add("resolving dependencies...\n\n:: Proceed with installation? [Y/n] \n");
         assert_eq!(log.lines(&mut seen).unwrap(), ["resolving dependencies..."]);
+        log.add(":: Proceed with download? [Y/n] error: no\n");
+        assert_eq!(log.lines(&mut seen).unwrap(), ["resolving dependencies...", "error: no"]);
         assert!(log.lines(&mut seen).is_none());
         for i in 0..5000 { log.add(&format!("\u{1b}[1m{i}\u{1b}[0m {}", "x".repeat(9000))); }
         log.add("\u{1b}[0m");
