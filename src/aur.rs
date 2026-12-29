@@ -171,12 +171,14 @@ fn sources(i: &Info, allowed: &Allowed) -> Result<(Vec<Far>, Vec<String>), Strin
 #[derive(Clone, Debug)]
 pub struct Recipe { pub place: Place, pub names: Vec<String>, pub info: Info, files: Vec<(String, Vec<u8>)>, /** What the table says about it, if it's from there. */ pub row: Option<Row> }
 
-fn sum(b: &[u8]) -> Option<String> {
+fn sum(b: &[u8]) -> Option<String> { sum_by("/usr/bin/sha256sum", b).filter(|s| crate::check::is_sum(s)) }
+/// What one of these programs says of it.
+pub fn sum_by(program: &str, b: &[u8]) -> Option<String> {
     use std::io::Write;
-    let mut c = Command::new("/usr/bin/sha256sum").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().ok()?;
+    let mut c = Command::new(program).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().ok()?;
     c.stdin.take()?.write_all(b).ok()?;
     let o = c.wait_with_output().ok()?;
-    String::from_utf8(o.stdout).ok()?.get(..64).filter(|s| crate::check::is_sum(s)).map(str::to_owned)
+    String::from_utf8(o.stdout).ok()?.split(' ').next().map(str::to_owned)
 }
 
 /// Fetches a recipe and looks it over. None if it isn't one to be offered.

@@ -232,8 +232,10 @@ mod tests {
             // Twice.
             file("opt/a/a", "prog"), text(".PKGINFO/", ABOUT),
         ] { assert!(ask(&[no.clone()]).is_some(), "{no:?}"); }
-        // Through a link of its own.
-        assert!(ask(&[link("usr/share/doc/b", "../libalpm/hooks"), file("usr/share/doc/b/x.hook", "prog")]).is_some());
+        // Through a link of its own, which would be fine by itself, as would be what's in it.
+        let way = [folder("usr/share/libalpm/hooks"), link("opt/a/b", "/usr/share/libalpm/hooks")];
+        assert_eq!((ask(&way), ask(&[file("opt/a/b/x.hook", "prog")])), (None, None));
+        assert_eq!(ask(&[&way[..], &[file("opt/a/b/x.hook", "prog")]].concat()).as_deref(), Some("opt/a/b/x.hook"));
         assert!(ask(&[file("usr/bin/a", "prog"), file("usr/share/bash-completion/completions/a", "code")]).is_none());
         // It would need something there called like it.
         assert!(ask(&[file("usr/share/tool/x", "code")]).is_some() && ask(&[file("usr/share/tool/x", "code"), file("usr/bin/tool", "tool")]).is_none());

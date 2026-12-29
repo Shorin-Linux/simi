@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -12,15 +12,17 @@ use crate::find::{self, Answer, Offer};
 use crate::install::{Doing, News, Stop, Why};
 use crate::pacman::{self, Trouble};
 use crate::web::{self, Json};
-use crate::{formats, table};
+use crate::{aur, formats, makers, table};
 
-const FLATPAK: &str = "/usr/bin/flatpak";
 const ARCH: &str = std::env::consts::ARCH;
-/// Flathub's own, and its key as it stands in its files.
+/// Flathub's own.
 const ADDRESS: [&str; 2] = ["https://dl.flathub.org/repo", "https://flathub.org/repo"];
-const KEY: &str = include_str!("flathub.key");
-/// How long asking may take, in seconds.
-const LONG: &str = "40";
+/// Its key, by its fingerprint.
+const KEY: &str = "6e5c05d979c76daf93c081354184dd4d907a7cae";
+/// What it calls all that's meant for everybody. This is signed with everything it gives out, wherever that's kept, and what's only for trying has another name.
+const STABLE: &str = "org.flathub.Stable";
+/// How long asking may take.
+const LONG: Duration = Duration::from_secs(40);
 /// So much of a part comes along if it's mostly there already: one of its many languages, or only what's different from its twin.
 const LITTLE: u64 = 50;
 
@@ -45,9 +47,43 @@ pub fn read(f: &File) -> Option<Option<Ref>> {
 }
 fn named(s: &str) -> Option<Ref> {
     let of = |k: &str| s.lines().skip(1).take_while(|l| !l.starts_with('[')).filter_map(|l| l.split_once('=')).find(|l| l.0.trim() == k).map(|l| l.1.trim());
-    let key: String = of("GPGKey")?.split_whitespace().collect();
     let r = Ref { id: of("Name")?.into(), branch: of("Branch").unwrap_or("stable").into() };
-    (ADDRESS.contains(&of("Url")?.trim_end_matches('/')) && of("IsRuntime") != Some("true") && is_id(&r.id) && is_word(&r.branch) && key == KEY.trim()).then_some(r)
+    (ADDRESS.contains(&of("Url")?.trim_end_matches('/')) && of("IsRuntime") != Some("true") && is_id(&r.id) && is_word(&r.branch) && is_key(&plain(of("GPGKey")?)?)).then_some(r)
+}
+/// Base64 undone.
+fn plain(s: &str) -> Option<Vec<u8>> {
+    let (mut out, mut n, mut have) = (vec![], 0u32, 0);
+    for b in s.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=') {
+        n = n << 6 | u32::from(match b { b'A'..=b'Z' => b - b'A', b'a'..=b'z' => b - b'a' + 26, b'0'..=b'9' => b - b'0' + 52, b'+' => 62, b'/' => 63, _ => return None });
+        have += 6;
+        if have >= 8 { have -= 8; out.push((n >> have) as u8); n &= (1 << have) - 1; }
+    }
+    Some(out)
+}
+/// Whether that's Flathub's key and no other. What else is said about it in there may change, such as how long it's good for.
+fn is_key(mut b: &[u8]) -> bool {
+    let mut own = false;
+    while let [tag, rest @ ..] = b {
+        // What it is and how long, in the old way or in the new one.
+        let (kind, long, from) = match (tag >> 6, tag & 3, rest) {
+            (2, 0, [n, ..]) => (tag >> 2 & 15, usize::from(*n), 1),
+            (2, 1, [m, n, ..]) => (tag >> 2 & 15, usize::from(u16::from_be_bytes([*m, *n])), 2),
+            (2, 2, [k, l, m, n, ..]) | (3, _, [255, k, l, m, n, ..]) => (if tag >> 6 == 2 { tag >> 2 & 15 } else { tag & 63 }, u32::from_be_bytes([*k, *l, *m, *n]) as usize, if tag >> 6 == 2 { 4 } else { 5 }),
+            (3, _, [n @ ..192, ..]) => (tag & 63, usize::from(*n), 1),
+            (3, _, [m @ 192..224, n, ..]) => (tag & 63, (usize::from(*m) - 192) * 256 + usize::from(*n) + 192, 2),
+            _ => return false,
+        };
+        let Some(body) = rest.get(from..).and_then(|r| r.get(..long)) else { return false };
+        match kind {
+            // Its fingerprint is the sum of just this.
+            6 => { if body.first() != Some(&4) || body.len() > 0xffff || aur::sum_by("/usr/bin/sha1sum", &[&[0x99], &(body.len() as u16).to_be_bytes()[..], body].concat()).as_deref() != Some(KEY) { return false; } own = true; }
+            // Whose it is, what else belongs to it, and what's signed of that.
+            2 | 12 | 13 | 14 | 17 if own => {}
+            _ => return false,
+        }
+        b = &rest[from + long..];
+    }
+    own
 }
 
 /// It's read in English here. The user's language stays in everything else, as that's what comes along with a program.
@@ -57,32 +93,58 @@ fn speak(c: &mut Command) -> &mut Command {
     c.env_remove("LC_ALL").env_remove("LANGUAGE").env("LC_MESSAGES", "C.UTF-8").env("LC_NUMERIC", "C.UTF-8").stdin(Stdio::null())
 }
 struct Said { out: String, err: String, fine: bool }
+/// It ends with the window.
 fn ask(a: &[&str]) -> Said {
-    let o = speak(Command::new("/usr/bin/timeout").args(["-k", "2", LONG, FLATPAK]).args(a)).output();
-    o.map_or(Said { out: String::new(), err: String::new(), fine: false }, |o| Said { out: String::from_utf8_lossy(&o.stdout).into_owned(), err: String::from_utf8_lossy(&o.stderr).into_owned(), fine: o.status.success() })
+    let mut c = Command::new(flatpak());
+    bowu_core::process::die_with_us(speak(c.args(a).stdout(Stdio::piped()).stderr(Stdio::piped())));
+    let Ok(mut c) = c.spawn() else { return Said { out: String::new(), err: String::new(), fine: false } };
+    let all = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || { let mut b = vec![]; if let Some(mut r) = r { r.read_to_end(&mut b).ok(); } String::from_utf8_lossy(&b).into_owned() });
+    let (out, err) = (all(c.stdout.take().map(|r| Box::new(r) as _)), all(c.stderr.take().map(|r| Box::new(r) as _)));
+    let end = Instant::now() + LONG;
+    let fine = loop { match c.try_wait() { Ok(Some(s)) => break s.success(), Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(2)), _ => { c.kill().ok(); c.wait().ok(); break false; } } };
+    Said { out: out.join().unwrap_or_default(), err: err.join().unwrap_or_default(), fine }
 }
+#[cfg(test)]
+thread_local! { /** For a test: a folder with another flatpak in it, and all that one has. */ static STAND: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) }; }
+fn stand() -> Option<PathBuf> { #[cfg(test)] return STAND.with_borrow(Clone::clone); #[cfg(not(test))] None }
+fn flatpak() -> PathBuf { stand().map_or("/usr/bin/flatpak".into(), |d| d.join("flatpak")) }
 /// Whether there's a flatpak at all.
-pub fn is_there() -> bool { Path::new(FLATPAK).exists() }
+pub fn is_there() -> bool { flatpak().exists() }
 
 /// Flathub as it's set up here.
 #[derive(Clone, PartialEq, Debug)]
-struct Remote { name: String, /** For this user only. */ user: bool }
+struct Remote { name: String, /** For this user only. */ user: bool, /** Whose copy of it that is. */ at: Option<String> }
+impl Remote { fn shown(&self) -> String { self.at.as_ref().map_or("Flathub".into(), |h| format!("Flathub • {h}")) } }
 fn side(user: bool) -> &'static str { if user { "--user" } else { "--system" } }
-fn flathub() -> Option<Remote> { is_there().then(|| remotes(&ask(&["remotes", "--columns=name,url,options"]).out))? }
-/// By its address, as anybody can take the name. For all users first, as flatpak has it.
-fn remotes(s: &str) -> Option<Remote> {
+fn flathub() -> Vec<Remote> { if is_there() { remotes(&ask(&["remotes", "--columns=name,options"]).out, &places().map(|p| p.1)) } else { vec![] } }
+/// By its key, as anybody can take the name. Its own address first, then for all users first, as flatpak has it.
+fn remotes(s: &str, places: &[PathBuf; 2]) -> Vec<Remote> {
     let mut v: Vec<Remote> = s.lines().filter_map(|l| {
-        let mut w = l.split('\t').map(str::trim);
-        let (name, url, how) = (w.next()?, w.next()?, w.next()?);
+        let (name, how) = l.split_once('\t').map(|(n, h)| (n.trim(), h))?;
         let has = |o: &str| how.split(',').any(|h| h.trim() == o);
-        (is_word(name) && ADDRESS.contains(&url.trim_end_matches('/')) && !has("disabled") && !has("no-gpg-verify") && (has("user") || has("system"))).then(|| Remote { name: name.into(), user: has("user") })
+        if !is_word(name) || has("disabled") || !has("user") && !has("system") { return None; }
+        let user = has("user");
+        let d = places[usize::from(user)].join("repo");
+        let set = fs::read_to_string(d.join("config")).ok()?;
+        let of = |k: &str| setting(&set, name, k);
+        // All of what it says has to be signed, and with that key only.
+        if of("gpg-verify") != Some("true") || of("gpg-verify-summary") != Some("true") || of("gpgkeypath").is_some() || !fs::read(d.join(format!("{name}.trustedkeys.gpg"))).is_ok_and(|k| is_key(&k)) { return None; }
+        let url = of("url")?.trim_end_matches('/');
+        Some(Remote { name: name.into(), user, at: if ADDRESS.contains(&url) { None } else { Some(makers::address(url)?.1) } })
     }).collect();
-    v.sort_by_key(|r| r.user);
-    v.into_iter().next()
+    v.sort_by_key(|r| (r.at.is_some(), r.user));
+    v
+}
+/// What's set for a remote. The last one counts.
+fn setting<'a>(s: &'a str, name: &str, key: &str) -> Option<&'a str> {
+    let (mut on, mut v) = (false, None);
+    for l in s.lines().map(str::trim) { if l.starts_with('[') { on = l == format!("[remote \"{name}\"]"); } else if on && let Some((k, x)) = l.split_once('=') && k.trim() == key { v = Some(x.trim()); } }
+    v
 }
 
 /// Where flatpak keeps programs, and whether they're only this user's.
 fn places() -> [(bool, PathBuf); 2] {
+    if let Some(d) = stand() { return [(false, d.join("system")), (true, d.join("user"))]; }
     let of = |v: &str| std::env::var_os(v).map(PathBuf::from).filter(|p| p.is_absolute());
     [(false, of("FLATPAK_SYSTEM_DIR").unwrap_or_else(|| "/var/lib/flatpak".into())), (true, of("FLATPAK_USER_DIR").unwrap_or_else(|| of("XDG_DATA_HOME").unwrap_or_else(|| bowu_core::home().join(".local/share")).join("flatpak")))]
 }
@@ -104,6 +166,7 @@ pub fn entries(id: &str) -> Vec<PathBuf> {
 /// One of those that are installed together, and what it takes in bytes.
 #[derive(Clone, PartialEq, Debug)]
 struct Part { id: String, branch: String, load: u64, size: u64 }
+impl Part { fn full(&self) -> String { format!("{}/{ARCH}/{}", self.id, self.branch) } }
 /// What installing a program takes.
 #[derive(Clone, Debug)]
 pub struct Take { remote: Remote, what: String, /** What it runs on. */ base: String, parts: Vec<Part> }
@@ -141,32 +204,47 @@ fn part(l: &str) -> Option<Part> {
 #[derive(Clone, Default, Debug)]
 pub struct Meta { pub name: String, pub about: String, pub version: String, icon: String }
 impl Meta {
+    /// What it calls the user's language. Some programs have theirs under one name and some under another.
+    fn languages(l: &str) -> Vec<String> {
+        let v: &[&str] = match l { "zh_CN" | "zh_SG" => &["zh-Hans-CN", "zh-Hans"], "zh_TW" => &["zh-Hant-TW", "zh-Hant"], "zh_HK" | "zh_MO" => &["zh-Hant-HK", "zh-Hant-TW", "zh-Hant"], "pt_BR" => &["pt-BR"], _ => return vec![l.split('_').next().filter(|l| l.len() > 1 && l.bytes().all(|b| b.is_ascii_lowercase())).unwrap_or("en").to_owned()] };
+        v.iter().map(|l| (*l).to_owned()).collect()
+    }
     fn ask(id: &str) -> Meta {
-        let l = formats::lang();
-        // Its names for them.
-        let l = match l.as_str() { "zh_CN" | "zh_SG" => "zh-Hans".into(), "zh_TW" | "zh_HK" | "zh_MO" => "zh-Hant".into(), "pt_BR" => "pt-BR".into(), _ => l.split('_').next().filter(|l| l.len() > 1 && l.bytes().all(|b| b.is_ascii_lowercase())).unwrap_or("en").to_owned() };
-        web::get(&format!("https://flathub.org/api/v2/appstream/{id}?locale={l}"), 4 << 20, 15).ok().and_then(|b| Json::read(str::from_utf8(&b).ok()?)).map_or(Meta::default(), |j| {
+        let one = |l: String| web::get(&format!("https://flathub.org/api/v2/appstream/{id}?locale={l}"), 4 << 20, 15).ok().and_then(|b| Json::read(str::from_utf8(&b).ok()?)).map(|j| {
             let of = |k: &str| j.text(k).map(formats::clean).unwrap_or_default();
             Meta { name: of("name"), about: of("summary"), icon: of("icon"), version: j.list("releases").first().and_then(|r| r.text("version")).map(formats::clean).unwrap_or_default() }
-        })
+        });
+        std::thread::scope(|s| Self::languages(&formats::lang()).into_iter().map(|l| s.spawn(|| one(l))).collect::<Vec<_>>().into_iter().filter_map(|t| t.join().ok()?).reduce(Self::or).unwrap_or_default())
+    }
+    /// What isn't there in a language comes in English instead. More than one name is only asked for in Chinese.
+    fn or(self, o: Meta) -> Meta {
+        let han = |s: &str| s.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c));
+        let of = |a: String, b: String| if !han(&a) && han(&b) { b } else { a };
+        Meta { name: of(self.name, o.name), about: of(self.about, o.about), ..self }
     }
     pub fn picture(&self) -> Option<Vec<u8>> { if self.icon.starts_with("https://dl.flathub.org/") { web::get(&self.icon, formats::SMALL, 15).ok() } else { None } }
 }
 
 /// Why there's nothing to offer.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum No { /** No flatpak, or no Flathub in it. */ Without, /** Not there, or not for this computer. */ Gone, /** Nobody looks after it any more. */ Old, Offline, Server }
+pub enum No { /** No flatpak, or no Flathub in it. */ Without, /** Not there, or not for this computer. */ Gone, /** Nobody looks after it any more. */ Old, /** It goes on under another one. */ Renamed, Offline, Server }
 fn no(err: &str) -> No { match trouble(err) { Some(Trouble::Offline) => No::Offline, Some(Trouble::Gone) => No::Gone, _ => No::Server } }
 
 /// What's on Flathub under that name. `early` gets what it says about the program, which may be here before the rest.
 fn look(r: &Ref, title: Option<String>, early: impl FnOnce(Meta) + Send + 'static) -> Result<Offer, No> {
-    let remote = flathub().ok_or(No::Without)?;
+    let there = flathub();
+    if there.is_empty() { return Err(No::Without); }
     let ((to, from), id) = (mpsc::channel(), r.id.clone());
     std::thread::spawn(move || { let m = Meta::ask(&id); to.send(m.clone()).ok(); early(m); });
-    let take = plan(r, remote)?;
+    let take = first(r, there)?;
     // It can do without that.
     let m = from.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
-    Ok(Offer { title, name: r.id.clone(), version: m.version, from: "Flathub".into(), flat: Some(take), ..Default::default() })
+    Ok(Offer { title, name: r.id.clone(), version: m.version, from: take.remote.shown(), flat: Some(take), ..Default::default() })
+}
+/// From the first that has it.
+fn first(r: &Ref, there: Vec<Remote>) -> Result<Take, No> {
+    let mut why = No::Gone;
+    there.into_iter().find_map(|f| match plan(r, f) { Err(No::Gone) => None, Err(n @ (No::Offline | No::Server)) => { why = n; None } known => Some(known) }).unwrap_or(Err(why))
 }
 fn plan(r: &Ref, remote: Remote) -> Result<Take, No> {
     let (at, what) = (side(remote.user), format!("app/{}/{ARCH}/{}", r.id, r.branch));
@@ -175,13 +253,15 @@ fn plan(r: &Ref, remote: Remote) -> Result<Take, No> {
     let rows = || all.out.lines().map(|l| l.split('\t').map(str::trim).collect::<Vec<_>>());
     let base = rows().find(|w| w[0] == what).ok_or(No::Gone)?.get(1).map_or("", |b| *b).to_owned();
     let on = base.split_once('/').filter(|b| is_id(b.0) && b.1.split('/').all(is_word)).ok_or(No::Gone)?.0.to_owned();
+    // A copy may be one of what's only for trying, which has the same key.
+    if remote.at.is_some() { let i = ask(&["remote-info", at, &remote.name, &what]); if !i.fine { return Err(no(&i.err)); } if value(&i.out, "Collection") != Some(STABLE) { return Err(No::Gone); } }
     // It would have to be asked about before it says anything of the rest.
     let runs = format!("runtime/{base}");
     let mut a = vec!["install", at, &remote.name, &what];
     if !ask(&["list", "--runtime", "--columns=ref"]).out.lines().any(|l| l.trim() == base) { a.push(&runs); }
     // Without a terminal it says what it would do, and does nothing.
     let said = ask(&a);
-    if said.out.lines().chain(said.err.lines()).any(|l| l.contains("is end-of-life") && l.contains(&format!(" {} ", r.id))) { return Err(No::Old); }
+    if let Some(l) = said.out.lines().chain(said.err.lines()).find(|l| l.contains("is end-of-life") && l.contains(&format!(" {} ", r.id))) { return Err(if l.contains("in favor of") { No::Renamed } else { No::Old }); }
     let mut parts: Vec<Part> = said.out.lines().filter_map(part).collect();
     if !parts.iter().any(|p| p.id == r.id) { return Err(no(&said.err)); }
     for p in &mut parts {
@@ -196,7 +276,7 @@ fn plan(r: &Ref, remote: Remote) -> Result<Take, No> {
 
 /// For a program from the table, when nobody else has it. None if there's no trace of Flathub here, or of the program there.
 pub fn instead(id: &str, title: &str) -> Option<Answer> {
-    match look(&Ref { id: id.into(), branch: "stable".into() }, Some(title.into()), |_| {}) { Ok(o) => Some(Answer::Offer(Box::new(o))), Err(No::Offline) => Some(Answer::Offline), Err(No::Server) => Some(Answer::Server), Err(No::Without | No::Gone | No::Old) => None }
+    match look(&Ref { id: id.into(), branch: "stable".into() }, Some(title.into()), |_| {}) { Ok(o) => Some(Answer::Offer(Box::new(o))), Err(No::Offline) => Some(Answer::Offline), Err(No::Server) => Some(Answer::Server), Err(No::Without | No::Gone | No::Old | No::Renamed) => None }
 }
 /// For a .flatpakref, or why it's of no use.
 pub fn open(r: &Ref, early: impl FnOnce(Meta) + Send + 'static) -> Result<Answer, &'static str> {
@@ -204,7 +284,7 @@ pub fn open(r: &Ref, early: impl FnOnce(Meta) + Send + 'static) -> Result<Answer
     if let Some(w) = table::by_flat(&r.id) && let Some(l) = find::installed(&w, &pacman::locals()) && pacman::is_whole(&l.name) { return Ok(Answer::Have { title: Some(w.title), name: l.name, version: l.version }); }
     if !is_there() { return Err("未安装 Flatpak"); }
     if let Some(version) = have(&r.id) { return Ok(Answer::Have { title: None, name: r.id.clone(), version }); }
-    match look(r, None, early) { Ok(o) => Ok(Answer::Offer(Box::new(o))), Err(No::Without) => Err("未启用 Flathub"), Err(No::Gone) => Ok(Answer::None), Err(No::Old) => Err("此软件包版本过旧"), Err(No::Offline) => Ok(Answer::Offline), Err(No::Server) => Ok(Answer::Server) }
+    match look(r, None, early) { Ok(o) => Ok(Answer::Offer(Box::new(o))), Err(No::Without) => Err("未启用 Flathub"), Err(No::Gone) => Ok(Answer::None), Err(No::Old) => Err("此软件已停止维护"), Err(No::Renamed) => Err("此软件已更名"), Err(No::Offline) => Ok(Answer::Offline), Err(No::Server) => Ok(Answer::Server) }
 }
 
 /// What kept flatpak from it, as far as that's known.
@@ -225,11 +305,11 @@ fn step(l: &str) -> Option<(usize, usize, Option<f32>, u64)> {
     (i >= 1 && i <= all).then(|| (i, all, of, done.and_then(|d| bytes(d.1.trim().split_once("/s")?.0)).unwrap_or(0)))
 }
 
-/// Everything that's installed in the same place.
-fn refs(user: bool) -> Option<Vec<String>> { let s = ask(&["list", side(user), "--all", "--columns=ref"]); s.fine.then(|| s.out.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect()) }
+/// Everything that's installed, only in one of the two places if that's asked for.
+fn refs(user: Option<bool>) -> Option<Vec<String>> { let s = ask(&[&["list", "--all", "--columns=ref"][..], &user.map(side).into_iter().collect::<Vec<_>>()].concat()); s.fine.then(|| s.out.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect()) }
 /// Only one at a time, or one that's cancelled could take away what another has just begun to use. As long as the file is there.
 fn alone() -> Option<File> {
-    let d = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(crate::install::logs);
+    let d = stand().or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)).filter(|p| p.is_dir()).unwrap_or_else(crate::install::logs);
     fs::create_dir_all(&d).ok();
     let f = File::options().append(true).create(true).open(d.join("simi-flatpak.lock")).ok()?;
     f.try_lock().ok()?;
@@ -241,8 +321,8 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
     let _one = alone().ok_or(Some(Why::Pacman(Trouble::Locked)))?;
     tell(News::Begun);
     tell(News::Now(Doing::Prepare, 0.0, true));
-    let before = refs(t.remote.user).ok_or(Some(Why::Flat))?;
-    let mut c = Command::new(FLATPAK);
+    let before = refs(None).ok_or(Some(Why::Flat))?;
+    let mut c = Command::new(flatpak());
     c.args(["install", side(t.remote.user), "-y", &t.remote.name, &t.what]).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut c = speak(&mut c).spawn().map_err(|_| Some(Why::Flat))?;
     let (to, from) = mpsc::channel::<(String, bool)>();
@@ -255,7 +335,7 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
         match from.recv_timeout(Duration::from_millis(100)) {
             Ok((l, bad)) => if let Some((i, n, of, speed)) = step(&l).filter(|_| !bad) {
                 let v = if parts.len() == n { &parts } else { &t.parts };
-                if i != at { at = i; if let Some(p) = v.get(i - 1) { log(&format!("Installing {}/{ARCH}/{}", p.id, p.branch), true); } }
+                if i != at { at = i; if let Some(p) = v.get(i - 1) { log(&format!("Installing {}", p.full()), true); } }
                 let l = loads(v);
                 let (all, of) = (l.iter().sum::<u64>().max(1), of.unwrap_or(0.0));
                 let have = l.iter().take(i - 1).sum::<u64>() + (l.get(i - 1).copied().unwrap_or(0) as f64 * f64::from(of)) as u64;
@@ -284,41 +364,53 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
         } }
     }
     let fine = c.wait().is_ok_and(|s| s.success());
+    if fine && !stop.is_on() { return have(id).ok_or(Some(Why::Flat)); }
     if parts.is_empty() { parts = t.parts.clone(); }
     // The part that does it for all users finishes what it's at.
-    let late = full.filter(|_| !refused && !t.remote.user).and_then(|_| parts.get(at.max(1) - 1)).map(|p| format!("{}/{ARCH}/{}", p.id, p.branch));
-    let clean = || { tell(News::Now(Doing::Clean, part, false)); clean(t, id, &parts, &before, late.as_deref()); };
-    // No password: that's as if nothing had been asked.
-    if stop.is_on() || refused { clean(); return Err(None); }
-    if fine && let Some(v) = have(id) { return Ok(v); }
-    Err(match trouble(&err) {
-        Some(Trouble::Space) => { clean(); Some(Why::Pacman(Trouble::Space)) }
-        Some(t) => Some(Why::Pacman(t)),
-        None => Some(Why::Flat),
-    })
+    let late = full.filter(|_| !refused && !t.remote.user).and_then(|_| parts.get(at.max(1) - 1)).map(Part::full);
+    parts.truncate(at);
+    tell(News::Now(Doing::Clean, part, false));
+    clean(t.remote.user, id, &parts, &before, late.as_deref());
+    // No password: that's as if nothing had been asked, unless nobody could have asked for it.
+    if stop.is_on() || refused && is_asked() { return Err(None); }
+    Err(Some(if refused { Why::NoAgent } else { trouble(&err).map_or(Why::Flat, Why::Pacman) }))
 }
-/// Takes away what came for it, unless something else uses it by now. Where that would take a password it stays.
-fn clean(t: &Take, id: &str, parts: &[Part], before: &[String], late: Option<&str>) {
-    let (user, mut late) = (t.remote.user, late.filter(|l| !before.iter().any(|b| b == l)));
+/// Takes away what came for it. What something else may need by now stays, and so does what would take a password. `parts` are those that it got to.
+fn clean(user: bool, id: &str, parts: &[Part], before: &[String], late: Option<&str>) {
+    let mut late = late.filter(|l| !before.iter().any(|b| b == l));
     for n in 0..50 {
         if n > 0 { std::thread::sleep(Duration::from_millis(400)); }
-        let own = |r: &str| r.split('/').next() == Some(id);
-        let taken = ask(&["list", "--app", "--columns=ref,runtime"]).out.lines().filter_map(|l| l.split_once('\t')).any(|l| !own(l.0) && l.1.split('/').next() == Some(&t.base) && !before.iter().any(|b| b == l.1.trim()));
-        let new: Vec<String> = refs(user).unwrap_or_default().into_iter().filter(|r| !before.contains(r) && (own(r) || !taken && parts.iter().any(|p| *r == format!("{}/{ARCH}/{}", p.id, p.branch)))).collect();
-        late = late.filter(|l| !new.iter().any(|r| r == l));
+        let new = |user| refs(user).map(|v| v.into_iter().filter(|r| !before.contains(r)).collect::<Vec<_>>());
+        let (Some(all), Some(here)) = (new(None), new(Some(user))) else { return };
+        let came = |r: &str| parts.iter().any(|p| r == p.full());
+        let own = |r: &str| r.split('/').next() == Some(id) || came(r) && r.strip_prefix(id).is_some_and(|n| n.starts_with('.'));
+        let ours = |r: &str| own(r) || came(r);
+        // Somebody else is installing something as well.
+        let alone = all.iter().all(|r| ours(r));
+        let new: Vec<&str> = here.iter().map(String::as_str).filter(|r| own(r) || alone && ours(r)).collect();
+        late = late.filter(|l| !new.contains(l));
         // Something may have been on its way still.
         if new.is_empty() { if n > 1 && late.is_none() { return; } continue; }
-        ask(&[&["uninstall", side(user), "-y", "--noninteractive"][..], &new.iter().map(String::as_str).collect::<Vec<_>>()].concat());
+        if !ask(&[&["uninstall", side(user), "-y", "--noninteractive"][..], &new].concat()).fine && n > 2 { return; }
     }
+}
+/// Whether there's somebody to ask for the password. There can be only one of them, so it's enough to offer to be the one for a moment.
+fn is_asked() -> bool {
+    if let Some(d) = stand() { return d.join("agent").exists(); }
+    let bus = |a: &[&str]| Command::new("/usr/bin/busctl").arg("--system").args(a).stdin(Stdio::null()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let Some(id) = bus(&["get-property", "org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session", "Id"]) else { return true };
+    let Some(id) = id.trim().strip_prefix("s \"").and_then(|i| i.strip_suffix('"')) else { return true };
+    bus(&["call", "org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority", "RegisterAuthenticationAgent", "(sa{sv})ss", "unix-session", "1", "session-id", "s", id, "C", "/simi"]).is_none()
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    /// As it stands in Flathub's own files in December 2026.
+    const GPG: &str = include_str!("flathub.key");
 
-    /// One of theirs, but for its key, which is long.
     fn file(change: &[(&str, &str)]) -> String {
-        let key = KEY.trim();
+        let key = GPG.trim();
         let mut s = format!("[Flatpak Ref]\nName=org.example.App\nBranch=stable\nTitle=org.example.App from flathub\nIsRuntime=false\nUrl=https://dl.flathub.org/repo/\nSuggestRemoteName=flathub\nGPGKey={key}\nRuntimeRepo=https://dl.flathub.org/repo/flathub.flatpakrepo\n");
         for (a, b) in change { assert!(s.contains(a), "{a}"); s = s.replacen(a, b, 1); }
         s
@@ -332,6 +424,18 @@ pub mod tests {
         assert_eq!(id(&[("[Flatpak Ref]\n", "[Flatpak Ref]\n[Other]\n")]), None);
     }
     #[test]
+    fn whose_key_it_is() {
+        let key = plain(GPG).unwrap();
+        assert!(is_key(&key));
+        // The first one in there is the key itself, 525 bytes of it. What's signed of it is something else once it lasts longer.
+        let own = 3 + 525;
+        assert!(is_key(&key[..own]) && is_key(&[&key[..own], &[0x89, 0, 2, 4, 0x13]].concat()) && is_key(&[&key[..own], &[0xc2, 2, 4, 0x13], &[0xb0, 1, 9]].concat()));
+        let mut other = key[..own].to_vec();
+        other[100] ^= 1;
+        for no in [&[][..], &other, &[&key[..], &other[..]].concat(), &[&other[..], &key[..]].concat(), &key[..own - 1], &key[own..], &key[..key.len() - 1], &[&key[..], &[0xa3, 1, 1]].concat(), &[&key[..], &[0xff]].concat(), b"KBXf", b"-----BEGIN PGP PUBLIC KEY BLOCK-----"] { assert!(!is_key(no), "{:?}", &no[..no.len().min(9)]); }
+        assert_eq!((plain("aGk="), plain("aG\nk"), plain("a*")), (Some(b"hi".to_vec()), Some(b"hi".to_vec()), None));
+    }
+    #[test]
     fn what_a_file_is() {
         let of = |b: &[u8]| { let mut f = tempfile::tempfile().unwrap(); std::io::Write::write_all(&mut f, b).unwrap(); read(&f) };
         assert!(of(file(&[]).as_bytes()).is_some_and(|r| r.is_some()) && of(format!("\u{feff}\n{}", file(&[])).as_bytes()).is_some_and(|r| r.is_some()));
@@ -340,20 +444,112 @@ pub mod tests {
         assert_eq!(of((file(&[]) + &"#".repeat(1 << 16)).as_bytes()), Some(None));
     }
     #[test]
+    fn in_which_language() {
+        assert_eq!((Meta::languages("zh_CN"), Meta::languages("de_DE"), Meta::languages("pt_BR"), Meta::languages("C")), (vec!["zh-Hans-CN".into(), "zh-Hans".into()], vec!["de".into()], vec!["pt-BR".into()], vec!["en".into()]));
+        let m = |n: &str, a: &str| Meta { name: n.into(), about: a.into(), ..Default::default() };
+        for (a, b) in [(m("Calculator", "It counts — a lot"), m("计算器", "计算")), (m("计算器", "计算"), m("Calculator", "It counts")), (m("Calculator", "计算"), m("计算器", "It counts"))] { let o = a.or(b); assert_eq!((o.name.as_str(), o.about.as_str()), ("计算器", "计算")); }
+    }
+    #[test]
     fn names() {
         for s in ["org.gnome.Calculator", "com.github.IsmaelMartinez.teams_for_linux", "a.b.c-d", "_a.b_.C1"] { assert!(is_id(s), "{s}"); }
         for s in ["", "a.b", "a..b.c", ".a.b.c", "a.b.c.", "-a.b.c", "a-b.c.d", "a.1b.c", "a.b.c d", "a.b.c/d", "a.b.ü", "a.b.c\n", &format!("a.b.{}", "c".repeat(260))] { assert!(!is_id(s), "{s}"); }
     }
+    /// Another flatpak, which has these files.
+    fn stand_in(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for p in ["user/repo", "system/repo"] { fs::create_dir_all(d.path().join(p)).unwrap(); }
+        for p in ["user/refs", "system/refs"] { fs::write(d.path().join(p), "").unwrap(); }
+        for (n, t) in files { fs::write(d.path().join(n), t).unwrap(); }
+        std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/flatpak.sh"), d.path().join("flatpak")).unwrap();
+        STAND.set(Some(d.path().into()));
+        d
+    }
+    const SAFE: &str = "gpg-verify=true\ngpg-verify-summary=true\n";
+    /// A remote of all users.
+    fn remote(name: &str, url: &str, more: &str) -> String { format!("[remote \"{name}\"]\nurl={url}\n{more}\n") }
     #[test]
     fn where_flathub_is() {
-        let on = |s: &str| remotes(s).map(|r| (r.name, r.user));
-        assert_eq!(on("flathub\thttps://dl.flathub.org/repo/\tsystem\n"), Some(("flathub".into(), false)));
-        assert_eq!(on("fh\thttps://dl.flathub.org/repo\tuser\nx\thttps://dl.flathub.org/repo/\tsystem,filtered\n"), Some(("x".into(), false)));
-        for s in ["", "flathub\n", "flathub\thttps://example.org/repo/\tsystem", "flathub\thttps://dl.flathub.org/beta-repo/\tsystem", "flathub\thttps://dl.flathub.org/repo/\tsystem,disabled", "flathub\thttps://dl.flathub.org/repo/\tuser,no-gpg-verify", "-y\thttps://dl.flathub.org/repo/\tuser", "error: Unknown column"] { assert_eq!(on(s), None, "{s}"); }
+        let d = stand_in(&[]);
+        let key = plain(GPG).unwrap();
+        let on = |set: &str, says: &str| { fs::write(d.path().join("system/repo/config"), format!("[core]\nurl=x\n{set}")).unwrap(); fs::write(d.path().join("remotes"), says).unwrap(); flathub().into_iter().map(|r| (r.name.clone(), r.shown())).collect::<Vec<_>>() };
+        for n in ["flathub", "x", "beta"] { fs::write(d.path().join(format!("system/repo/{n}.trustedkeys.gpg")), &key).unwrap(); }
+        let one = |n: &str, s: &str| vec![(n.to_owned(), s.to_owned())];
+        let (own, copy) = ("https://dl.flathub.org/repo/", "https://mirror.example.org/flathub");
+        assert_eq!(on(&remote("flathub", own, SAFE), "flathub\tsystem\n"), one("flathub", "Flathub"));
+        assert_eq!(on(&remote("x", copy, SAFE), "x\tsystem,filtered\n"), one("x", "Flathub • mirror.example.org"));
+        // Its own comes before the others, however they're called.
+        assert_eq!(on(&[remote("flathub", copy, SAFE), remote("x", own, SAFE)].concat(), "flathub\tsystem\nx\tsystem\n"), [one("x", "Flathub"), one("flathub", "Flathub • mirror.example.org")].concat());
+        for (url, more) in [(own, ""), (own, "gpg-verify=true"), (own, "gpg-verify-summary=true"), (copy, "gpg-verify=true"), (copy, "gpg-verify=true\ngpg-verify-summary=true\ngpg-verify=false"), (copy, "gpg-verify=true\ngpg-verify-summary=true\ngpgkeypath=/x"), ("file:///x", SAFE), ("metalink=https://a.org/x", SAFE), ("", SAFE)] { assert_eq!(on(&remote("flathub", url, more), "flathub\tsystem\n"), [], "{url} {more}"); }
+        for says in ["", "flathub", "flathub\tsystem,disabled", "flathub\tuser", "flathub\tother", "-y\tsystem", "error: Unknown column"] { assert_eq!(on(&[remote("flathub", own, SAFE), remote("-y", own, SAFE)].concat(), says), [], "{says}"); }
+        // Somebody else's key, one more than Flathub's, or none.
+        let set = remote("flathub", copy, SAFE);
+        for k in [vec![], key[1..].to_vec(), [&key[..], &key[..500]].concat()] { fs::write(d.path().join("system/repo/flathub.trustedkeys.gpg"), k).unwrap(); assert_eq!(on(&set, "flathub\tsystem\n"), []); }
+        fs::remove_file(d.path().join("system/repo/flathub.trustedkeys.gpg")).unwrap();
+        assert_eq!(on(&set, "flathub\tsystem\n"), []);
+    }
+    /// What's only for trying has the same key.
+    #[test]
+    fn from_which_of_them() {
+        let ls = format!("app/org.example.App/{ARCH}/stable\torg.freedesktop.Platform/{ARCH}/26.08\t23.4 MB\t60 MB\n");
+        let other = ls.replace("example.App", "example.Other");
+        let of = |at: Option<&str>, name: &str| Remote { name: name.into(), user: true, at: at.map(Into::into) };
+        let r = Ref { id: "org.example.App".into(), branch: "stable".into() };
+        let ask = |files: &[(&str, &str)]| { let _d = stand_in(&[files, &[("plan", PLAN)]].concat()); first(&r, vec![of(None, "own"), of(Some("a.org"), "copy")]).map(|t| t.remote.name) };
+        let (stable, beta) = ("  Collection: org.flathub.Stable\n", "  Collection: org.flathub.Beta\n");
+        assert_eq!(ask(&[("ls.own", &ls), ("ls.copy", &ls)]), Ok("own".into()));
+        assert_eq!(ask(&[("ls.own", &other), ("ls.copy", &ls), ("info.copy", stable)]), Ok("copy".into()));
+        assert_eq!(ask(&[("ls.copy", &ls), ("info.copy", stable)]), Ok("copy".into()));
+        for i in [beta, "", "  Collection: org.flathub.StableNot\n"] { assert_eq!(ask(&[("ls.own", &other), ("ls.copy", &ls), ("info.copy", i)]), Err(No::Gone)); }
+        // One that doesn't answer may have it.
+        assert_eq!((ask(&[("ls.copy", &other)]), ask(&[("ls.own", &other), ("ls.copy", &other)]), ask(&[("ls.own", &other)])), (Err(No::Offline), Err(No::Gone), Err(No::Offline)));
+        for (says, no) in [("Info: app org.example.App branch stable is end-of-life, with reason:\n   Gone.\n", No::Old), ("Info: app org.example.App branch stable is end-of-life, in favor of org.example.New branch stable\n", No::Renamed)] { let _d = stand_in(&[("ls.own", &ls), ("plan", &format!("{says}{PLAN}"))]); assert_eq!(first(&r, vec![of(None, "own")]).map(|t| t.remote.name), Err(no)); }
+    }
+    /// How it ends, and what's installed then.
+    #[test]
+    fn what_stays_if_it_fails() {
+        let base = format!("org.freedesktop.Platform/{ARCH}/26.08");
+        let (gl, app, own) = (base.replace("Platform", "Platform.GL.default"), format!("org.example.App/{ARCH}/stable"), format!("org.example.App.Locale/{ARCH}/stable"));
+        let other = format!("org.example.Other/{ARCH}/stable");
+        let run = |does: &str, had: &str, more: &[(&str, &str)], stops: bool| {
+            let d = stand_in(&[&[("does", does), ("user/refs", had)][..], more].concat());
+            let (stop, seen) = (Stop::default(), std::sync::Mutex::new(false));
+            let r = install(&take(), "org.example.App", &stop, &|l, _| if stops && l.contains("GL.default") { stop.stop(); }, &|n| if matches!(n, News::Now(Doing::Clean, ..)) { *seen.lock().unwrap() = true; });
+            let mut left: Vec<String> = fs::read_to_string(d.path().join("user/refs")).unwrap().lines().map(str::to_owned).collect();
+            left.sort();
+            (r, left, seen.into_inner().unwrap())
+        };
+        let comes = |r: &str, n: usize| format!("grep -qxF '{r}' user/refs || echo '{r}' >> user/refs; echo 'Installing {n}/6…'; ");
+        let none: Vec<String> = vec![];
+        // In the middle of it, which takes a while.
+        let slow = format!("{}exec sleep 20", comes(&gl, 1));
+        let t = Instant::now();
+        assert_eq!(run(&slow, "", &[], true), (Err(None), none.clone(), true));
+        assert!(t.elapsed() < Duration::from_secs(10));
+        // What was there before stays, and so does what something that has come meanwhile may need.
+        assert_eq!(run(&slow, &format!("{gl}\n"), &[], true).1, [gl.clone()]);
+        assert_eq!(run(&format!("echo '{other}' >> user/refs; {slow}"), "", &[], true).1, [other.clone(), gl.clone()]);
+        assert_eq!(run(&format!("echo '{other}' >> system/refs; {}{}exec sleep 20", comes(&app, 6), comes(&gl, 1)), "", &[], true).1, [gl.clone()]);
+        // It's something else that brought this one, as it didn't get there.
+        assert_eq!(run(&format!("echo '{base}' >> user/refs; {slow}"), "", &[], true).1, [gl.clone(), base.clone()]);
+        // It asks for each part again, and nobody gives the password, or nobody can.
+        let refused = "echo 'Warning: Flatpak system operation GetRevokefsFd not allowed for user' >&2; exec sleep 20";
+        let t = Instant::now();
+        assert_eq!(run(refused, "", &[("agent", "")], false), (Err(None), none.clone(), true));
+        assert_eq!(run(refused, "", &[], false), (Err(Some(Why::NoAgent)), none.clone(), true));
+        assert!(t.elapsed() < Duration::from_secs(20));
+        for (says, why) in [("Could not resolve hostname", Why::Pacman(Trouble::Offline)), ("min-free-space-size 500MB would be exceeded", Why::Pacman(Trouble::Space)), ("something", Why::Flat)] {
+            let plan: String = [&gl, &base, &own, &app].iter().enumerate().map(|(i, r)| { let v: Vec<&str> = r.split('/').collect(); format!(" {}.\t   \t{}\t{}\ti\tflathub\t< 1 MB\n", i + 1, v[0], v[2]) }).collect();
+            let fails = format!("cat plan; {}{}{}echo 'error: {says}' >&2; exit 1", comes(&gl, 1), comes(&base, 2), comes(&own, 3));
+            assert_eq!(run(&fails, &format!("{base}\n"), &[("plan", &plan)], false), (Err(Some(why)), vec![base.clone()], true), "{says}");
+        }
+        // Nothing goes if all is well.
+        let fine = format!("{}{}mkdir -p user/app/org.example.App/current/active", comes(&gl, 1), comes(&app, 6));
+        assert_eq!(run(&fine, "", &[], false), (Ok("1".into()), vec![app.clone(), gl.clone()], false));
+        STAND.set(None);
     }
     /// As flatpak 1.18 says it.
     const PLAN: &str = " 1.\t   \torg.freedesktop.Platform.GL.default\t26.08\ti\tflathub\t< 150.5\u{a0}MB\n 2.\t   \torg.freedesktop.Platform.GL.default\t26.08-extra\ti\tflathub\t< 150.6\u{a0}MB\n 3.\t   \torg.freedesktop.Platform.Locale\t26.08\ti\tflathub\t< 385.7\u{a0}MB (partial)\n 4.\t   \torg.freedesktop.Platform.VAAPI.nvidia\t26.08\ti\tflathub\t< 77.6\u{a0}kB\n 5.\t   \torg.freedesktop.Platform\t26.08\ti\tflathub\t< 282.8\u{a0}MB\n 6.\t   \torg.example.App\tstable\ti\tflathub\t< 23.4\u{a0}MB\n";
-    pub fn take() -> Take { Take { remote: Remote { name: "flathub".into(), user: true }, what: "app/org.example.App/x86_64/stable".into(), base: "org.freedesktop.Platform".into(), parts: PLAN.lines().filter_map(part).map(|p| Part { size: p.load * 3, ..p }).collect() } }
+    pub fn take() -> Take { Take { remote: Remote { name: "flathub".into(), user: true, at: None }, what: "app/org.example.App/x86_64/stable".into(), base: "org.freedesktop.Platform".into(), parts: PLAN.lines().filter_map(part).map(|p| Part { size: p.load * 3, ..p }).collect() } }
     #[test]
     fn what_comes() {
         let t = take();

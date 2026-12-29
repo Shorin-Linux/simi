@@ -51,7 +51,7 @@ fn facts(s: &App) -> Vec<Fact> {
         let of = |f: fn(&crate::flat::Take) -> u64| s.flat.as_ref().and_then(|o| o.flat.as_ref()).map_or(String::new(), |t| human_size(f(t)));
         add("占用空间", of(crate::flat::Take::size), false, None);
         add("下载", of(crate::flat::Take::load), false, None);
-        add("来源", "Flathub".into(), false, None);
+        add("来源", s.flat.as_ref().map_or("Flathub".into(), |o| o.from.clone()), false, None);
         return v;
     }
     if f.size > 0 { add("占用空间", human_size(f.size), false, None); }
@@ -353,7 +353,7 @@ pub mod tests {
                 s.moving = Some(dot.clone());
                 let flat = name.starts_with("from Flathub");
                 s.facts.as_mut().unwrap().kind = if flat { Kind::Flat } else { Kind::Arch };
-                s.flat = (name == "from Flathub").then(|| if let Page::Match(mut o) = pages().into_iter().find(|p| p.0 == "match").unwrap().1 { o.flat = Some(crate::flat::tests::take()); o } else { unreachable!() });
+                s.flat = (name == "from Flathub").then(|| if let Page::Match(mut o) = pages().into_iter().find(|p| p.0 == "match").unwrap().1 { (o.flat, o.from) = (Some(crate::flat::tests::take()), "Flathub • mirrors.with-a-long-name.example.edu.cn".into()); o } else { unreachable!() });
                 assert_eq!(size(&s), (500.0 * k, 340.0 * k), "{name}");
                 p.begin(900.0, 900.0);
                 s.measured = measure(&s, &mut p, scale);

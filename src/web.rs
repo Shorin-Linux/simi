@@ -15,7 +15,10 @@ fn curl(safe: bool) -> Command {
 }
 /// A small file, in at most `seconds`.
 pub fn get(url: &str, most: usize, seconds: u32) -> Result<Vec<u8>, Miss> {
-    let o = curl(true).args(["-A", "simi", "--max-time", &seconds.to_string(), "--max-filesize", &most.to_string(), "-w", "%{stderr}%{http_code}", "--url", url]).stderr(Stdio::piped()).output().map_err(|_| Miss::Down)?;
+    let mut c = curl(true);
+    // It ends with the window.
+    bowu_core::process::die_with_us(&mut c);
+    let o = c.args(["-A", "simi", "--max-time", &seconds.to_string(), "--max-filesize", &most.to_string(), "-w", "%{stderr}%{http_code}", "--url", url]).stderr(Stdio::piped()).output().map_err(|_| Miss::Down)?;
     if o.status.success() && o.stdout.len() <= most { return Ok(o.stdout); }
     Err(missed(&String::from_utf8_lossy(&o.stderr)))
 }
