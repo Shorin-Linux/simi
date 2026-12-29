@@ -300,7 +300,7 @@ fn line(s: &Manager, p: &mut Painter, k: f32, l: &Tone, i: u32, low: bool, from:
     } else { t(name, l.ink).cut(Cut::End) };
     let tick = on.then(|| s.pics.sign(Sign::Tick, 12.0, 3.4));
     let mark = row().key(&*own).label("选择").size(20.0, ROW).center().on_press(Act::Mark(i)).child(widgets::check(None, 16.0, l.accent, l.full, l.on).radius(5.0));
-    let mark = if on { row().key(&*own).label("取消选择").size(20.0, ROW).center().on_press(Act::Mark(i)).child(row().size(16.0, 16.0).radius(5.0).center().fill(l.accent).child(picture(tick, 12.0, l.on))) } else { mark };
+    let mark = if on { row().key(&*own).label("取消选择").size(20.0, ROW).center().on_press(Act::Mark(i)).child(row().size(16.0, 16.0).radius(5.0).center().fill(l.accent).child(picture(tick, 12.0, l.on))) } else if s.has_box(i) { mark } else { el().size(20.0, ROW) };
     let e = row().key(&*key).label(name).pl(8.0).pr(12.0).gap(gap).center_y().radius(10.0).on_press(Act::Item(i))
         .child(mark)
         .child(small(s.stock.from(i), hue).cut(Cut::End).w(from))

@@ -121,7 +121,7 @@ impl Manager {
         let old = std::mem::replace(&mut self.stock, s);
         let again = |i: &u32| self.stock.again(&old, *i);
         self.at = self.at.as_ref().and_then(again);
-        self.chosen = self.chosen.iter().filter_map(again).collect();
+        self.chosen = self.chosen.iter().filter_map(again).filter(|i| self.has_box(*i)).collect();
         self.picked = self.picked.iter().filter_map(|(a, b)| Some((again(a)?, again(b)?))).collect();
         (self.blank, self.bare, self.stale) = (false, bare, true);
         self.pics.forget();
@@ -168,7 +168,9 @@ impl Manager {
     pub fn is_old(&self, i: u32) -> bool { self.stock.new_one(i).is_some() }
     /// Packages of the repositories are only updated all together.
     pub fn can_renew(&self, i: u32) -> bool { self.stock.new_one(i).is_some_and(|n| n.by != By::Repo) }
-    pub fn can_mark(&self, i: u32) -> bool { !self.task(i).is_some_and(Task::is_on) && match self.tab { Tab::Get(_) | Tab::Hot => self.stock.has(i).is_none() && self.danger(i).is_none(), Tab::Up => self.can_renew(i) && !self.is_unsafe(i), Tab::Has => true } }
+    /// Of what's newer, only what may be updated alone and without another thought can be ticked at all.
+    pub fn has_box(&self, i: u32) -> bool { self.tab != Tab::Up || self.can_renew(i) && !self.is_unsafe(i) }
+    pub fn can_mark(&self, i: u32) -> bool { !self.task(i).is_some_and(Task::is_on) && match self.tab { Tab::Get(_) | Tab::Hot => self.stock.has(i).is_none() && self.danger(i).is_none(), Tab::Up => self.has_box(i), Tab::Has => true } }
     /// There's something left that can be updated without another thought.
     pub fn can_renew_all(&self) -> bool { self.stock.updates().iter().any(|i| !self.is_unsafe(*i) && !self.task(*i).is_some_and(Task::is_on)) }
     pub fn source(&self, i: u32) -> &str { let f = self.stock.from(i); if self.stock.kind(i) == Kind::Repo { source(f) } else { f } }

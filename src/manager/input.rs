@@ -751,6 +751,18 @@ pub mod tests {
         s.renew(3);
         s.mark(3);
         assert!(s.jobs.is_empty() && !s.chosen.contains(&3));
+        // What can't be ticked has no box, but there's as much room for it.
+        let room = Room::of(1100.0, 680.0, &s);
+        let mut tree = view::view(&s, &mut Painter::new("sans-serif"), 1.0, (1100.0, 680.0), &room, None);
+        tree.layout(&mut Painter::new("sans-serif"), 1.0, [0.0, 0.0, 1100.0, 680.0]);
+        let of = |key: String| tree.find(&|e| e.key == key);
+        assert_eq!(s.items.iter().map(|i| of(format!("mark-{i}")).is_some()).collect::<Vec<_>>(), [false, false, true, false, true]);
+        assert!(s.items.iter().all(|i| { let row = of(format!("item-{i}")).unwrap(); row.kids[0].rect[2] == 20.0 && row.kids[1].rect[0] == of(format!("item-{}", s.items[2])).unwrap().kids[1].rect[0] }));
+        // One that was ticked before that was known isn't any more.
+        let mut n = up(0);
+        assert!(n.chosen.contains(&3));
+        n.take(Msg::News(News::Stock(Box::new(outdated(8)), true)));
+        assert_eq!(n.chosen, s.chosen);
         // It's no danger where it's only said what's installed.
         s.go(Tab::Has);
         assert_eq!(s.danger(3), None);
