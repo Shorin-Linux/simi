@@ -160,6 +160,7 @@ impl App {
             Msg::Picture(g) => if let Some(k) = self.asked.borrow().get(g.id as usize).cloned() { self.came += 1; if g.data.is_empty() { self.bad.insert(k.0.clone()); } self.shown.borrow_mut().insert(k, (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), /* It moves, and changes its size. */ apart: (self.stage.is_some() && !g.mask).then_some(Apart { row: g.w, solid: false }) }))); },
             Msg::Interface => {
                 let t = theme::load();
+                bowu_ui::design::set_motion(theme::motion());
                 if t == self.theme { return; }
                 if t.icon_theme != self.theme.icon_theme { self.icons = Icons::new(&t.icon_theme); self.shown.borrow_mut().clear(); }
                 (self.theme, self.measured) = (t, None);

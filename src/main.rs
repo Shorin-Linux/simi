@@ -90,6 +90,9 @@ fn main() {
     // The very first window has to be right too.
     if !bowu_core::theme::is_known() { bowu_core::theme::refresh_interface(); }
     let theme = bowu_core::theme::load();
+    bowu_ui::design::set_motion(bowu_core::theme::motion());
+    // These pages were agreed on with corners that are circles.
+    bowu_ui::design::set(bowu_ui::design::Design { smoothing: 0.0, ..Default::default() });
     let family = theme.font.clone();
     let running = app::Running::default();
     let (path, job) = (path.clone(), running.clone());
