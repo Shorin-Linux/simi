@@ -31,7 +31,7 @@ fn is_old(p: &Path, age: Duration) -> bool {
     // One from the future says nothing.
     p.metadata().and_then(|m| m.modified()).map_or(true, |t| SystemTime::now().duration_since(t).map_or(true, |a| a > age))
 }
-pub fn lists_are_old(cache: &Path, aur: Aur, age: Duration) -> bool { aur.lists().iter().any(|l| !cache.join(l).is_file()) || is_old(&cache.join(format!("{}.{CHECKED}", aur.key())), age) }
+pub fn lists_are_old(cache: &Path, aur: Aur, age: Duration) -> bool { aur.lists().iter().enumerate().any(|(n, l)| cache.join(l).metadata().map_or(true, |m| n == 0 && m.len() == 0)) || is_old(&cache.join(format!("{}.{CHECKED}", aur.key())), age) }
 
 /// Fetches the lists of the AUR again. True if something has changed.
 pub fn lists(cache: &Path, aur: Aur) -> Result<bool, Miss> {
@@ -54,8 +54,9 @@ fn official(cache: &Path) -> Result<bool, Miss> {
     let name = Aur::Official.lists()[0];
     let (part, tag, seen) = (Part::of(cache, name), Part::of(cache, "aur.tag"), cache.join("aur.tag"));
     // It says whether it's still the same, and then it isn't sent again.
-    web::list(&format!("{AUR}/packages-meta-v1.json.gz"), &part.0, MOST, LONG, cache.join(name).is_file().then_some(seen.as_path()), Some(&tag.0))?;
-    if part.0.metadata().map_or(0, |m| m.len()) == 0 { return if cache.join(name).is_file() { Ok(false) } else { Err(Miss::Server) }; }
+    let have = is_whole(&cache.join(name));
+    web::list(&format!("{AUR}/packages-meta-v1.json.gz"), &part.0, MOST, LONG, have.then_some(seen.as_path()), Some(&tag.0))?;
+    if part.0.metadata().map_or(0, |m| m.len()) == 0 { return if have { Ok(false) } else { Err(Miss::Server) }; }
     if !is_whole(&part.0) { return Err(Miss::Server); }
     part.done(cache, name)?;
     tag.done(cache, "aur.tag").ok();

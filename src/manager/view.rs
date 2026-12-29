@@ -416,7 +416,7 @@ fn dialog(s: &Manager, l: &Tone, d: Dialog, size: (f32, f32)) -> El {
 /// What the file is that somebody has chosen, and what there is to do with it.
 fn file(s: &Manager, l: &Tone, c: El) -> El {
     let Some(f) = &s.file else { return c };
-    let head = |p: El, title: &str| row().w_full().gap(14.0).center_y().child(row().size(56.0, 56.0).center().child(p)).child(col().grow(1.0).child(text(title, HEAD, l.ink).bold().line(21.6).cut(Cut::Wrap(4)).w_full()).child(small(&*f.name, l.mute).line(LINE).cut(Cut::Wrap(4)).w_full()));
+    let head = |p: El, title: &str| row().w_full().gap(14.0).center_y().child(row().size(56.0, 56.0).center().child(p)).child(col().grow(1.0).child(text(title, HEAD, l.ink).bold().line(21.6).cut(Cut::Wrap(4)).w_full()).children((!f.name.is_empty()).then(|| small(&*f.name, l.mute).line(LINE).cut(Cut::Wrap(4)).w_full())));
     let warn = |title: &str| head(picture(crate::warn::sign(s.pics.scale.get(), 45.0), 45.0, [255; 4]).h(45.0 * crate::warn::HIGH), title);
     let own = |flat: bool| head(s.stock.find(flat, &f.id).map_or_else(|| picture(Some(s.pics.sign(Sign::Cube, 44.8, 1.1)), 44.8, l.mute), |i| face(s, l, i, 56.0, 1.1)), &f.title);
     let (off, close) = (("close", "取消", Kindly::Plain, Act::Close), ("close", "关闭", Kindly::Plain, Act::Close));

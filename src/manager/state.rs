@@ -91,7 +91,12 @@ impl Manager {
             Msg::Popular(r) => { self.asking = false; if let Ok(v) = r { self.liked = v; self.warm(); } }
             Msg::Picture(g) => self.pics.take(g),
             Msg::Changed => self.ask(Ask::Look),
-            Msg::Chosen(r) => { self.choosing = false; match r { Ok(Some(p)) => self.dropped(p), Ok(None) => {} Err(e) => eprintln!("simi: {e}") } }
+            Msg::Chosen(r) => { self.choosing = false; match r { Ok(Some(p)) => self.dropped(p), Ok(None) => {} Err(e) => {
+                eprintln!("simi: {e}");
+                // Without a portal nobody can choose, though a file can still be dropped here.
+                self.dropped(PathBuf::new());
+                if let Some(f) = &mut self.file { f.page = file::Page::Bad("无法打开文件选择窗口".into()); }
+            } } }
             Msg::Interface => {
                 let t = theme::load();
                 bowu_ui::design::set_motion(theme::motion());

@@ -1,6 +1,6 @@
 //! 软件管理: finding, installing, removing and updating software.
 
-mod choose;
+pub mod choose;
 pub mod fetch;
 mod file;
 pub mod front;

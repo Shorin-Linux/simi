@@ -53,8 +53,11 @@ impl<F: Fn(News)> Worker<F> {
                 // It's told again once pacman is through with it.
                 if own::is_busy() { std::thread::sleep(BUSY); if own::is_busy() { return; } }
                 if own::stamp() != self.own { self.show(); }
+                // There may be newer versions of something as well.
+                self.gather();
             }
             Ask::Renew(age) => {
+                sweep(&self.cache);
                 // What's there on this machine comes first: the AUR may take a while.
                 self.gather();
                 // Without a network it stays as it is, and it's tried again with the next start.
@@ -77,6 +80,15 @@ impl<F: Fn(News)> Worker<F> {
         let from = From { cache: self.cache.clone(), ..From::here(self.aur) };
         if self.stamp == Some(from.stamp()) { return; }
         if gather(&self.cache, self.aur) { self.show(); }
+    }
+}
+
+/// Takes away what was only half done when its window was closed. The name says whose it was.
+fn sweep(cache: &Path) {
+    for e in std::fs::read_dir(cache).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let whose = name.to_str().and_then(|n| n.strip_suffix(".part")?.rsplit_once('.')?.1.parse::<u32>().ok());
+        if whose.is_some_and(|p| !Path::new("/proc").join(p.to_string()).exists()) { std::fs::remove_file(e.path()).ok(); }
     }
 }
 
@@ -108,6 +120,17 @@ pub fn show(what: &str) { bowu_core::apps::spawn(Command::new("gio").args(["open
 mod tests {
     use super::*;
 
+    #[test]
+    fn half_a_list_of_nobody_goes() {
+        let d = tempfile::tempdir().unwrap();
+        let own = format!("programs.{}.part", std::process::id());
+        // No process has a number as high.
+        for n in [&*own, "programs.4194305.part", "vaur.json.gz.4194305.part", "programs", "x.part", ".part"] { std::fs::write(d.path().join(n), "x").unwrap(); }
+        sweep(d.path());
+        let mut left: Vec<_> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [".part", "programs", &*own, "x.part"]);
+    }
     /// Damaged or cut short, it's as if there was none, and what's installed is there all the same.
     #[test]
     fn without_a_list_there_is_still_what_is_installed() {

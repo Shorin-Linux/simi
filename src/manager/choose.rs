@@ -1,6 +1,9 @@
 //! Has the desktop let somebody choose a package file. Which window that is in is up to the portal.
 
+use std::io::Write;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use bowu_core::bus::{Bus, Msg, Took};
 
@@ -12,7 +15,23 @@ const NAMES: [&str; 5] = ["*.deb", "*.rpm", "*.pkg.tar.*", "*.[aA]pp[iI]mage", "
 struct Asked { at: String, answer: Option<Option<String>> }
 
 /// The file, or None if nobody wants one after all. An error if there's no portal that could ask.
+///
+/// A process of its own asks for it: the portal wants to look at who asks, and nobody may look at this one.
 pub fn file() -> Result<Option<PathBuf>, String> {
+    let mut c = Command::new("/proc/self/exe");
+    bowu_core::process::die_with_us(&mut c);
+    let o = c.arg("--choose").stdin(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
+    if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).trim().into()); }
+    Ok(Some(o.stdout).filter(|p| !p.is_empty()).map(|p| std::ffi::OsString::from_vec(p).into()))
+}
+/// That process: what was chosen is written to its output, and nothing if nothing was.
+pub fn serve() {
+    match asked() {
+        Ok(p) => { std::io::stdout().write_all(p.unwrap_or_default().as_os_str().as_bytes()).ok(); }
+        Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+    }
+}
+fn asked() -> Result<Option<PathBuf>, String> {
     let mut bus = Bus::new(c"/", Asked { at: String::new(), answer: None }, took)?;
     let r = ask(&mut bus);
     bus.close();
