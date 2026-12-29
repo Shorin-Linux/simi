@@ -327,14 +327,16 @@ mod tests {
             println!("{n}: {}", match &a { Answer::Offer(o) => format!("{} {} {}{}", o.from, o.name, o.version, o.but.as_ref().map_or(String::new(), |b| format!("  但是 {b:?}"))), a => format!("{a:?}") });
         }
     }
-    /// Builds what isn't in a repository, for the rows with `SIMI_ROWS` in them, and installs nothing. What it takes to build has to be there: `SIMI_NEEDS` says what that is.
+    /// Builds what isn't in a repository, for the rows with `SIMI_ROWS` in them or for what `SIMI_NAMES` names as above, and installs nothing. What it takes to build has to be there: `SIMI_NEEDS` says what that is.
     #[test]
     #[ignore = "downloads and builds a lot"]
     fn builds() {
-        let only = std::env::var("SIMI_ROWS").expect("SIMI_ROWS");
+        let (only, by) = (std::env::var("SIMI_ROWS").unwrap_or_default(), std::env::var("SIMI_NAMES").unwrap_or_default());
         let locals = pacman::locals();
-        for r in table::all().into_iter().filter(|r| only.split(',').any(|o| r.title == o)) {
-            let Answer::Offer(o) = by_table(r.clone(), &locals) else { println!("坏 {}: 没有", r.title); continue };
+        let rows = table::all().into_iter().filter(|r| only.split(',').any(|o| r.title == o)).map(|r| (r.title.clone(), by_table(r, &locals)));
+        let names = by.split(',').filter_map(|p| p.split_once('=')).map(|(n, url)| (n.to_owned(), by_name(&alike(n), &makers(&Facts { kind: Kind::Deb, name: n.into(), url: url.into(), ..Default::default() }), &locals)));
+        for (title, a) in rows.chain(names) {
+            let Answer::Offer(o) = a else { println!("坏 {title}: 没有"); continue };
             // What it takes to do that, for a container that has nothing.
             if std::env::var_os("SIMI_NEEDS").is_some() { println!("要装 {}", o.plan.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(" ")); continue; }
             let mut done: Vec<aur::Room> = vec![];
@@ -346,11 +348,11 @@ mod tests {
                 match b {
                     Ok(b) => {
                         let load = *load.lock().unwrap();
-                        println!("好 {}: {} | 下载 {:.0} 秒，构建 {:.0} 秒", r.title, b.1.iter().map(|b| format!("{} {} {} MiB", b.name, b.version, b.file.metadata().map_or(0, |m| m.len() >> 20))).collect::<Vec<_>>().join("、"), load, t.elapsed().as_secs_f32() - load);
-                        if let Some(d) = std::env::var_os("SIMI_KEEP") { for b in &b.1 { std::fs::copy(&b.file, std::path::Path::new(&d).join(b.file.file_name().unwrap())).unwrap(); } }
+                        println!("好 {}: {} | 下载 {:.0} 秒，构建 {:.0} 秒", title, b.1.iter().map(|b| format!("{} {} {} MiB", b.name, b.version, b.size >> 20)).collect::<Vec<_>>().join("、"), load, t.elapsed().as_secs_f32() - load);
+                        if let Some(d) = std::env::var_os("SIMI_KEEP") { for b in &b.1 { std::io::copy(&mut &b.file, &mut std::fs::File::create(std::path::Path::new(&d).join(format!("{}-{}.pkg.tar.zst", b.name, b.version))).unwrap()).unwrap(); } }
                         done.push(b);
                     }
-                    Err(e) => { let l = log.into_inner().unwrap(); println!("坏 {}: {e:?}\n{}", r.title, l.lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")); break; }
+                    Err(e) => { let l = log.into_inner().unwrap(); println!("坏 {title}: {e:?}\n{}", l.lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")); break; }
                 }
             }
         }

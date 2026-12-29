@@ -1,6 +1,7 @@
 //! simi, 安装软件包: installs a package file somebody has downloaded, or what fits this system in its place.
 
 mod app;
+mod audit;
 mod aur;
 mod brush;
 mod check;
@@ -55,6 +56,7 @@ fn main() {
     let Some(a) = std::env::args_os().nth(1) else { eprintln!("用法：simi 文件"); std::process::exit(2) };
     match a.to_str() {
         Some("--read") => return read::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
+        Some("--list") => return read::serve_list(),
         Some("--pictures") => return pictures::serve(true),
         // One that can't even start programs, which only the rarest pictures take.
         Some("--icon") => { shut::shut_in(shut::Needs::Nothing); return pictures::serve(true) }

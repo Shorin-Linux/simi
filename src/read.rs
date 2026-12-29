@@ -6,13 +6,15 @@ use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt;
+use std::process::{Child, ChildStdout};
+#[cfg(not(test))]
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use crate::formats::{self, Entry, Facts, Kind, SMALL};
 use crate::image::{self, Fuse, Image};
 use crate::pictures::{Lib, Timed};
-use crate::unpack::{self, Archive, Broken};
+use crate::unpack::{self, Archive, Broken, Part, Sort};
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Said {
@@ -29,17 +31,91 @@ const FIRST: Duration = Duration::from_secs(20);
 const REST: Duration = Duration::from_secs(1800);
 const MOST: usize = 8 << 20;
 
+/// What a file has in it is only looked at by another process, which can do nothing else. It ends with this.
+struct Helper(Option<Child>, BufReader<Timed>);
+impl Helper {
+    fn new(args: &[&str], file: &File, first: Duration) -> Option<Self> { let (c, o) = start(args, file)?; let mut from = BufReader::new(Timed::new(o)); from.get_mut().start(first, None); Some(Helper(c, from)) }
+}
+impl Drop for Helper { fn drop(&mut self) { if let Some(c) = &mut self.0 { c.kill().ok(); c.wait().ok(); } } }
+#[cfg(not(test))]
+fn start(args: &[&str], file: &File) -> Option<(Option<Child>, ChildStdout)> { let mut c = Command::new("/proc/self/exe").args(args).stdin(file.try_clone().ok()?).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?; let o = c.stdout.take()?; Some((Some(c), o)) }
+/// The tests' own program can't be one, and what's installed here is no business of theirs.
+#[cfg(test)]
+fn start(args: &[&str], file: &File) -> Option<(Option<Child>, ChildStdout)> {
+    let (from, to) = std::io::pipe().ok()?;
+    let (f, name) = (file.try_clone().ok()?, args.get(1).map(|n| (*n).to_owned()));
+    std::thread::spawn(move || { let mut out = Out(Box::new(to)); match name { Some(n) => out.whole(&f, &n), None => out.list(&f) } });
+    Some((None, std::os::fd::OwnedFd::from(from).into()))
+}
+
+/// All that's in a package or whatever else somebody has packed.
+#[derive(Default, PartialEq, Debug)]
+pub struct List { /** Of the file itself. */ pub sum: String, /** For one of pacman's. */ pub name: String, pub version: String, pub parts: Vec<Part> }
+/// Lists `file` in a helper. Without parts if it isn't an archive. None if some of it is missing, or it was stopped.
+pub fn list(file: &File, stopped: &dyn Fn() -> bool) -> Option<List> {
+    let mut h = Helper::new(&["--list"], file, REST)?;
+    let (mut l, mut whole) = (List::default(), false);
+    while let Some((tag, b)) = piece(&mut h.1).filter(|_| !stopped()) {
+        match tag {
+            b'h' => l.sum = String::from_utf8(b).ok()?, b'n' => l.name = String::from_utf8(b).ok()?, b'v' => l.version = String::from_utf8(b).ok()?,
+            b'f' => l.parts.push(unpacked(&b)?), b'=' => { whole = true; break; }
+            _ => break,
+        }
+    }
+    drop(h);
+    if !whole { return None; }
+    // A second name for one that came before.
+    let sums: std::collections::HashMap<String, (String, Vec<u8>)> = l.parts.iter().filter(|p| p.kind == Sort::File && p.to.is_empty()).map(|p| (p.path.clone(), (p.sum.clone(), p.text.clone()))).collect();
+    for p in l.parts.iter_mut().filter(|p| p.kind == Sort::File && !p.to.is_empty()) { (p.sum, p.text) = sums.get(&p.to)?.clone(); }
+    Some(l)
+}
+/// How much is kept of a file, for those that start a program or stand in a menu.
+const SHORT: usize = 1 << 16;
+fn packed(p: &Part) -> Vec<u8> { [format!("{} {} {:o} {} {}\0{}\0{}\0", match p.kind { Sort::File => 'f', Sort::Folder => 'd', Sort::Link => 'l', Sort::Odd => 'x' }, u8::from(p.root), p.mode, u8::from(p.more), p.sum, p.path, p.to).as_bytes(), &p.text].concat() }
+fn unpacked(b: &[u8]) -> Option<Part> {
+    let mut s = b.splitn(4, |c| *c == 0);
+    let mut text = || s.next().and_then(|t| String::from_utf8(t.to_vec()).ok());
+    let (head, path, to) = (text()?, text()?, text()?);
+    let h: Vec<&str> = head.split(' ').collect();
+    let [kind, root, mode, more, sum] = h[..] else { return None };
+    Some(Part { path, to, kind: match kind { "f" => Sort::File, "d" => Sort::Folder, "l" => Sort::Link, _ => Sort::Odd }, root: root == "1", mode: u32::from_str_radix(mode, 8).ok()?, more: more == "1", sum: sum.into(), text: s.next()?.to_vec() })
+}
+/// The helper's side of it.
+pub fn serve_list() {
+    crate::pictures::confine();
+    crate::shut::shut_in(crate::shut::Needs::Nothing);
+    if let Some(f) = given() { Out(Box::new(std::io::stdout())).list(&f); }
+}
+fn given() -> Option<File> { std::io::stdin().as_fd().try_clone_to_owned().ok().map(File::from) }
+fn tell_all(file: &File, mut say: impl FnMut(u8, &[u8])) -> Option<()> {
+    let len = file.metadata().ok()?.len();
+    let lib = unpack::lib()?;
+    say(b'h', unpack::sum(&lib, file)?.as_bytes());
+    let mut head = [0u8; 8];
+    let n = file.read_at(&mut head, 0).ok()?;
+    if n < 8 || image::is_program(&head) { return Some(()); }
+    // What a deb and an rpm install, and otherwise everything.
+    let (at, end) = if head == *b"!<arch>\n" { let v = formats::ar(file, len)?; let (_, at, end) = v.iter().find(|p| p.0.split_once(".tar").is_some_and(|(n, _)| n == "data"))?; (*at, *end) } else if head[..4] == [0xed, 0xab, 0xee, 0xdb] { (formats::rpm(file, len)?.2, len) } else { (0, len) };
+    let Some(mut a) = Archive::open(&lib, file, at, end) else { return Some(()) };
+    let mut any = false;
+    loop {
+        // Not an archive at all, or one that ends too early.
+        let (path, _) = match a.next() { Ok(Some(e)) => e, Ok(None) => return Some(()), Err(_) => return (!any).then_some(()) };
+        any = true;
+        let p = a.part(path, SHORT).ok()?;
+        if p.path == ".PKGINFO" && let Some(f) = formats::pkginfo(&p.text) { say(b'n', f.name.as_bytes()); say(b'v', f.version.as_bytes()); }
+        say(b'f', &packed(&p));
+    }
+}
+
 /// Reads `file` in a helper, and says what it found as it comes. To be called on a thread of its own.
 pub fn read(file: &File, name: &str, mut say: impl FnMut(Said)) {
-    let Ok(f) = file.try_clone() else { return say(Said::Broken) };
-    let Ok(mut c) = Command::new(if cfg!(test) { "/usr/bin/simi" } else { "/proc/self/exe" }).args(["--read", name]).stdin(f).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return say(Said::Broken) };
-    let mut from = BufReader::new(Timed::new(c.stdout.take().unwrap()));
-    from.get_mut().start(FIRST, None);
+    let Some(mut h) = Helper::new(&["--read", name], file, FIRST) else { return say(Said::Broken) };
     let (mut facts, mut image, mut ended) = (Facts::default(), Image::default(), false);
-    while let Some((tag, b)) = piece(&mut from) {
+    while let Some((tag, b)) = piece(&mut h.1) {
         let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
         match tag {
-            b'.' => { from.get_mut().start(REST, None); say(Said::Facts(Box::new(std::mem::take(&mut facts)))); }
+            b'.' => { h.1.get_mut().start(REST, None); say(Said::Facts(Box::new(std::mem::take(&mut facts)))); }
             b'E' => image.entry = text(b), b'S' => image.stem = text(b), b'V' => image.version = text(b), b'X' => image.foreign = true,
             b'F' => image.fuse = if b == b"2" { Fuse::Two } else { Fuse::Three },
             b'@' => say(Said::Image(Box::new(std::mem::take(&mut image)))),
@@ -50,8 +126,6 @@ pub fn read(file: &File, name: &str, mut say: impl FnMut(Said)) {
         }
     }
     if !ended { say(Said::Broken); }
-    c.kill().ok();
-    c.wait().ok();
 }
 fn piece(r: &mut impl Read) -> Option<(u8, Vec<u8>)> {
     let mut h = [0u8; 5];
@@ -71,12 +145,17 @@ fn put(f: &mut Facts, tag: u8, v: String) {
     }
 }
 
-struct Out(std::io::Stdout);
+struct Out(Box<dyn Write>);
 impl Out {
+    fn whole(&mut self, f: &File, name: &str) { match tell(f, name, self) { Ok(Some(more)) => self.put(b'=', more.as_bytes()), Ok(None) => self.put(b'-', b""), Err(Broken) => self.put(b'!', b"") } }
+    fn list(&mut self, f: &File) { let r = tell_all(f, |t, b| self.put(t, b)); self.put(if r.is_some() { b'=' } else { b'!' }, b""); }
     fn put(&mut self, tag: u8, b: &[u8]) {
         let r = self.0.write_all(&[&[tag][..], &(b.len() as u32).to_le_bytes(), b].concat()).and_then(|()| self.0.flush());
         // Nobody listens any more.
+        #[cfg(not(test))]
         if r.is_err() { std::process::exit(0); }
+        #[cfg(test)]
+        if r.is_err() { std::panic::resume_unwind(Box::new(())); }
     }
     fn facts(&mut self, f: &Facts) {
         let kind = match f.kind { Kind::Arch => "arch", Kind::Deb => "deb", Kind::Rpm => "rpm" };
@@ -99,36 +178,34 @@ pub fn serve(name: &str) {
     // SAFETY: only tells the kernel.
     unsafe { libc::setrlimit(libc::RLIMIT_CPU, &most); }
     crate::shut::shut_in(crate::shut::Needs::Nothing);
-    let mut out = Out(std::io::stdout());
-    match tell(name, &mut out) { Ok(Some(more)) => out.put(b'=', more.as_bytes()), Ok(None) => out.put(b'-', b""), Err(Broken) => out.put(b'!', b"") }
+    if let Some(f) = given() { Out(Box::new(std::io::stdout())).whole(&f, name); }
 }
 
 /// The scripts it has besides its own, or None if it isn't a package.
-fn tell(name: &str, out: &mut Out) -> Result<Option<String>, Broken> {
-    let file = File::from(std::io::stdin().as_fd().try_clone_to_owned().map_err(|_| Broken)?);
+fn tell(file: &File, name: &str, out: &mut Out) -> Result<Option<String>, Broken> {
     let len = file.metadata().map_err(|_| Broken)?.len();
     let mut head = [0u8; 8];
     let n = file.read_at(&mut head, 0).map_err(|_| Broken)?;
     if n == 0 { return Err(Broken); }
     let lib = unpack::lib().ok_or(Broken)?;
-    if image::is_program(&head) { return Ok(image::tell(&file, name, &lib, |s| match s { Ok(i) => out.image(i), Err(b) => out.put(b'I', b) })?.then(String::new)); }
+    if image::is_program(&head) { return Ok(image::tell(file, name, &lib, |s| match s { Ok(i) => out.image(i), Err(b) => out.put(b'I', b) })?.then(String::new)); }
     if head == *b"!<arch>\n" {
-        let Some(parts) = formats::ar(&file, len) else { return Ok(None) };
+        let Some(parts) = formats::ar(file, len) else { return Ok(None) };
         let of = |what: &str| parts.iter().find(|p| p.0.split_once(".tar").is_some_and(|(n, _)| n == what));
         let (_, at, end) = of("control").ok_or(Broken)?;
-        let facts = about(&mut Archive::open(&lib, &file, *at, *end).ok_or(Broken)?)?;
+        let facts = about(&mut Archive::open(&lib, file, *at, *end).ok_or(Broken)?)?;
         out.facts(&facts);
-        if let Some((_, at, end)) = of("data") { face(&lib, &file, (*at, *end), &facts.name, out); }
+        if let Some((_, at, end)) = of("data") { face(&lib, file, (*at, *end), &facts.name, out); }
         return Ok(Some(String::new()));
     }
     if head[..4] == [0xed, 0xab, 0xee, 0xdb] {
-        let (mut facts, scripts, at) = formats::rpm(&file, len).ok_or(Broken)?;
+        let (mut facts, scripts, at) = formats::rpm(file, len).ok_or(Broken)?;
         facts.marks = marked(&facts.name, &scripts);
         out.facts(&facts);
-        face(&lib, &file, (at, len), &facts.name, out);
+        face(&lib, file, (at, len), &facts.name, out);
         return Ok(Some(String::new()));
     }
-    let mut a = Archive::open(&lib, &file, 0, len).ok_or(Broken)?;
+    let mut a = Archive::open(&lib, file, 0, len).ok_or(Broken)?;
     // Its own files come first.
     let (mut facts, mut script, mut made, mut n) = (None, String::new(), false, 0);
     loop {
@@ -146,7 +223,7 @@ fn tell(name: &str, out: &mut Out) -> Result<Option<String>, Broken> {
     out.facts(&facts);
     drop(a);
     // Once more from the start, to its end: pacman wouldn't notice that some of it is missing until it's half installed.
-    let mut a = Archive::open(&lib, &file, 0, len).ok_or(Broken)?;
+    let mut a = Archive::open(&lib, file, 0, len).ok_or(Broken)?;
     let (mut f, mut hooks) = (Face::new(), String::new());
     while let Some((path, size)) = a.next()? {
         if path.starts_with("usr/share/libalpm/hooks/") && path.ends_with(".hook") && hooks.len() < SMALL {
@@ -154,7 +231,7 @@ fn tell(name: &str, out: &mut Out) -> Result<Option<String>, Broken> {
         } else { f.look(&path, size, &mut a, &facts.name, out)?; }
     }
     drop(a);
-    f.end(&lib, &file, (0, len), &facts.name, out);
+    f.end(&lib, file, (0, len), &facts.name, out);
     Ok(Some(hooks))
 }
 
@@ -228,5 +305,43 @@ impl Face {
             while let Ok(Some((path, size))) = a.next() { if !path.ends_with(".desktop") && self.look(&path, size, &mut a, name, out).is_err() || self.enough() { break; } }
         }
         if let Some(i) = self.icon(&e) { out.put(b'I', &i.2); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    /// Everything there is to know of what's in one, by whatever name.
+    #[test]
+    fn lists_archives() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = tempfile::tempdir().unwrap();
+        let p = |n: &str| d.path().join(n);
+        let large: String = (0..40_000u64).map(|n| format!("{:x}", n.wrapping_mul(0x9e37_79b9_7f4a_7c15))).collect();
+        std::fs::create_dir_all(p("t/usr/bin")).unwrap();
+        for (n, t, m) in [(".PKGINFO", "pkgname = a\npkgver = 1-1\narch = any\n", 0o644), ("usr/bin/a", "abc", 0o4755), ("usr/bin/z z", large.as_str(), 0o644)] { std::fs::write(p("t").join(n), t).unwrap(); std::fs::set_permissions(p("t").join(n), std::fs::Permissions::from_mode(m)).unwrap(); }
+        std::fs::hard_link(p("t/usr/bin/a"), p("t/usr/bin/b")).unwrap();
+        symlink("a", p("t/usr/bin/c")).unwrap();
+        assert!(Command::new("setfattr").args(["-n", "user.x", "-v", "1"]).arg(p("t/usr/bin/z z")).status().is_ok_and(|s| s.success()));
+        let of = |f: &std::path::Path| { let (mut l, mut s) = (vec![], String::new()); let r = tell_all(&File::open(f).unwrap(), |t, b| match t { b'f' => l.push(unpacked(b).unwrap()), b'h' => s = String::from_utf8(b.to_vec()).unwrap(), _ => {} }); (r.is_some(), s, l) };
+        for own in [true, false] {
+            let mut c = Command::new("bsdtar");
+            if own { c.args(["--uid", "0", "--gid", "0"]); }
+            assert!(c.args(["--zstd", "-cf"]).arg(p("a.pkg")).arg("-C").arg(p("t")).args([".PKGINFO", "usr"]).status().unwrap().success());
+            let (ok, sum, l) = of(&p("a.pkg"));
+            let get = |n: &str| l.iter().find(|p| p.path.trim_end_matches('/') == n).unwrap();
+            assert!(ok && sum.len() == 64 && l.len() == 7);
+            // What a second name has to say comes from the first, whichever that is.
+            let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            assert!([get("usr/bin/a"), get("usr/bin/b")].iter().any(|p| p.sum == abc && p.text == b"abc" && p.to.is_empty()) && [get("usr/bin/a"), get("usr/bin/b")].iter().any(|p| p.to.starts_with("usr/bin/") && p.kind == Sort::File));
+            assert_eq!((get("usr/bin/a").mode, get("usr/bin/a").root, get("usr/bin").kind, get("usr/bin/c").kind, get("usr/bin/c").to.as_str(), get("usr/bin/z z").more), (0o4755, own, Sort::Folder, Sort::Link, "a", false));
+        }
+        // One that ends too early, and what isn't an archive.
+        let b = std::fs::read(p("a.pkg")).unwrap();
+        std::fs::write(p("half"), &b[..b.len() / 2]).unwrap();
+        assert!(!of(&p("half")).0);
+        std::fs::write(p("text"), "just some text, and nothing that's packed").unwrap();
+        assert_eq!((of(&p("text")).0, of(&p("text")).2), (true, vec![]));
     }
 }

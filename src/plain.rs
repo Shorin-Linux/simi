@@ -52,6 +52,12 @@ pub fn changes(files: &[(String, Vec<u8>)]) -> Option<String> {
     }
     None
 }
+/// What pacman would do for this script as root that isn't harmless.
+pub fn as_root(script: &str) -> Option<String> { Script::read(script).map_or(Some("?".into()), |s| s.changes(&[], &mut Trail::default(), true)) }
+/// Why this can't be what a recipe starts a program with.
+pub fn no_start(script: &str) -> Option<String> { if is_shell(script) { LOADED.iter().find(|w| script.contains(**w)).map(|w| w.to_string()).or_else(|| alters(script)) } else { Some("?".into()) } }
+/// What a menu entry starts that a program doesn't need.
+pub fn odd_entry(text: &str) -> Option<String> { let t = Trail::default(); starts_in(text).find_map(|v| t.starts(v)) }
 /// Only read by a menu or the like.
 fn is_menu(file: &str) -> bool { [".desktop", ".desktop.in", ".service", ".appdata.xml", ".metainfo.xml", ".appdata", ".png", ".svg"].iter().any(|e| file.ends_with(e)) || file.ends_with(".xml") && is_in(file, "/usr/share/") }
 /// In that folder of the system, and not of the program's own.

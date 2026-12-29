@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering::Relaxed;
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use bowu_core::ops::Progress;
 use bowu_core::process::{self, TempDir};
 
-use crate::makers;
+use crate::{audit, makers};
 use crate::pacman::{FULL, Local, Trouble};
 use crate::table::Row;
 use crate::web::{self, Json, Miss};
@@ -171,7 +171,7 @@ pub fn fetch(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed) ->
     // One it hasn't looked at yet is no better than the AUR's.
     if place == Place::Vaur && l.score.is_none_or(|s| s > ODD) { return no("没有评分或评分太高"); }
     // Whoever takes over a package can put anything in it.
-    if place == Place::Aur && !matches!(allowed, Allowed::Row(r) if r.keepers.iter().any(|k| *k == l.keeper)) { return no(&format!("维护者现在是 {}", l.keeper)); }
+    if match allowed { Allowed::Row(r) => !r.keepers.iter().any(|k| *k == l.keeper), Allowed::Makers(_) => place == Place::Aur } { return no(&format!("维护者现在是 {}", l.keeper)); }
     let file = |n: &str| web::get(&format!("{}/cgit/aur.git/plain/{}?h={}", place.url(), bowu_core::escape(n.as_bytes()), l.base), SMALL, 20);
     let some = |r: Result<Vec<u8>, Miss>| match r { Ok(b) => Ok(Some(b)), Err(Miss::Gone) => Ok(None), Err(e) => Err(e) };
     // Both at once: each takes a second.
@@ -190,9 +190,11 @@ pub fn fetch(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed) ->
     let need = match sources(&i, allowed) { Ok(s) => s.1, Err(u) => return no(&format!("下载来源不在表里：{u}")) };
     if i.base != l.base || !r.names.iter().all(|n| i.fits_here(n)) || need.iter().any(|n| !r.files.iter().any(|f| f.0 == *n)) { return no("配方和说明不一致"); }
     if let Some(t) = i.tools().iter().find(|d| FETCHERS.contains(&crate::versions::wish(d).0)) { return no(&format!("{t} 构建时要联网")); }
-    // The table's were read by somebody.
+    // For what's in the table somebody has read them.
     if matches!(allowed, Allowed::Makers(_)) && let Some(w) = crate::plain::changes(&r.files) { return no(&format!("不只是打包：{w}")); }
-    if place == Place::Aur && let Some((n, b)) = r.files.iter().find(|f| (i.scripts().contains(&f.0) || f.0.ends_with(".hook")) && !is_known(&f.1, allowed)) { return no(&format!("安装脚本 {n} 变了：{}", sum(b).unwrap_or_default().get(..32).unwrap_or(""))); }
+    // Any other script may only do what's harmless.
+    let is_fine = |f: &(String, Vec<u8>)| is_known(&f.1, allowed) || !f.0.ends_with(".hook") && std::str::from_utf8(&f.1).is_ok_and(|s| crate::plain::as_root(s).is_none());
+    if matches!(allowed, Allowed::Row(_)) && let Some((n, b)) = r.files.iter().find(|f| (i.scripts().contains(&f.0) || f.0.ends_with(".hook")) && !is_fine(f)) { return no(&format!("安装脚本 {n} 变了：{}", sum(b).unwrap_or_default().get(..32).unwrap_or(""))); }
     r.info = i;
     Ok(Some(r))
 }
@@ -206,12 +208,23 @@ impl Recipe {
     fn serves(&self, needs: &[String]) -> bool { self.names.iter().any(|n| { let l = self.info.as_local(n); needs.iter().any(|d| crate::versions::fits(&l.name, &l.version, &l.provides, d)) }) }
     /// Whether it says itself that what it needs is only there for browsers.
     fn wants_browser(&self) -> bool { self.files.iter().find(|f| f.0 == "PKGBUILD").is_some_and(|f| String::from_utf8_lossy(&f.1).lines().any(|l| l.trim_start().starts_with("DLAGENTS") && l.contains("Mozilla"))) }
+    /// Whether it does more than pack what's there already. Recipes don't name what base-devel has, and that's a lot to install for nothing.
+    fn has_tools(s: &str) -> bool {
+        const TOOLS: [&str; 34] = ["autoconf", "autoreconf", "autoheader", "autom4te", "aclocal", "automake", "bison", "yacc", "flex", "lex", "gcc", "g++", "cc", "c++", "cpp", "groff", "troff", "nroff", "libtool", "libtoolize", "m4", "make", "patch", "pkgconf", "pkg-config", "sudo", "makeinfo", "texi2any", "install-info", "which", "debugedit", "perl", "python", "python3"];
+        s.lines().map(str::trim_start).filter(|l| !l.starts_with('#')).any(|l| {
+            let l = l.strip_prefix("function ").unwrap_or(l);
+            l.strip_prefix("build").is_some_and(|r| r.trim_start().starts_with(['(', '{'])) || l.split(|c: char| !c.is_ascii_alphanumeric() && !"_+-".contains(c)).any(|w| TOOLS.contains(&w.trim_start_matches(['-', '+'])))
+        })
+    }
+    pub fn makes(&self) -> bool { self.files.iter().filter(|f| f.0 == "PKGBUILD").any(|f| Self::has_tools(&String::from_utf8_lossy(&f.1))) }
+    /// The sums of what pacman is to run as root.
+    fn scripts(&self) -> Vec<String> { let n = self.info.scripts(); self.files.iter().filter(|f| n.contains(&f.0)).filter_map(|f| sum(&f.1)).collect() }
     fn write(&self, d: &Path) -> std::io::Result<()> {
         for n in ["recipe", "from", "to", "home", "work"] { fs::create_dir(d.join(n))?; }
         for (n, b) in &self.files { fs::write(d.join("recipe").join(n), b)?; }
         fs::write(d.join("pacman.conf"), "[options]\nArchitecture = auto\n")?;
         // Packed quickly, as it's unpacked again right away.
-        fs::write(d.join("makepkg.conf"), "source /etc/makepkg.conf\nunset SRCPKGDEST LOGDEST GPGKEY\nexport PKGDEST=/build/to SRCDEST=/build/from BUILDDIR=/build/work PACKAGER='simi <simi@localhost>'\nMAKEFLAGS=${MAKEFLAGS:--j$(nproc)}\nCARCH=MACHINE\nPKGEXT=.pkg.tar.zst\nCOMPRESSZST=(zstd -c -q -T0 -1 -)\nBUILDENV=(!distcc !color !ccache !check !sign)\nOPTIONS+=(!debug)\n".replace("MACHINE", crate::pacman::machine()))
+        fs::write(d.join("makepkg.conf"), "source /etc/makepkg.conf\nunset SRCPKGDEST LOGDEST GPGKEY\nexport PKGDEST=/build/to SRCDEST=/build/from BUILDDIR=/build/work PACKAGER='simi <simi@localhost>'\nMAKEFLAGS=${MAKEFLAGS:--j$(nproc)}\nCARCH=MACHINE\nPKGEXT=.pkg.tar.zst\nCOMPRESSZST=(zstd -c -q -T0 -1 -)\nBUILDENV=(!distcc !color !ccache !check !sign)\nOPTIONS+=(!debugSTRIP)\n".replace("STRIP", if self.row.is_some() { "" } else { /* As the makers have it. */ " !strip" }).replace("MACHINE", crate::pacman::machine()))
     }
 }
 
@@ -269,11 +282,15 @@ fn clone(d: &Path, f: &Far, get: &str) -> Command {
 /// How much there is of a download.
 fn weight(p: &Path) -> u64 { if p.is_dir() { fs::read_dir(p.join("objects/pack")).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum() } else { p.metadata().map_or(0, |m| m.len()) } }
 
+/// What makepkg makes of a recipe. Running it that far must leave nothing behind: what's downloaded next is written from outside, and would follow a link.
 fn read(d: &Path) -> Option<Info> {
     let run = |a: &[&str]| {
         let p = Progress::default();
         let end = Instant::now() + Duration::from_secs(20);
-        let r = process::run(jail(d).arg("--").args(a), "", &p, |_| if Instant::now() > end { p.cancel.store(true, Relaxed); }, |_| {}).ok()?;
+        let mut c = jail(d);
+        c.args(["--remount-ro", "/build"]);
+        for n in ["from", "to", "home", "work"] { c.arg("--tmpfs").arg(Path::new("/build").join(n)); }
+        let r = process::run(c.arg("--").args(a), "", &p, |_| if Instant::now() > end { p.cancel.store(true, Relaxed); }, |_| {}).ok()?;
         r.0.then(|| Info::read(&r.1))?
     };
     run(&["bash", "-c", QUICK]).or_else(|| run(&["makepkg", "--config", "/build/makepkg.conf", "--printsrcinfo"]))
@@ -291,8 +308,14 @@ write_srcinfo_content 2>/dev/null
 
 /// How far it is.
 pub enum Step { /** A file, and where it's from. */ From(String, String), /** Bytes, all of them if known, and bytes a second. */ Load(u64, Option<u64>, u64), Build }
+/// A package that was built: the open file itself, so that nobody can put another one in its place, and what was in it when it was looked at.
 #[derive(Debug)]
-pub struct Built { pub file: PathBuf, pub name: String, pub version: String }
+pub struct Built { pub file: fs::File, pub size: u64, pub sum: String, pub name: String, pub version: String }
+/// Opens something a stranger could have made, which may be no file at all.
+fn open(p: &Path) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p).ok().filter(|f| f.metadata().is_ok_and(|m| m.is_file()))
+}
 
 /// The packages of one recipe, and the folder they're in.
 pub type Room = (TempDir, Vec<Built>);
@@ -335,6 +358,12 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[(&Recipe, &Room)], p: &Pro
         fs::remove_file(&head).ok();
     }
     tell(Step::Build);
+    // Before the recipe can get at them.
+    let theirs = if r.row.is_some() { None } else {
+        let mut t = audit::Theirs::default();
+        for f in &far { let l = open(&d.join("from").join(&f.name)).and_then(|f| crate::read::list(&f, &stopped)).ok_or_else(|| other(&""))?; t.add(l.sum, l.parts); }
+        Some(t)
+    };
     let mut needs = r.info.needs(&r.names);
     // The last ones first: what they need themselves came before them.
     for (e, b) in before.iter().rev() {
@@ -350,40 +379,30 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[(&Recipe, &Room)], p: &Pro
     let (ok, out) = run.map_err(|e| other(&e))?;
     if stopped() { return Err(other(&"")); }
     if !ok { return Err(if FULL.iter().any(|s| out.contains(s)) { Trouble::Space } else if out.contains("did not pass the validity check") { /* What's there now is another version. */ Trouble::Gone } else { Trouble::Other(String::new()) }); }
-    let mut made = vec![];
-    for f in fs::read_dir(d.join("to")).map_err(|e| other(&e))?.flatten().map(|e| e.path()) {
-        let file = fs::File::open(&f).map_err(|e| other(&e))?;
-        let (mut facts, mut hooks) = (None, None);
-        crate::read::read(&file, "", |s| match s { crate::read::Said::Facts(f) => facts = Some(f), crate::read::Said::Whole(h) => hooks = Some(h), _ => {} });
-        let (Some(facts), Some(hooks)) = (facts, hooks) else { return Err(Trouble::Other(String::new())) };
-        if !r.names.contains(&facts.name) { continue; }
-        // The script could have been made while building, instead of being the one that was looked at.
-        if r.place == Place::Aur && (!hooks.is_empty() && !hooks_of(d, &f).is_some_and(|h| !h.is_empty() && h.iter().all(|h| is_known(h, allowed))) || !facts.script.is_empty() && !is_known(&script(d, &f).unwrap_or_default(), allowed)) { log("==> .INSTALL?"); return Err(Trouble::Other(String::new())); }
-        made.push(Built { file: f, name: facts.name.clone(), version: facts.version.clone() });
+    let (mut made, scripts) = (vec![], r.scripts());
+    let known = |s: &str| matches!(allowed, Allowed::Row(r) if r.sums.iter().any(|k| s.starts_with(k.as_str())));
+    for p in fs::read_dir(d.join("to")).map_err(|e| other(&e))?.flatten().map(|e| e.path()) {
+        let odd = |w: &str| { log(&format!("==> {}: {w}", p.file_name().unwrap_or_default().to_string_lossy())); Err(Trouble::Other(String::new())) };
+        let Some(l) = open(&p).and_then(|f| Some((crate::read::list(&f, &stopped)?, f))) else { return odd("?") };
+        let (l, file) = l;
+        if !r.names.contains(&l.name) { continue; }
+        // It could have come out differently from what the recipe says.
+        if let Some(w) = audit::wrong(&l.parts, &r.names, &scripts, &known, theirs.as_ref()) { return odd(&w); }
+        made.push(Built { size: file.metadata().map_err(|e| other(&e))?.len(), file, sum: l.sum, name: l.name, version: l.version });
     }
+    if stopped() { return Err(other(&"")); }
     if made.len() != r.names.len() { return Err(Trouble::Other(String::new())); }
     // It may be kept for a while.
     for n in ["work", "from", WITH] { fs::remove_dir_all(d.join(n)).ok(); }
     Ok((room, made))
 }
-fn script(d: &Path, f: &Path) -> Option<Vec<u8>> {
-    let o = jail(d).args(["--", "bsdtar", "-xOqf"]).arg(Path::new("/build/to").join(f.file_name()?)).arg(".INSTALL").output().ok()?;
-    o.status.success().then_some(o.stdout)
-}
-/// What a package has for pacman to run, which isn't only for itself.
-fn hooks_of(d: &Path, f: &Path) -> Option<Vec<Vec<u8>>> {
-    let run = |a: &[&str]| jail(d).args(["--", "bsdtar"]).args(a).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
-    let f = format!("/build/to/{}", f.file_name()?.to_str()?);
-    let all = String::from_utf8(run(&["-tf", &f])?).ok()?;
-    let is = |l: &str| { let l = l.trim_start_matches("./").trim_start_matches('/'); !l.ends_with('/') && ["usr/share/libalpm/hooks/", "etc/pacman.d/hooks/"].iter().any(|h| l.starts_with(h)) };
-    all.lines().filter(|l| is(l)).map(|l| (!l.contains(['*', '?', '[', '\\'])).then(|| run(&["-xOf", &f, "--", l]))?).collect()
-}
 /// Puts a package's files where the next one is built with them.
-fn unpack(d: &Path, f: &Path) -> Option<()> {
+fn unpack(d: &Path, f: &fs::File) -> Option<()> {
     let to = d.join(WITH);
     fs::create_dir_all(to.join("usr")).ok()?;
     let mut c = jail(d);
-    c.args(["--", "bsdtar", "-xf", "-", "-C", "/build/with", "--no-same-permissions", "--include", "usr/*"]).stdin(fs::File::open(f).ok()?);
+    // By its descriptor's own name, for a place in the file of its own.
+    c.args(["--", "bsdtar", "-xf", "/proc/self/fd/0", "-C", "/build/with", "--no-same-permissions", "--include", "usr/*"]).stdin(f.try_clone().ok()?);
     c.output().ok()?.status.success().then_some(())
 }
 fn disk(e: &std::io::Error) -> Trouble { if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) { Trouble::Space } else { Trouble::Other(e.to_string()) } }
@@ -429,6 +448,72 @@ mod tests {
         let a: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(a.iter().position(|a| a == "--share-net") > a.iter().position(|a| a == "--unshare-all") && a.ends_with(&["https://a.org/b".into(), "refs/tags/1:refs/tags/1".into(), "gtk".into()]));
         assert!(!jail(Path::new("/x")).get_args().any(|a| a == "--share-net" || a == "--ro-overlay"));
+    }
+    /// Not inside every other container.
+    fn can_shut_in() -> bool { let d = tempfile::tempdir().unwrap(); for n in ["recipe", "home"] { fs::create_dir(d.path().join(n)).unwrap(); } fs::write(d.path().join("pacman.conf"), "").unwrap(); jail(d.path()).args(["--", "true"]).status().is_ok_and(|s| s.success()) }
+
+    /// Really built. What it does to its script or its files while that goes on isn't what somebody has looked at.
+    #[test]
+    fn what_comes_out_is_looked_at() {
+        if !can_shut_in() || Command::new("fakeroot").arg("true").status().is_err() { return; }
+        let row = Row { title: "a".into(), packages: vec![vec!["a".into()]], ..Default::default() };
+        let made = |more: &str, by_row: bool| {
+            let script = "post_install() {\n  :\n}\n";
+            let pk = format!("pkgname=a\npkgver=1\npkgrel=1\narch=(any)\ninstall=a.install\npackage() {{\n  install -d \"$pkgdir\"/usr/{{bin,share/licenses/a}}\n  ln -s /opt/a/a \"$pkgdir/usr/bin/a\"\n  echo x > \"$pkgdir/usr/share/licenses/a/LICENSE\"\n{more}\n}}\n");
+            let info = Info::read("pkgbase = a\npkgver = 1\npkgrel = 1\narch = any\ninstall = a.install\n\npkgname = a\n").unwrap();
+            let r = Recipe { place: Place::Aur, names: vec!["a".into()], info, files: vec![("PKGBUILD".into(), pk.into_bytes()), ("a.install".into(), script.into())], row: by_row.then(|| row.clone()) };
+            let log = Mutex::new(String::new());
+            let b = build(&r, &if by_row { Allowed::Row(&row) } else { Allowed::Makers(&[]) }, &[], &Progress::default(), &|_| {}, &|l| { let mut s = log.lock().unwrap(); s.push_str(l); s.push('\n'); });
+            (b, log.into_inner().unwrap())
+        };
+        let (b, log) = made("", false);
+        let (room, b) = b.unwrap_or_else(|e| panic!("{e:?} {log}"));
+        assert_eq!((b.len(), b[0].name.as_str(), b[0].version.as_str(), b[0].size), (1, "a", "1-1", b[0].file.metadata().unwrap().len()));
+        // Whatever is put in its place by then.
+        let f = fs::read_dir(room.path().join("to")).unwrap().next().unwrap().unwrap().path();
+        fs::remove_file(&f).unwrap();
+        fs::write(&f, "another").unwrap();
+        assert_eq!(crate::install::sum(&b[0].file).as_ref(), Some(&b[0].sum));
+        for (more, by_row, bad) in [
+            ("  echo 'post_install() { id; }' > \"$startdir/a.install\"", false, ".INSTALL"), ("  echo 'post_install() { id; }' > \"$startdir/a.install\"", true, ".INSTALL"),
+            ("  install -Dm644 /dev/null \"$pkgdir/usr/share/libalpm/hooks/a.hook\"", true, "usr/share/libalpm/hooks/a.hook"), ("  install -Dm644 /dev/null \"$pkgdir/etc/profile.d/a.sh\"", false, "etc/profile.d/a.sh"),
+            ("  install -Dm4755 /usr/bin/true \"$pkgdir/usr/bin/b\"", false, "usr/bin/b"),
+        ] {
+            let (b, log) = made(more, by_row);
+            assert!(b.is_err() && log.contains(&format!("pkg.tar.zst: {bad}")), "{more} {log}");
+        }
+    }
+
+    /// A recipe runs as far as its functions before anything is downloaded, and that's written from outside.
+    #[test]
+    fn reading_a_recipe_leaves_nothing() {
+        if !can_shut_in() { return; }
+        let (d, away) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        fs::write(away.path().join("mine"), "mine").unwrap();
+        let to = away.path().display();
+        let r = Recipe { place: Place::Vaur, names: vec!["a".into()], info: Info::default(), files: vec![("PKGBUILD".into(), format!("pkgname=a\npkgver=1\npkgrel=1\narch=(any)\nsource=(https://a.org/x.deb)\nsha256sums=(00)\nln -s {to}/mine /build/from/x.deb\nrm -r /build/from\nln -s {to} /build/from\nln -s {to}/mine /build/head\necho x > /build/makepkg.conf\necho x > /build/recipe/PKGBUILD\npackage() {{ :; }}\n").into_bytes())], row: None };
+        r.write(d.path()).unwrap();
+        let before = fs::read(d.path().join("makepkg.conf")).unwrap();
+        // Both ways of reading it.
+        assert_eq!(read(d.path()).unwrap().base, "a");
+        assert!(d.path().join("from").symlink_metadata().unwrap().is_dir() && fs::read_dir(d.path().join("from")).unwrap().next().is_none() && d.path().join("head").symlink_metadata().is_err());
+        assert!(fs::read(d.path().join("makepkg.conf")).unwrap() == before && fs::read(d.path().join("recipe/PKGBUILD")).unwrap() == r.files[0].1);
+        let mut c = jail(d.path());
+        assert!(c.args(["--", "makepkg", "--config", "/build/makepkg.conf", "--printsrcinfo"]).output().unwrap().stdout.starts_with(b"pkgbase = a"));
+    }
+    #[test]
+    fn what_takes_more_than_packing() {
+        for s in ["build() {\n :\n}", "function build {\n :\n}", "  build () { :; }", "prepare() {\n  patch -Np1 -i ../a.patch\n}", "package() {\n  x=$(which a)\n}", "package() { make DESTDIR=\"$pkgdir\" install; }", "package() { ${CC:-cc} a.c; }"] { assert!(Recipe::has_tools(s), "{s}"); }
+        for s in ["# build() {\npackage() {\n  install -Dm755 a \"$pkgdir/usr/bin/a\"\n}", "_build=1\nbuilder() { :; }\npkgdesc='A makefile viewer, repatched'", "package() { bsdtar -xf data.tar.xz; }", "source=(python-a.png)"] { assert!(!Recipe::has_tools(s), "{s}"); }
+    }
+    #[test]
+    fn opens_only_files() {
+        let d = tempfile::tempdir().unwrap();
+        let p = |n: &str| d.path().join(n);
+        fs::write(p("a"), "a").unwrap();
+        std::os::unix::fs::symlink(p("a"), p("b")).unwrap();
+        assert!(Command::new("mkfifo").arg(p("c")).status().unwrap().success());
+        assert!(open(&p("a")).is_some() && open(&p("b")).is_none() && open(&p("c")).is_none() && open(d.path()).is_none() && open(&p("no")).is_none());
     }
     #[test]
     fn what_others_need_first() {

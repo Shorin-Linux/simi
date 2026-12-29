@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -133,11 +135,15 @@ fn breaks(out: &str) -> Vec<(String, String, String)> {
     }).collect()
 }
 
-fn pacman(args: &[&str], file: Option<&File>) -> Result<String, String> {
+fn pacman(args: &[&str], file: Option<&File>) -> Result<String, String> { pacman_with(args, file, vec![]) }
+/// It also gets the descriptors `more`, under their own numbers.
+fn pacman_with(args: &[&str], file: Option<&File>, more: Vec<i32>) -> Result<String, String> {
     let mut c = Command::new(PACMAN);
     let tidy = tidy();
     if let Some(d) = &tidy { c.arg("-b").arg(d.path()); }
     c.args(args).env("LC_ALL", "C").stdin(match file.and_then(|f| f.try_clone().ok()) { Some(f) => f.into(), None => Stdio::null() });
+    // SAFETY: only system calls, on descriptors that stay open until it has started.
+    if !more.is_empty() { unsafe { c.pre_exec(move || { for f in &more { libc::fcntl(*f, libc::F_SETFD, 0); } Ok(()) }); } }
     let o = c.output().map_err(|e| e.to_string())?;
     let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     if o.status.success() { Ok(out.into_owned()) } else { Err(format!("{out}\n{err}")) }
@@ -202,10 +208,13 @@ pub fn plan(targets: &[String], locals: &[Local]) -> Result<Plan, Trouble> {
 /// What `pacman -U` would install for this file. pacman reads it itself, so this also says whether it takes it.
 pub fn plan_file(f: &File, locals: &[Local]) -> Result<Plan, Trouble> { planned(pacman(&["-Up", "--print-format", PLAN, "--", "/proc/self/fd/0"], Some(f)), locals) }
 /// The same for several, which are ours.
-pub fn plan_files(f: &[&Path], locals: &[Local]) -> Result<Plan, Trouble> {
+pub fn plan_files(f: &[&File], locals: &[Local]) -> Result<Plan, Trouble> {
+    // The files themselves, not whatever is called like them by now.
+    let mine: Vec<i32> = f.iter().map(|f| f.as_raw_fd()).collect();
+    let paths: Vec<String> = mine.iter().map(|f| format!("/proc/self/fd/{f}")).collect();
     let mut a = vec!["-Up", "--print-format", PLAN, "--"];
-    a.extend(f.iter().filter_map(|p| p.to_str()));
-    planned(pacman(&a, None), locals)
+    a.extend(paths.iter().map(String::as_str));
+    planned(pacman_with(&a, None, mine), locals)
 }
 fn planned(r: Result<String, String>, locals: &[Local]) -> Result<Plan, Trouble> {
     let s = r.map_err(|e| match trouble(&e) {
@@ -321,6 +330,24 @@ pub fn runs_here(arch: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Two that need each other, and by then something else has the first one's name.
+    #[test]
+    #[ignore = "asks pacman"]
+    fn plans_what_is_open() {
+        let d = tempfile::tempdir().unwrap();
+        let pack = |n: &str, needs: &str| {
+            std::fs::write(d.path().join(".PKGINFO"), format!("pkgname = {n}\npkgbase = {n}\npkgver = 1-1\npkgdesc = x\nurl = https://example.com\nbuilddate = 1\npackager = x\nsize = 1\narch = any\n{needs}")).unwrap();
+            let p = d.path().join(format!("{n}-1-1-any.pkg.tar"));
+            assert!(Command::new("/usr/bin/bsdtar").arg("-cf").arg(&p).arg("-C").arg(d.path()).arg(".PKGINFO").status().unwrap().success());
+            p
+        };
+        let (a, b) = (pack("simi-a", "depend = simi-b\n"), pack("simi-b", ""));
+        let open = [File::open(&a).unwrap(), File::open(&b).unwrap()];
+        std::fs::rename(pack("simi-c", ""), &a).unwrap();
+        let mut n: Vec<String> = plan_files(&open.iter().collect::<Vec<_>>(), &locals()).unwrap().items.into_iter().map(|i| i.name).collect();
+        n.sort();
+        assert_eq!(n, ["simi-a", "simi-b"]);
+    }
     fn l(name: &str, version: &str, conflicts: &[&str], provides: &[&str]) -> Local { let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect(); Local { name: name.into(), version: version.into(), conflicts: v(conflicts), provides: v(provides), ..Default::default() } }
 
     #[test]

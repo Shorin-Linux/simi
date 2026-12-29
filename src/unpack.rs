@@ -29,6 +29,32 @@ unsafe extern "C" fn skip(_: P, data: *mut c_void, n: i64) -> i64 {
     n as i64
 }
 
+/// One thing in an archive, with all that decides what it could do.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Part { pub path: String, pub kind: Sort, pub mode: u32, /** It belongs to root. */ pub root: bool, /** It has more rights than its mode says. */ pub more: bool, /** Where it leads. */ pub to: String, /** What's in it, by its SHA-256. */ pub sum: String, /** The start of it, if it's a short one. */ pub text: Vec<u8> }
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Sort { #[default] File, Folder, Link, Odd }
+/// Takes sums with what libarchive has for itself.
+struct Sum<'a> { lib: &'a Lib, c: P }
+impl<'a> Sum<'a> {
+    fn new(lib: &'a Lib) -> Option<Self> {
+        // SAFETY: the types are those in evp.h.
+        unsafe { let c = call!(lib, c"EVP_MD_CTX_new", () -> P,); if c.is_null() { return None; } let s = Sum { lib, c }; let md = call!(lib, c"EVP_sha256", () -> P,); (call!(lib, c"EVP_DigestInit_ex", (P, P, P) -> c_int, c, md, null_mut()) == 1).then_some(s) }
+    }
+    fn add(&mut self, b: &[u8]) -> Option<()> { /* SAFETY: as above, with the slice's own length. */ unsafe { (call!(self.lib, c"EVP_DigestUpdate", (P, *const u8, usize) -> c_int, self.c, b.as_ptr(), b.len()) == 1).then_some(()) } }
+    fn end(self) -> Option<String> {
+        let mut o = [0u8; 64];
+        // SAFETY: as above. It writes 32 bytes, and never more than 64.
+        unsafe { (call!(self.lib, c"EVP_DigestFinal_ex", (P, *mut u8, *mut u32) -> c_int, self.c, o.as_mut_ptr(), null_mut()) == 1).then(|| o[..32].iter().map(|b| format!("{b:02x}")).collect()) }
+    }
+}
+impl Drop for Sum<'_> { fn drop(&mut self) { /* SAFETY: made in `new`, and nothing uses it again. */ unsafe { if let Some(f) = self.lib.get::<unsafe extern "C" fn(P)>(c"EVP_MD_CTX_free") { f(self.c); } } } }
+/// All of a file.
+pub fn sum(lib: &Lib, f: &File) -> Option<String> {
+    let (mut s, mut b, mut at) = (Sum::new(lib)?, vec![0u8; 1 << 20], 0);
+    loop { match f.read_at(&mut b, at).ok()? { 0 => return s.end(), n => { s.add(&b[..n])?; at += n as u64; } } }
+}
+
 pub struct Archive<'a> { lib: &'a Lib, a: P, e: P, range: *mut Range<'a> }
 /// What went wrong while reading.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -77,6 +103,36 @@ impl<'a> Archive<'a> {
         if self.e.is_null() { return None; }
         // SAFETY: as above, and it's still the current one.
         unsafe { let t = call!(self.lib, c"archive_entry_symlink", (P) -> *const c_char, self.e); (!t.is_null()).then(|| CStr::from_ptr(t).to_string_lossy().into_owned()) }
+    }
+    /// All there is to know of the current one, which was just found under this name. `short` bytes are kept of it.
+    pub fn part(&mut self, path: String, short: usize) -> R<Part> {
+        type N = unsafe extern "C" fn(P) -> c_int;
+        type I = unsafe extern "C" fn(P) -> i64;
+        let mut p = Part { path, to: self.link().unwrap_or_default(), ..Default::default() };
+        // SAFETY: as above. The names it gives are only used before the next one.
+        unsafe {
+            let (Some(kind), Some(mode), Some(uid), Some(gid)) = (self.lib.get::<unsafe extern "C" fn(P) -> libc::mode_t>(c"archive_entry_filetype"), self.lib.get::<unsafe extern "C" fn(P) -> libc::mode_t>(c"archive_entry_perm"), self.lib.get::<I>(c"archive_entry_uid"), self.lib.get::<I>(c"archive_entry_gid")) else { return Err(Broken) };
+            let hard = self.lib.get::<unsafe extern "C" fn(P) -> *const c_char>(c"archive_entry_hardlink").ok_or(Broken)?(self.e);
+            p.kind = match kind(self.e) { libc::S_IFREG => Sort::File, libc::S_IFDIR => Sort::Folder, libc::S_IFLNK => Sort::Link, 0 if !hard.is_null() => Sort::File, _ => Sort::Odd };
+            (p.mode, p.root) = (mode(self.e), uid(self.e) == 0 && gid(self.e) == 0);
+            // `user.` ones are only notes.
+            let (Some(first), Some(next)) = (self.lib.get::<N>(c"archive_entry_xattr_reset"), self.lib.get::<unsafe extern "C" fn(P, *mut *const c_char, *mut P, *mut usize) -> c_int>(c"archive_entry_xattr_next")) else { return Err(Broken) };
+            first(self.e);
+            let (mut n, mut v, mut l) = (std::ptr::null(), null_mut(), 0usize);
+            while next(self.e, &mut n, &mut v, &mut l) == 0 && !n.is_null() { p.more |= !CStr::from_ptr(n).to_bytes().starts_with(b"user."); }
+            p.more |= self.lib.get::<N>(c"archive_entry_acl_types").ok_or(Broken)?(self.e) != 0;
+            // The same file as one before it, by its other name.
+            if !hard.is_null() { p.to = CStr::from_ptr(hard).to_string_lossy().trim_start_matches("./").trim_start_matches('/').to_owned(); }
+        }
+        if p.kind != Sort::File || !p.to.is_empty() { return Ok(p); }
+        let (mut s, mut b) = (Sum::new(self.lib).ok_or(Broken)?, vec![0u8; 1 << 18]);
+        // SAFETY: as above, with the buffer's own length.
+        let f = unsafe { self.lib.get::<unsafe extern "C" fn(P, *mut u8, usize) -> isize>(c"archive_read_data") }.ok_or(Broken)?;
+        loop {
+            match unsafe { f(self.a, b.as_mut_ptr(), b.len()) } { 0 => break, n if n > 0 => { let b = &b[..n as usize]; s.add(b).ok_or(Broken)?; p.text.extend_from_slice(&b[..b.len().min(short.saturating_sub(p.text.len()))]); } _ => return Err(Broken) }
+        }
+        p.sum = s.end().ok_or(Broken)?;
+        Ok(p)
     }
     /// What's in the current file, but no more than `most` bytes.
     pub fn read(&mut self, most: usize) -> R<Vec<u8>> {

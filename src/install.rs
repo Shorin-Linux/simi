@@ -166,16 +166,14 @@ fn run(job: &Job, left: bool, stop: &Stop, log: &Log, tell: &(dyn Fn(News) + Syn
                 built.push(b.map_err(|t| if stop.is_on() { End::Back } else { End::Why(match t { Trouble::Other(_) => Why::Build, t => Why::Pacman(t) }) })?);
             }
             let made: Vec<&aur::Built> = built.iter().flat_map(|b| &b.1).collect();
-            let mut files = vec![];
-            for b in &made { let f = File::open(&b.file).map_err(|_| End::Why(Why::Build))?; let (s, h) = (f.metadata().map_or(0, |m| m.len()), sum(&f).ok_or(End::Why(Why::Build))?); files.push((f, s, h, b)); }
             let plan: Vec<Item> = if !kept { made.iter().map(|b| Item { repo: "local".into(), name: b.name.clone(), version: b.version.clone() }).collect() } else {
                 // What it runs with was removed again.
                 let l = pacman::locals();
-                let p = pacman::plan_files(&made.iter().map(|b| b.file.as_path()).collect::<Vec<_>>(), &l)?;
+                let p = pacman::plan_files(&made.iter().map(|b| &b.file).collect::<Vec<_>>(), &l)?;
                 if let Some(t) = find::but(&p, &made.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), &l) { return Err(t.into()); }
                 p.items
             };
-            let bad = root.put(&files.iter().map(|(file, size, sum, b)| Sent { file, size: *size, sum, name: &b.name, version: &b.version }).collect::<Vec<_>>(), &plan, &o.near, if kept { FAR } else { [(0.85, 0.9), (0.9, 0.9), (0.9, 1.0)] })?;
+            let bad = root.put(&made.iter().map(|b| Sent { file: &b.file, size: b.size, sum: &b.sum, name: &b.name, version: &b.version }).collect::<Vec<_>>(), &plan, &o.near, if kept { FAR } else { [(0.85, 0.9), (0.9, 0.9), (0.9, 1.0)] })?;
             let version = made.iter().find(|b| b.name == o.name).map_or(o.version.clone(), |b| b.version.clone());
             built.clear();
             Ok((version, bad))
