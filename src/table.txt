@@ -12,6 +12,8 @@
 #              几个程序用同一个包名时，写“包名 含 字样”，字样是只有它的安装脚本里才有的。没找到字样的，算不带“含”的那一行。
 # Arch 软件包  可以写多个，前面的优先。先看已配置的软件源，再看 VAUR，最后看 AUR。其中一个已安装，就算已安装。
 #              用“ + ”连起来的一起安装，第一个是程序本身。
+#              最后可以写一个 flathub:名称，前面的都没有时改用 Flathub 上的，要已安装 Flatpak 并启用 Flathub。
+#              只收开发者在 Flathub 认证过的，或者用官方安装包、有校验、没有第三方补丁的。
 # 下载来源     AUR 配方只能从这些网站下载，否则不提供。谁都能放文件的网站要写到项目：github.com/所有者/项目。
 #              用 git 下载的，只能是写在这里的项目，要固定到标签或提交，并且有校验。
 # 维护者       换了人就不提供，看过新配方再改这里。
@@ -43,9 +45,9 @@ v2rayN | v2rayn | v2rayn-bin, v2rayn | github.com/2dust/v2rayN | xihale
 Throne | throne | throne-bin, throne | github.com/throneproj/Throne | lufog
 EasyConnect | easyconnect | easyconnect | download.sangfor.com.cn, github.com/GNOME/pango | zxp19821005 | fd2bb7f13eb4d4dd68151d5ffdb5b6c4
 Typora | typora | typora | download.typora.io | irgendwr
-XMind | xmind-vana | xmind | dl3.xmind.app | bacteriostat
+XMind | xmind-vana | xmind, flathub:net.xmind.XMind | dl3.xmind.app | bacteriostat
 TickTick | ticktick | ticktick | download.ticktick.app | Aerz | e5eccd51f0f19d86f203fcef7c47336b
-LocalSend | localsend, localsend_app | localsend-bin | github.com/localsend/localsend | noureddinex
+LocalSend | localsend, localsend_app | localsend-bin, flathub:org.localsend.localsend_app | github.com/localsend/localsend | noureddinex
 CC Switch | cc-switch | cc-switch
 Cherry Studio | cherrystudio | cherry-studio-bin | github.com/cherryHQ/cherry-studio | EggBorn
 Chatbox | xyz.chatboxapp.app | chatbox-bin | download.chatboxai.app | richin13
@@ -56,23 +58,28 @@ HMCL | hmcl | hmcl-bin | github.com/HMCL-dev/HMCL | TTsdzb | 09f2012c22b24ea27ce
 ## 浏览器
 Google Chrome | google-chrome-stable | google-chrome | dl.google.com | gromit | d477d565299fb85003968ad32a5b0820
 Microsoft Edge | microsoft-edge-stable | microsoft-edge-stable-bin | packages.microsoft.com | ptr1337
-Brave | brave-browser | brave-bin | github.com/brave/brave-browser | brave
+Brave | brave-browser | brave-bin, flathub:com.brave.Browser | github.com/brave/brave-browser | brave
 Vivaldi | vivaldi-stable | vivaldi
+Yandex | yandex-browser-stable, yandex-browser-downloader | flathub:ru.yandex.Browser
 
 ## 聊天、会议和邮件
 Slack | slack-desktop, slack | slack-desktop | downloads.slack-edge.com | ogarcia
-Teams for Linux | teams-for-linux | teams-for-linux-bin | github.com/IsmaelMartinez/teams-for-linux | AlphaJack
-Viber | viber | viber | download.cdn.viber.com | jasongodev
+Teams for Linux | teams-for-linux | teams-for-linux-bin, flathub:com.github.IsmaelMartinez.teams_for_linux | github.com/IsmaelMartinez/teams-for-linux | AlphaJack
+腾讯会议 | wemeet | flathub:com.tencent.wemeet
+Viber | viber | viber, flathub:com.viber.Viber | download.cdn.viber.com | jasongodev
 Proton Mail | proton-mail | proton-mail-bin | proton.me | AlphaLynx
 
 ## 游戏和影音
 Steam | steam-launcher | steam
 Lutris | lutris | lutris
+Stremio | stremio | flathub:com.stremio.Stremio
+Jellyfin | jellyfin-media-player | flathub:org.jellyfin.JellyfinDesktop
 Minecraft | minecraft-launcher | minecraft-launcher | launcher.mojang.com, piston-data.mojang.com | pschichtel
 
 ## 办公和笔记
-ONLYOFFICE | onlyoffice-desktopeditors | onlyoffice-bin | github.com/ONLYOFFICE/DesktopEditors | dbermond
+ONLYOFFICE | onlyoffice-desktopeditors | onlyoffice-bin, flathub:org.onlyoffice.desktopeditors | github.com/ONLYOFFICE/DesktopEditors | dbermond
 Obsidian | obsidian | obsidian
+思源笔记 | siyuan | flathub:org.b3log.siyuan
 
 ## 编程
 Visual Studio Code | code | visual-studio-code-bin | update.code.visualstudio.com | dcelasun | c910a24270895767939b23194673d766
@@ -82,7 +89,7 @@ GitHub Desktop | github-desktop | github-desktop-bin | github.com/shiftkey/deskt
 GitKraken | gitkraken | gitkraken | api.gitkraken.dev | Azd325
 DBeaver | dbeaver-ce | dbeaver
 MongoDB Compass | mongodb-compass | mongodb-compass-bin | downloads.mongodb.com, github.com/mongodb-js/compass | dpeukert
-Bruno | bruno | bruno-bin | github.com/usebruno/bruno | vianney
+Bruno | bruno | bruno-bin, flathub:com.usebruno.Bruno | github.com/usebruno/bruno | vianney
 Insomnia | insomnia | insomnia-bin | github.com/Kong/insomnia | ali.molaei
 WezTerm | wezterm | wezterm
 
@@ -94,7 +101,7 @@ Cloudflare WARP | cloudflare-warp | cloudflare-warp-bin | pkg.cloudflareclient.c
 Mullvad VPN | mullvad-vpn | mullvad-vpn
 
 ## 工具
-1Password | 1password | 1password | downloads.1password.com | 1Password | 2234d8b356049eb029ceb184faf0aa8c
+1Password | 1password | 1password, flathub:com.onepassword.OnePassword | downloads.1password.com | 1Password | 2234d8b356049eb029ceb184faf0aa8c
 Bitwarden | bitwarden | bitwarden
 Proton Pass | proton-pass | proton-pass-bin | proton.me | DodoGTA
 balenaEtcher | balena-etcher | etcher-bin | github.com/balena-io/etcher | ali.molaei

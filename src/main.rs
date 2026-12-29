@@ -7,6 +7,7 @@ mod brush;
 mod check;
 mod entry;
 mod find;
+mod flat;
 mod formats;
 mod home;
 mod image;

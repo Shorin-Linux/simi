@@ -3,13 +3,14 @@
 use std::sync::{Arc, Mutex};
 
 use crate::aur::{self, Allowed, Listed, Place, Recipe};
+use crate::flat;
 use crate::formats::Facts;
 use crate::makers::{maker, maker_by};
 use crate::pacman::{self, Local, Plan, There, Trouble};
 use crate::table::{self, Row};
 use crate::web::Miss;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Offer {
     /** What people call it, if the table says. */ pub title: Option<String>,
     pub name: String, pub version: String, /** The repository's name, VAUR or AUR. */ pub from: String,
@@ -19,10 +20,12 @@ pub struct Offer {
     /** Of the program's own packages, those a repository has. Building the others comes first. */ pub near: Vec<String>,
     /** Why it can't be installed, although it's the right one. */ pub but: Option<Trouble>, /** It's there, but not all of it. */ pub again: bool,
     /** What has been built so far, one for each recipe, for when it can't be installed right away. */ pub built: Arc<Mutex<Vec<aur::Room>>>,
+    /** From Flathub, and nothing of the above then. */ pub flat: Option<flat::Take>,
 }
 impl Offer {
     /// What comes with it: what it needs itself first, then the rest, also what's only there for building.
     pub fn brings(&self) -> Vec<String> {
+        if let Some(f) = &self.flat { return f.needs(&self.name); }
         let own: Vec<String> = self.recipes.iter().rev().flat_map(|r| r.info.needs(&r.names)).map(|d| crate::versions::wish(&d).0.to_owned()).collect();
         // Those no repository has are built as well.
         let built = self.recipes.iter().rev().filter(|r| r.row.as_ref().is_some_and(|r| r.names.is_empty())).flat_map(|r| r.names.clone());
@@ -36,16 +39,21 @@ impl Offer {
 pub enum Answer { Offer(Box<Offer>), /** It's installed. */ Have { title: Option<String>, name: String, version: String }, None, /** Nobody could be asked. */ Offline, /** Nobody who'd know gave an answer. */ Server }
 
 /// What's known about a file without asking anybody.
-pub struct Case { row: Option<Row>, makers: Vec<String>, names: Vec<String>, /** Installed already. */ pub local: Option<Local> }
+pub struct Case { row: Option<Row>, makers: Vec<String>, names: Vec<String>, /** Installed already. */ pub local: Option<Local>, /** From Flathub instead: its name there, and the version. */ flat: Option<(String, String)> }
 /// Quickly. The answer as well, if that's all it takes.
 pub fn begin(f: &Facts, locals: &[Local]) -> (Case, Option<Answer>) {
     let row = table::find(&f.name, &f.marks);
-    let (makers, names) = if row.is_none() && crate::check::is_name(&f.name) { (makers(f), alike(&f.name)) } else { (vec![], vec![]) };
-    let local = match &row { Some(r) => r.packages.iter().find_map(|p| locals.iter().find(|l| l.name == p[0])).or_else(|| another(f, locals)), None => names.iter().find_map(|n| locals.iter().find(|l| l.name == *n && is_by(&l.url, &makers))) }.cloned();
-    let c = Case { row, makers, names, local };
-    let a = match &c.local { Some(l) => pacman::is_whole(&l.name).then(|| c.have(l)), None => (c.row.is_none() && c.makers.is_empty()).then_some(Answer::None) };
+    let (makers, names) = if row.as_ref().is_none_or(|r| r.packages.is_empty()) && crate::check::is_name(&f.name) { (makers(f), alike(&f.name)) } else { (vec![], vec![]) };
+    let named = || names.iter().find_map(|n| locals.iter().find(|l| l.name == *n && is_by(&l.url, &makers)));
+    let local = match &row { Some(r) => own(r, locals).or_else(named).or_else(|| another(f, locals)), None => named() }.cloned();
+    let flat = row.as_ref().filter(|_| local.is_none()).and_then(|r| r.flat.clone()).and_then(|n| flat::have(&n).map(|v| (n, v)));
+    let c = Case { row, makers, names, local, flat };
+    let a = match (&c.local, &c.flat) { (Some(l), _) => pacman::is_whole(&l.name).then(|| c.have(l)), (None, Some((name, version))) => Some(Answer::Have { title: c.row.as_ref().map(|r| r.title.clone()), name: name.clone(), version: version.clone() }), _ => (c.row.is_none() && c.makers.is_empty()).then_some(Answer::None) };
     (c, a)
 }
+fn own<'a>(r: &Row, locals: &'a [Local]) -> Option<&'a Local> { r.packages.iter().find_map(|p| locals.iter().find(|l| l.name == p[0])) }
+/// A program of the table that pacman has installed, by whichever name.
+pub fn installed(r: &Row, locals: &[Local]) -> Option<Local> { own(r, locals).or_else(|| r.names.iter().find_map(|n| another(&Facts { name: n.0.clone(), ..Default::default() }, locals))).cloned() }
 /// The same program from a package that isn't in the table: it goes by the deb's name, and nothing says that it's something else.
 fn another<'a>(f: &Facts, locals: &'a [Local]) -> Option<&'a Local> {
     let (by, name) = (makers(f), f.name.to_ascii_lowercase());
@@ -55,9 +63,13 @@ impl Case {
     fn have(&self, l: &Local) -> Answer { Answer::Have { title: self.row.as_ref().map(|r| r.title.clone()), name: l.name.clone(), version: l.version.clone() } }
     /// Asks the repositories, then the servers. What's installed isn't whole then.
     pub fn find(&self, locals: &[Local]) -> Answer {
-        let a = match &self.row { Some(r) => by_table(r.clone(), locals), None => by_name(&self.names, &self.makers, locals) };
-        // There's nothing to put it right with.
-        if let (Answer::None, Some(l)) = (&a, &self.local) { self.have(l) } else { a }
+        let a = match &self.row { Some(r) if !r.packages.is_empty() => by_table(r.clone(), locals), _ => by_name(&self.names, &self.makers, locals) };
+        match (&a, &self.local, &self.row) {
+            // There's nothing to put it right with.
+            (Answer::None, Some(l), _) => self.have(l),
+            (Answer::None, None, Some(Row { title, flat: Some(f), .. })) => flat::instead(f, title).unwrap_or(a),
+            _ => a,
+        }
     }
 }
 
@@ -67,7 +79,7 @@ const AGED: [&str; 1] = ["utools"];
 fn by_name(names: &[String], makers: &[String], locals: &[Local]) -> Answer {
     let names: Vec<String> = names.iter().filter(|n| !AGED.contains(&n.as_str())).cloned().collect();
     let names = names.as_slice();
-    if names.is_empty() { return Answer::None; }
+    if names.is_empty() || makers.is_empty() { return Answer::None; }
     if let Some(t) = same(names, makers, &pacman::there(names)) { return from_repo(None, &[t], locals); }
     // Whether it's only that one: the AUR would answer then.
     let nobody = |m| if m == Miss::Down && aur::ask(Place::Aur, &names[..1]) == Err(Miss::Down) { Answer::Offline } else { Answer::Server };
@@ -148,7 +160,7 @@ fn recipes(place: Place, p: &[String], l: &[Listed], there: &[There], allowed: &
 
 fn from_repo(r: Option<&Row>, t: &[&There], locals: &[Local]) -> Answer {
     let targets: Vec<String> = t.iter().map(|t| format!("{}/{}", t.repo, t.name)).collect();
-    let mut o = Offer { title: r.map(|r| r.title.clone()), name: t[0].name.clone(), version: t[0].version.clone(), from: t[0].repo.clone(), plan: Plan::default(), recipes: vec![], makers: vec![], near: vec![], but: None, again: locals.iter().any(|l| l.name == t[0].name), built: Arc::default(), targets };
+    let mut o = Offer { title: r.map(|r| r.title.clone()), name: t[0].name.clone(), version: t[0].version.clone(), from: t[0].repo.clone(), plan: Plan::default(), recipes: vec![], makers: vec![], near: vec![], but: None, again: locals.iter().any(|l| l.name == t[0].name), built: Arc::default(), flat: None, targets };
     let asked: Vec<&str> = t.iter().map(|t| t.name.as_str()).collect();
     match pacman::plan(&o.targets, locals) { Ok(p) => { o.but = but(&p, &asked, locals); o.plan = p; } Err(e) => o.but = Some(e) }
     Answer::Offer(Box::new(o))
@@ -199,7 +211,7 @@ fn to_build(r: Option<&Row>, main: &str, mut recipes: Vec<Recipe>, near: Vec<Str
     };
     let Some(recipes) = aur::in_order(recipes) else { return Ok(None) };
     let Some(first) = recipes.iter().find(|r| r.names.iter().any(|n| n == main)) else { return Ok(None) };
-    let mut o = Offer { title: r.map(|r| r.title.clone()), name: main.into(), version: first.info.version.clone(), from: first.place.name().into(), targets: vec![], plan: Plan::default(), recipes: vec![], makers: makers.to_vec(), near: near.iter().filter_map(|n| Some(n.split_once('/')?.1.to_owned())).collect(), but: None, again: locals.iter().any(|l| l.name == main), built: Arc::default() };
+    let mut o = Offer { title: r.map(|r| r.title.clone()), name: main.into(), version: first.info.version.clone(), from: first.place.name().into(), targets: vec![], plan: Plan::default(), recipes: vec![], makers: makers.to_vec(), near: near.iter().filter_map(|n| Some(n.split_once('/')?.1.to_owned())).collect(), but: None, again: locals.iter().any(|l| l.name == main), built: Arc::default(), flat: None };
     let hit = pacman::conflicts(&new, locals);
     if !hit.is_empty() { o.but = Some(against(hit, locals)); }
     if !needs.is_empty() {
@@ -278,21 +290,32 @@ mod tests {
         assert_eq!(alike("-bin")[0], "-bin");
     }
 
-    /// Really installs a row's program, for a system that's only there for that. With `SIMI_KEPT` it was built before, as if it couldn't be installed then.
+    /// Really installs a row's program, or that of the .flatpakref `SIMI_FILE`, for a system that's only there for that. With `SIMI_KEPT` it was built before, as if it couldn't be installed then. With `SIMI_STOP` it's cancelled after so many seconds.
     #[test]
     #[ignore = "installs something"]
     fn installs() {
         assert!(std::env::var_os("SIMI_BOX").is_some(), "not here");
-        let (row, locals) = (std::env::var("SIMI_ROWS").unwrap(), pacman::locals());
-        let Answer::Offer(o) = by_table(table::all().into_iter().find(|r| r.title == row).unwrap(), &locals) else { panic!() };
-        println!("{} | {:?} | {:?}", o.name, o.but, o.targets);
+        let locals = pacman::locals();
+        let t = std::time::Instant::now();
+        let a = if let Some(f) = std::env::var_os("SIMI_FILE") { match flat::open(&flat::read(&std::fs::File::open(f).unwrap()).unwrap().unwrap(), |m| println!("{m:?}")) { Ok(a) => a, Err(s) => { println!("{s}"); return; } } } else {
+        let row = table::all().into_iter().find(|r| r.title == std::env::var("SIMI_ROWS").unwrap()).unwrap();
+        let (c, a) = begin(&Facts { kind: Kind::Deb, name: row.names[0].0.clone(), url: std::env::var("SIMI_URL").unwrap_or_default(), ..Default::default() }, &locals);
+        a.unwrap_or_else(|| c.find(&locals)) };
+        let o = match a { Answer::Offer(o) => o, a => { println!("{a:?}"); return; } };
+        println!("{} {} | {} | {:?} | {:?} | {:?} | {:.1} s", o.name, o.version, o.from, o.but, o.targets, o.brings(), t.elapsed().as_secs_f32());
         if std::env::var_os("SIMI_KEPT").is_some() {
             let mut b: Vec<aur::Room> = vec![];
             for r in &o.recipes { let n = aur::build(r, &r.allowed(&o.makers), &o.recipes.iter().zip(&b).collect::<Vec<_>>(), &Default::default(), &|_| {}, &|_| {}).unwrap(); b.push(n); }
             *o.built.lock().unwrap() = b;
         }
-        let n = crate::install::start(crate::install::Job::Offer(o), false, Arc::default(), |n| println!("{n:?}")).join().unwrap();
-        assert!(matches!(n, crate::install::News::Done(..)), "{}", std::fs::read_to_string(crate::install::log_file()).unwrap_or_default());
+        // How many seconds after it has begun it's cancelled.
+        let (stop, after) = (Arc::<crate::install::Stop>::default(), std::env::var("SIMI_STOP").ok().and_then(|s| s.parse::<f32>().ok()));
+        let k = stop.clone();
+        let n = crate::install::start(crate::install::Job::Offer(o), false, stop, move |n| {
+            println!("{n:?} | {:.1} s", t.elapsed().as_secs_f32());
+            if let (crate::install::News::Begun, Some(s)) = (&n, after) { let k = k.clone(); std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs_f32(s)); k.stop(); }); }
+        }).join().unwrap();
+        assert!(matches!(n, crate::install::News::Done(..)) || after.is_some() && matches!(n, crate::install::News::Back), "{}", std::fs::read_to_string(crate::install::log_file()).unwrap_or_default());
     }
     /// Every row as it is right now, `SIMI_ROWS` for only those with this in them, on a system that has nothing but Arch's own repositories. Says what doesn't work any more, which is no mistake of the program.
     #[test]
@@ -308,7 +331,7 @@ mod tests {
     #[ignore = "only for the one above"]
     fn table_inside() {
         let only = std::env::var("SIMI_ROWS").unwrap_or_default();
-        let rows: Vec<Row> = table::all().into_iter().filter(|r| !r.names.is_empty()).filter(|r| only.is_empty() || format!("{r:?}").contains(&only)).collect();
+        let rows: Vec<Row> = table::all().into_iter().filter(|r| !r.names.is_empty() && !r.packages.is_empty()).filter(|r| only.is_empty() || format!("{r:?}").contains(&only)).collect();
         let own: Vec<&String> = rows.iter().flat_map(|r| r.packages.iter().flatten()).collect();
         // Nor what's here from anywhere else.
         let o = std::process::Command::new("/usr/bin/pacman").arg("-Qqm").output().unwrap();

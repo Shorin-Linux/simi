@@ -4,7 +4,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Kind { #[default] Arch, Deb, Rpm }
+pub enum Kind { #[default] Arch, Deb, Rpm, /** A .flatpakref. */ Flat }
 
 /// What's in the package's own words.
 #[derive(Clone, PartialEq, Debug, Default)]

@@ -35,7 +35,7 @@ pub struct Shown { pub file: File, pub stamp: Stamp, pub sum: String, pub name: 
 pub enum Job { File(Shown, Plan), Offer(Box<Offer>) }
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Why { Pacman(Trouble), /** While downloading: the servers have newer versions by now. */ Late, /** Nobody asks for the password. */ NoAgent, /** The file isn't what was shown any more, or the repositories aren't. */ Changed, Build }
+pub enum Why { Pacman(Trouble), /** While downloading: the servers have newer versions by now. */ Late, /** Nobody asks for the password. */ NoAgent, /** The file isn't what was shown any more, or the repositories aren't. */ Changed, Build, /** Something flatpak says. */ Flat }
 #[derive(Clone, PartialEq, Debug)]
 pub enum Doing { Prepare, /** Somebody else is installing something. */ Wait, /** Done, of all if known, and bytes a second. */ Load(u64, Option<u64>, u64), Build, Install, /** Removes what was only needed for building. */ Clean }
 #[derive(Clone, PartialEq, Debug)]
@@ -56,10 +56,10 @@ impl Stop {
         // While a file is being handed over it's locked, and whoever does that looks for `now`.
         if let Ok(mut t) = self.to.try_lock() && let Some(t) = &mut *t { t.write_all(b"cancel\n").and_then(|()| t.flush()).ok(); }
     }
-    fn is_on(&self) -> bool { self.now.cancel.load(Relaxed) }
+    pub fn is_on(&self) -> bool { self.now.cancel.load(Relaxed) }
 }
 
-fn logs() -> PathBuf { std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| bowu_core::home().join(".local/state")).join("simi") }
+pub fn logs() -> PathBuf { std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| bowu_core::home().join(".local/state")).join("simi") }
 /// Of the last time only. It stays locked for as long as this window's there, and another one takes the next name.
 static LOG: Mutex<Option<(File, PathBuf)>> = Mutex::new(None);
 pub fn log_file() -> PathBuf { LOG.lock().ok().and_then(|l| l.as_ref().map(|l| l.1.clone())).unwrap_or_else(|| logs().join("install.log")) }
@@ -91,9 +91,9 @@ pub fn lines(seen: &mut u64) -> Option<Vec<String>> {
 
 struct Log;
 impl Log {
-    fn new() -> Self {
+    fn new(flat: bool) -> Self {
         // It takes a moment, and the window hasn't got one.
-        TONGUE.get_or_init(|| crate::tongue::Tongue::new(&crate::formats::lang()));
+        TONGUE.get_or_init(|| crate::tongue::Tongue::new(&crate::formats::lang(), flat));
         if let Ok(mut s) = SAID.lock() { s.0 += 1; s.1.clear(); }
         let mut l = LOG.lock().unwrap();
         if l.is_none() { *l = free_log(&logs()); }
@@ -119,7 +119,7 @@ impl Log {
 /// `left`: the user wants to go on although the last time was cut off. What comes of it is also what the thread returns, for when the window's gone.
 pub fn start(job: Job, left: bool, stop: Arc<Stop>, tell: impl Fn(News) + Send + Sync + 'static) -> std::thread::JoinHandle<News> {
     std::thread::spawn(move || {
-        let log = Log::new();
+        let log = Log::new(matches!(&job, Job::Offer(o) if o.flat.is_some()));
         let r = run(&job, left, &stop, &log, &tell);
         *stop.to.lock().unwrap() = None;
         let n = match r { Ok((v, bad)) => News::Done(v, bad), Err(End::Back) => News::Back, Err(End::Why(w)) => { log.note(&format!("==> {w:?}")); News::Failed(w) } };
@@ -136,6 +136,7 @@ type Span = (f32, f32);
 fn along((a, b): Span, k: f32) -> f32 { a + (b - a) * k.clamp(0.0, 1.0) }
 
 fn run(job: &Job, left: bool, stop: &Stop, log: &Log, tell: &(dyn Fn(News) + Sync)) -> R<(String, bool)> {
+    if let Job::Offer(o) = job && let Some(t) = &o.flat { return crate::flat::install(t, &o.name, stop, &|l, shown| if shown { log.add(l) } else { log.note(l) }, tell).map(|v| (v, false)).map_err(|w| w.map_or(End::Back, End::Why)); }
     match check::lock() { Lock::Busy => return Err(Trouble::Locked.into()), Lock::Left if !left => return Err(Trouble::Left.into()), _ => {} }
     let mut root = Root::new(left, stop, log, tell)?;
     tell(News::Begun);

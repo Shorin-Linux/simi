@@ -1,12 +1,13 @@
 //! The built-in table, table.txt: which package a program is on Arch.
 
 const TABLE: &str = include_str!("table.txt");
+const FLAT: &str = "flathub:";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     /** What people call it. */ pub title: String,
     /** The deb's and the rpm's name. If there are several programs with it, also what only this one's scripts say. None for what others need. */ pub names: Vec<(String, Option<String>)>,
-    /** Packages it can be, best first. Each may be several that belong together, the program itself first. */ pub packages: Vec<Vec<String>>,
+    /** Packages it can be, best first. Each may be several that belong together, the program itself first. */ pub packages: Vec<Vec<String>>, /** What it's called on Flathub, for when there's none of these. */ pub flat: Option<String>,
     /** Where an AUR recipe may get its files: `host`, or `host/owner/project`. */ pub hosts: Vec<String>,
     pub keepers: Vec<String>,
     /** What the scripts that run as root begin with, as SHA-256 sums. */ pub sums: Vec<String>,
@@ -16,7 +17,9 @@ fn rows(s: &str) -> impl Iterator<Item = Row> {
     let words = |s: Option<&str>, by: char| s.unwrap_or("").split(by).map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()).collect::<Vec<_>>();
     s.lines().filter(|l| l.contains('|') && !l.starts_with('#')).map(move |l| {
         let mut f = l.split('|');
-        Row { title: f.next().unwrap_or("").trim().into(), names: words(f.next(), ',').into_iter().map(|n| match n.split_once(" 含 ") { Some((n, m)) => (n.trim().to_owned(), Some(m.trim().to_owned())), None => (n, None) }).collect(), packages: words(f.next(), ',').iter().map(|p| p.split(" + ").map(|w| w.trim().to_owned()).collect()).collect(), hosts: words(f.next(), ','), keepers: words(f.next(), ','), sums: words(f.next(), ',') }
+        let (title, names, all) = (f.next(), f.next(), words(f.next(), ','));
+        let flat = |p: &&String| p.starts_with(FLAT);
+        Row { title: title.unwrap_or("").trim().into(), names: words(names, ',').into_iter().map(|n| match n.split_once(" 含 ") { Some((n, m)) => (n.trim().to_owned(), Some(m.trim().to_owned())), None => (n, None) }).collect(), flat: all.iter().find(flat).map(|p| p[FLAT.len()..].to_owned()), packages: all.iter().filter(|p| !flat(p)).map(|p| p.split(" + ").map(|w| w.trim().to_owned()).collect()).collect(), hosts: words(f.next(), ','), keepers: words(f.next(), ','), sums: words(f.next(), ',') }
     })
 }
 #[cfg(test)]
@@ -29,6 +32,8 @@ fn found(s: &str, name: &str, marks: &[String]) -> Option<Row> {
 }
 /// What tells programs of this name apart.
 pub fn marks(name: &str) -> Vec<String> { rows(TABLE).flat_map(|r| r.names).filter(|n| n.0.eq_ignore_ascii_case(name)).filter_map(|n| n.1).collect() }
+/// The program Flathub has under that name.
+pub fn by_flat(id: &str) -> Option<Row> { rows(TABLE).find(|r| r.flat.as_deref() == Some(id)) }
 /// What others need under this name, for when no repository has it.
 pub fn need(name: &str) -> Option<Row> { rows(TABLE).find(|r| r.names.is_empty() && r.title == name) }
 /// What's installed together with this one.
@@ -47,7 +52,8 @@ mod tests {
         for l in TABLE.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) { assert!((3..=6).contains(&l.split('|').count()), "{l}"); }
         for r in rows(TABLE) {
             let t = &r.title;
-            assert!(!t.is_empty() && !r.packages.is_empty(), "{t}");
+            assert!(!t.is_empty() && !(r.packages.is_empty() && r.flat.is_none()), "{t}");
+            assert!(r.flat.as_ref().is_none_or(|f| crate::flat::is_id(f)), "{t}: Flathub 上的名字不对");
             // One nobody downloads has to say where it's from.
             assert!(!r.names.is_empty() || !r.hosts.is_empty() && r.packages.len() == 1 && r.packages[0].len() == 1, "{t}: 依赖要写来源，只能有一个软件包");
             for (n, m) in &r.names { assert!(is_name(n) && m.as_ref().is_none_or(|m| m.len() > 5), "{t}: {n}"); assert!(seen.insert((n.to_lowercase(), m.clone())), "{t}: 包名 {n} 写了两次"); }

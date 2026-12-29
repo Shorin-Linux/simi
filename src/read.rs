@@ -159,7 +159,7 @@ impl Out {
         if r.is_err() { std::panic::resume_unwind(Box::new(())); }
     }
     fn facts(&mut self, f: &Facts) {
-        let kind = match f.kind { Kind::Arch => "arch", Kind::Deb => "deb", Kind::Rpm => "rpm" };
+        let kind = match f.kind { Kind::Arch | Kind::Flat => "arch", Kind::Deb => "deb", Kind::Rpm => "rpm" };
         for (t, v) in [(b'k', kind), (b'n', &f.name), (b'v', &f.version), (b'a', &f.arch), (b't', &f.about), (b'u', &f.url), (b's', &f.script), (b'z', &f.size.to_string())] { self.put(t, v.as_bytes()); }
         for (t, v) in [(b'b', &f.by), (b'd', &f.depends), (b'c', &f.conflicts), (b'p', &f.provides), (b'm', &f.marks)] { for s in v { self.put(t, s.as_bytes()); } }
         self.put(b'.', b"");

@@ -18,6 +18,7 @@ use bowu_ui::window::{Button, Cursor, Event, Program, Waker, Window};
 
 use crate::brush::{Ring, Strip, ease, slope};
 use crate::find::{self, Answer, Case, Offer};
+use crate::flat;
 use crate::formats::{self, Facts};
 use crate::home::{self, Kept, No};
 use crate::install::{self, Doing, Job, News, Shown, Stop, Why};
@@ -61,7 +62,7 @@ pub struct App {
     /** For an AppImage, instead of a page. */ pub stage: Option<Stage>, /** Where that begins in the window. */ pub origin: [f32; 2], /** To go on although the last time was cut off. */ pub left: bool,
     pub page: Page, pub facts: Option<Facts>, /** What the menu calls it. */ pub called: Option<String>, pub face: Option<PathBuf>, /** Its icon's name, once it's installed. */ mark: Option<String>, /** All of the file has been read. */ pub whole: bool, /** Whether to go on waiting for the package's own icon. */ patient: bool,
     pub locals: Option<Vec<Local>>, sum: Option<Option<String>>, pub plan: Option<Result<Plan, Trouble>>, pub sign: Option<Sign>,
-    case: Option<Arc<Case>>, /** What was offered, for trying again. */ offer: Option<Box<Offer>>, /** The menu entry of what's installed, but not whole. It may be so on purpose. */ pub old: Option<PathBuf>, /** Why the package itself can't be installed. */ hurdle: Option<Trouble>, /** What comes with it. */ pub needs: Vec<String>, /** The password is being asked for. */ pub asking: bool, job: Running,
+    case: Option<Arc<Case>>, /** What was offered, for trying again. */ offer: Option<Box<Offer>>, /** The menu entry of what's installed, but not whole. It may be so on purpose. */ pub old: Option<PathBuf>, /** Why the package itself can't be installed. */ hurdle: Option<Trouble>, /** For a .flatpakref: what it takes, once that's known. */ pub flat: Option<Box<Offer>>, /** What comes with it. */ pub needs: Vec<String>, /** The password is being asked for. */ pub asking: bool, job: Running,
     /** When it began with what it does. */ pub since: Instant, made: Made, motion: Option<Motion>, /** The picture of that, for this frame. */ pub moving: Option<Rc<Pixels>>, /** What pacman or makepkg said last. */ pub lines: Vec<String>, /** How many there were by then. */ heard: u64, /** When the last ones came, and whether the newest is still on its way up. */ came_up: (Instant, bool),
     /** The text under the head, and how many lines it takes. */ pub measured: Option<(String, f32)>, /** Something else is there than before. */ turn: bool, /** The page before, while it's giving way. */ last: Option<Turn>, /** The row that's open. */ pub open: Option<usize>, pub scroll: f32, /** What the keys are on. */ pub at: Option<Act>, pub hot: String, pub down: Option<Press>, /** When that was. */ pressed: Instant, /** The press that has just started something, and when. */ first: Option<(Press, Instant)>, tree: Option<view::El>, mouse: Option<(f32, f32)>, family: String,
 }
@@ -105,7 +106,7 @@ impl App {
         let stage = stage::is_for(&file_name, file.as_ref().map(|f| &f.0)).then(Stage::new);
         App {
             stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, own, room: None, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, bad: HashSet::new(), began, waker, to, from, path, file_name, file, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
-            locals: None, sum: None, plan: None, sign: None, case: None, offer: None, old: None, hurdle: None, needs: vec![], asking: false, job, since: began, made: Made::default(), motion: None, moving: None, lines: vec![], heard: 0, came_up: (began, false), measured: None, turn: false, last: None, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, pressed: began, first: None, tree: None, mouse: None, family: String::new(),
+            locals: None, sum: None, plan: None, sign: None, case: None, offer: None, old: None, hurdle: None, flat: None, needs: vec![], asking: false, job, since: began, made: Made::default(), motion: None, moving: None, lines: vec![], heard: 0, came_up: (began, false), measured: None, turn: false, last: None, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, pressed: began, first: None, tree: None, mouse: None, family: String::new(),
         }
     }
     /// Does something on another thread, and has what comes of it sent here.
@@ -167,6 +168,7 @@ impl App {
 
     /// Once it's known what the file is and what's installed.
     fn go_on(&mut self) {
+        if self.is_flat() && matches!(self.page, Page::Reading) { self.page = Page::Ask; }
         let (Some(f), Some(l)) = (&self.facts, &self.locals) else { return };
         if !matches!(self.page, Page::Reading) { return; }
         if f.kind != formats::Kind::Arch { let (f, l) = (f.clone(), l.clone()); return self.spawn(move || { let (c, a) = find::begin(&f, &l); Msg::Case(c, a) }); }
@@ -186,12 +188,15 @@ impl App {
             w.wake();
         });
     }
+    fn is_flat(&self) -> bool { self.facts.as_ref().is_some_and(|f| f.kind == formats::Kind::Flat) }
     fn search(&mut self) {
+        if self.is_flat() { self.page = Page::Ask; if let Some(Some(r)) = self.file.as_ref().and_then(|f| flat::read(&f.0)) { let w = self.waker.clone(); ask_flathub(r, self.to.clone(), move || w.wake()); } return; }
         self.page = Page::Search;
         if let (Some(c), Some(l)) = (self.case.clone(), self.locals.clone()) { self.spawn(move || Msg::Found(c.find(&l))); }
     }
     fn found(&mut self, a: Answer) {
         match a {
+            Answer::Offer(o) if self.is_flat() => self.flat = Some(o),
             Answer::Offer(o) => self.page = Page::Match(o),
             Answer::Have { title, name, version } => { if title.is_some() { self.called = title; } self.done(&name, version, false); }
             Answer::None => self.page = Page::Nothing,
@@ -219,7 +224,7 @@ impl App {
         match self.plan.as_ref()? { Err(t) => Some(t.clone()), Ok(p) => find::but(p, &[&f.name], self.locals.as_deref().unwrap_or(&[])) }
     }
     /// Whether the button can be pressed: everything it takes is known.
-    pub fn ready(&self) -> bool { !self.asking && match &self.page { Page::Ask => self.whole && self.sign.is_some() && matches!(self.sum, Some(Some(_))) && matches!(self.plan, Some(Ok(_))) && self.but().is_none(), Page::Match(o) => o.but.is_none(), Page::Done { open, .. } => open.is_some(), _ => false } }
+    pub fn ready(&self) -> bool { !self.asking && match &self.page { Page::Ask if self.is_flat() => self.flat.is_some(), Page::Ask => self.whole && self.sign.is_some() && matches!(self.sum, Some(Some(_))) && matches!(self.plan, Some(Ok(_))) && self.but().is_none(), Page::Match(o) => o.but.is_none(), Page::Done { open, .. } => open.is_some(), _ => false } }
     pub fn verb(&self) -> &'static str {
         match (self.have(), &self.facts, &self.page) {
             (_, _, Page::Match(o)) if o.again => "重新安装",
@@ -238,6 +243,7 @@ impl App {
     /// `left`: although the last time was cut off.
     fn install(&mut self, left: bool) {
         let job = match std::mem::replace(&mut self.page, Page::Reading) {
+            p if self.is_flat() => { self.page = p; let Some(o) = &self.flat else { return }; Job::Offer(o.clone()) }
             Page::Match(o) => { self.offer = Some(o.clone()); self.page = Page::Match(o.clone()); Job::Offer(o) }
             p => {
                 self.page = p;
@@ -455,7 +461,9 @@ pub fn launch(entry: &std::path::Path) { bowu_core::apps::spawn(std::process::Co
 /// The menu entry of an installed package that's most likely the program itself.
 fn entry(name: &str, version: &str, title: &str) -> Option<(PathBuf, crate::formats::Entry)> {
     let lang = crate::formats::lang();
-    let mut v: Vec<(PathBuf, String, crate::formats::Entry)> = pacman::entries(name, version).into_iter().filter_map(|p| Some((p.clone(), p.to_str()?.split_once("applications/")?.1.strip_suffix(".desktop")?.to_owned(), crate::formats::entry(&std::fs::read_to_string(&p).ok()?, &lang)?))).collect();
+    let mut files = pacman::entries(name, version);
+    if files.is_empty() { files = flat::entries(name); }
+    let mut v: Vec<(PathBuf, String, crate::formats::Entry)> = files.into_iter().filter_map(|p| Some((p.clone(), p.to_str()?.split_once("applications/")?.1.strip_suffix(".desktop")?.to_owned(), crate::formats::entry(&std::fs::read_to_string(&p).ok()?, &lang)?))).collect();
     let i = crate::pick::main(v.iter().map(|e| (e.1.as_str(), &e.2)), &[title, name], |_| 0)?;
     let (p, _, e) = v.swap_remove(i);
     Some((p, e))
@@ -510,12 +518,37 @@ pub fn begin(path: &std::path::Path, to: &mpsc::Sender<Msg>, wake: impl Fn() + S
     if !f.metadata().is_ok_and(|m| m.is_file()) { return bad("不是安装包"); }
     let stamp = install::stamp(&f)?;
     let single = stage::is_for(&path.file_name().unwrap_or_default().to_string_lossy(), Some(&f));
+    match flat::read(&f) {
+        Some(Some(r)) => { ask_flathub(r, to.clone(), wake); return Some((f, stamp)); }
+        Some(None) => return bad("不支持此安装包"),
+        None => {}
+    }
     let (g, t, w, name) = (f.try_clone().ok()?, to.clone(), wake.clone(), path.file_name().unwrap_or_default().to_string_lossy().into_owned());
     std::thread::spawn(move || read::read(&g, &name, |s| { t.send(Msg::Said(s)).ok(); w(); }));
     let t = to.clone();
     // Those don't matter to one that brings everything.
     if !single { std::thread::spawn(move || { t.send(Msg::Locals(pacman::locals())).ok(); wake(); }); }
     Some((f, stamp))
+}
+
+/// What's known of a .flatpakref's program right away, and the rest as it comes.
+fn ask_flathub(r: flat::Ref, to: mpsc::Sender<Msg>, wake: impl Fn() + Send + Clone + 'static) {
+    let facts = |id: &str, m: &flat::Meta| Msg::Said(Said::Facts(Box::new(Facts { kind: formats::Kind::Flat, name: id.into(), version: m.version.clone(), about: m.about.clone(), ..Default::default() })));
+    to.send(facts(&r.id, &flat::Meta::default())).ok();
+    wake();
+    std::thread::spawn(move || {
+        let (t, w, id) = (to.clone(), wake.clone(), r.id.clone());
+        let a = flat::open(&r, move |m| {
+            t.send(facts(&id, &m)).ok();
+            if !m.name.is_empty() { t.send(Msg::Said(Said::Name(m.name.clone()))).ok(); }
+            w();
+            if let Some(b) = m.picture() { t.send(Msg::Said(Said::Icon(b))).ok(); }
+            t.send(Msg::Said(Said::Whole(String::new()))).ok();
+            w();
+        });
+        to.send(match a { Ok(a) => Msg::Found(a), Err(s) => Msg::Bad(s) }).ok();
+        wake();
+    });
 }
 
 impl Program for App {

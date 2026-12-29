@@ -27,11 +27,12 @@ fn apart(s: &str) -> Option<Vec<Piece>> {
 #[derive(Default)]
 pub struct Tongue(Vec<Phrase>);
 impl Tongue {
-    pub fn new(lang: &str) -> Self {
+    /// Of pacman and makepkg, or of flatpak.
+    pub fn new(lang: &str, flat: bool) -> Self {
         let mut t = Tongue::default();
         let short = lang.split('_').next().unwrap_or("");
         if short.is_empty() || lang.contains(['/', '.']) { return t; }
-        for f in ["pacman", "libalpm", "pacman-scripts"] {
+        for f in if flat { &["flatpak"][..] } else { &["pacman", "libalpm", "pacman-scripts"] } {
             if let Some(b) = [lang, short].iter().find_map(|l| std::fs::read(Path::new("/usr/share/locale").join(l).join(format!("LC_MESSAGES/{f}.mo"))).ok()) { t.learn(&b); }
         }
         t
@@ -139,9 +140,9 @@ mod tests {
         // Whatever is in such a file, it does no harm.
         let b = mo(&[("a %s", "b %s"), ("%", "x"), ("%999999999999d x", "y"), ("%9$s aa", "%9$s bb %1$s")]);
         for i in 0..b.len() { let mut c = b.clone(); c[i] ^= 0xff; let mut t = Tongue::default(); t.learn(&c); t.say("a b"); t.say("xx aa"); t.learn(&b[..i]); }
-        assert_eq!(Tongue::new("../../x").say("a"), "a");
+        assert_eq!(Tongue::new("../../x", false).say("a"), "a");
         // The real ones, if they're there. Seen with `--nocapture`.
-        let t = Tongue::new("zh_CN");
+        let t = Tongue::new("zh_CN", false);
         for l in ["==> Making package: a 1-1 (now)", "==> Retrieving sources...", "  -> Found a.deb", "==> Validating source files with sha256sums...", "    a.deb ... Passed", "    b.deb ... FAILED", "==> ERROR: One or more files did not pass the validity check!", "==> Extracting sources...", "  -> Extracting a.deb with bsdtar", "==> Entering fakeroot environment...", "==> Starting package()...", "==> Tidying install...", "  -> Removing libtool files...", "==> Checking for packaging issues...", "==> Creating package \"a\"...", "  -> Generating .PKGINFO file...", "  -> Compressing package...", "==> Leaving fakeroot environment.", "loading packages...", "resolving dependencies...", "looking for conflicting packages...", "Packages (2) a-1  b-2", "Total Installed Size:  1.03 MiB", "Net Upgrade Size:      -0.50 MiB", ":: Processing package changes...", "installing a...", "upgrading simv...", ":: Running post-transaction hooks...", "(1/3) Arming ConditionNeedsUpdate...", "error: failed to commit transaction (conflicting files)", "a: /usr/bin/a exists in filesystem", "Errors occurred, no packages were upgraded.", "Optional dependencies for a", "warning: a-1-1 is up to date -- reinstalling"] { println!("SAY {}", t.say(l)); }
     }
     #[test]

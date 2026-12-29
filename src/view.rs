@@ -47,6 +47,13 @@ fn facts(s: &App) -> Vec<Fact> {
         if !needs.is_empty() { let (t, all) = list(&needs); add("依赖", t, false, all); }
     }
     let (Page::Ask, Some(f)) = (&s.page, &s.facts) else { return v };
+    if f.kind == crate::formats::Kind::Flat {
+        let of = |f: fn(&crate::flat::Take) -> u64| s.flat.as_ref().and_then(|o| o.flat.as_ref()).map_or(String::new(), |t| human_size(f(t)));
+        add("占用空间", of(crate::flat::Take::size), false, None);
+        add("下载", of(crate::flat::Take::load), false, None);
+        add("来源", "Flathub".into(), false, None);
+        return v;
+    }
     if f.size > 0 { add("占用空间", human_size(f.size), false, None); }
     // Not what's said above the card already.
     let needs = if let Some(Trouble::Needs(_) | Trouble::Old | Trouble::Aged) = s.but() { &[][..] } else { &s.needs };
@@ -83,7 +90,7 @@ pub fn words(t: &Trouble) -> String {
 }
 pub fn why(w: &Why) -> String {
     match w {
-        Why::Late => "下载失败，请先更新系统".into(), Why::NoAgent => "无法显示密码窗口".into(), Why::Changed => "软件包已有变化，请重新打开".into(), Why::Build => "构建失败".into(),
+        Why::Late => "下载失败，请先更新系统".into(), Why::NoAgent => "无法显示密码窗口".into(), Why::Changed => "软件包已有变化，请重新打开".into(), Why::Build => "构建失败".into(), Why::Flat => "Flatpak 出错".into(),
         // The log says it all.
         Why::Pacman(Trouble::Other(_)) => "pacman 出错".into(), Why::Pacman(t) => words(t),
     }
@@ -272,7 +279,7 @@ pub fn view(s: &App, l: &Look) -> El {
         (Page::Ask, f) => {
             let (title, name, new) = (s.title(), f.as_ref().map_or("", |f| &f.name), f.as_ref().map_or("", |f| &f.version));
             let n = match s.have() { Some(old) if old != new => format!("{old} → {new}"), _ => new.to_owned() };
-            let n = if name == title { n } else { format!("{name} {n}") };
+            let n = if name == title { n } else { format!("{name} {n}").trim_end().to_owned() };
             p.head(v, false, title, n, Cut::End)
         }
         _ => p.head(v, true, "不支持此安装包".into(), s.file_name.clone(), Cut::Middle),
@@ -293,7 +300,7 @@ pub fn view(s: &App, l: &Look) -> El {
             }
             Page::Match(o) => {
                 let (v, y) = p.note(v, UNDER + 4.0);
-                let t = col().grow(1.0).child(p.plain(s.title()).bold().w_full().cut(Cut::End)).child(p.small(format!("{} {} • {}", o.name, o.version, o.from)));
+                let t = col().grow(1.0).child(p.plain(s.title()).bold().w_full().cut(Cut::End)).child(p.small([&o.name, &o.version].map(String::as_str).join(" ").trim_end().to_owned() + " • " + &o.from));
                 let mut c = p.card(y).child(row().w_full().h(66.0 * k).px(14.0 * k).gap(14.0 * k).center_y().child(picture(s.face(CARD * k), CARD * k, l.ink)).child(t)).pb(if facts.is_empty() { 0.0 } else { 5.0 * k });
                 for (i, f) in facts.iter().enumerate() { c = c.child(p.rule()).child(p.fact(i, f, false, 29.0)); }
                 v.child(c)
@@ -322,7 +329,7 @@ pub mod tests {
         s
     }
     pub fn pages() -> Vec<(&'static str, Page, Option<usize>)> {
-        let offer = |but: Option<Trouble>, needs: usize| Page::Match(Box::new(Offer { title: Some("很长的名字".repeat(12)), name: "a-very-long-name-".repeat(6), version: "1.2.3-4".into(), from: "extra".into(), targets: vec![], plan: crate::pacman::Plan { items: (0..needs).map(|i| crate::check::Item { repo: "extra".into(), name: format!("lib-number-{i}"), version: "1".into() }).collect(), ..Default::default() }, recipes: vec![], makers: vec![], near: vec![], but, again: false, built: Arc::new(Mutex::new(vec![])) }));
+        let offer = |but: Option<Trouble>, needs: usize| Page::Match(Box::new(Offer { title: Some("很长的名字".repeat(12)), name: "a-very-long-name-".repeat(6), version: "1.2.3-4".into(), from: "extra".into(), targets: vec![], plan: crate::pacman::Plan { items: (0..needs).map(|i| crate::check::Item { repo: "extra".into(), name: format!("lib-number-{i}"), version: "1".into() }).collect(), ..Default::default() }, recipes: vec![], makers: vec![], near: vec![], but, again: false, built: Arc::new(Mutex::new(vec![])), flat: None }));
         let work = |doing, safe| Page::Work { doing: Some(doing), part: 0.5, safe };
         vec![
             ("reading", Page::Reading, None), ("ask", Page::Ask, None), ("a script", Page::Ask, Some(2)), ("needs", Page::Ask, Some(1)), ("search", Page::Search, None), ("match", offer(None, 0), None), ("match with more", offer(None, 30), None), ("but", offer(Some(Trouble::Breaks((0..9).map(|i| format!("program-{i}")).collect())), 0), None),
