@@ -6,7 +6,7 @@ pkgdesc='Installs package files and AppImages with a double click, and finds wha
 arch=('x86_64')
 license=('MIT')
 depends=('glibc' 'libgcc' 'wayland' 'fontconfig' 'freetype2' 'harfbuzz' 'libxkbcommon' 'librsvg' 'cairo' 'gdk-pixbuf2'
-         'glib2' 'hicolor-icon-theme' 'coreutils' 'libarchive' 'pacman' 'polkit' 'curl' 'bubblewrap' 'fakeroot' 'systemd' 'desktop-file-utils')
+         'glib2' 'hicolor-icon-theme' 'coreutils' 'libarchive' 'pacman' 'polkit' 'curl' 'bubblewrap' 'fakeroot' 'binutils' 'systemd' 'desktop-file-utils')
 optdepends=('flatpak: programs from Flathub')
 # The smallest build also needs a nightly Rust with its source: rustup component add rust-src
 makedepends=('cargo' 'git' 'lld')
