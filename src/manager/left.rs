@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use bowu_core::ops::Progress;
 
@@ -81,6 +81,35 @@ pub fn is_fair(home: &Path, p: &Path) -> bool {
     true
 }
 
+/// Where something is mounted, as the kernel lists it: a disk, or a folder that's somewhere else as well.
+fn mounts() -> Vec<PathBuf> { mounted(&std::fs::read("/proc/self/mountinfo").unwrap_or_default()) }
+fn mounted(list: &[u8]) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    list.split(|b| *b == b'\n').filter_map(|l| l.split(|b| *b == b' ').nth(4)).map(|p| {
+        let (mut v, mut i) = (vec![], 0);
+        // Blanks and the like come as three digits.
+        while i < p.len() { match p.get(i + 1..i + 4).filter(|_| p[i] == b'\\').and_then(|n| u8::from_str_radix(std::str::from_utf8(n).ok()?, 8).ok()) { Some(b) => { v.push(b); i += 4; } None => { v.push(p[i]); i += 1; } } }
+        PathBuf::from(std::ffi::OsString::from_vec(v))
+    }).collect()
+}
+/// Whether all of it is where it seems to be. Something that's mounted in there would go along, and so would a part of the disk that's kept by itself, as btrfs has them, which only shows by its number. What can't be looked into counts as one.
+fn is_whole(p: &Path, mounts: &[PathBuf], stop: &AtomicBool) -> bool {
+    let (Ok(real), Ok(top)) = (p.canonicalize(), p.symlink_metadata()) else { return false };
+    if mounts.iter().any(|m| m.starts_with(&real)) { return false; }
+    let mut v = if top.is_dir() { vec![real] } else { vec![] };
+    while let Some(d) = v.pop() {
+        if stop.load(Relaxed) { return false; }
+        let Ok(all) = std::fs::read_dir(&d) else { return false };
+        for e in all {
+            let Ok(e) = e else { return false };
+            if !e.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+            if !e.metadata().is_ok_and(|m| m.dev() == top.dev()) { return false; }
+            v.push(e.path());
+        }
+    }
+    true
+}
+
 /// What's there. `others` are what everything goes by that stays.
 pub fn find(home: &Path, own: &Names, others: &HashSet<String>, stop: &AtomicBool) -> Vec<Left> {
     let mut v: Vec<(PathBuf, bool)> = vec![];
@@ -97,6 +126,8 @@ pub fn find(home: &Path, own: &Names, others: &HashSet<String>, stop: &AtomicBoo
     for p in PLACES { look(&home.join(p), false); }
     look(home, true);
     v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let m = mounts();
+    v.retain(|(p, _)| is_whole(p, &m, stop));
     v.truncate(MOST);
     v.into_iter().map(|(path, sure)| Left { size: bowu_core::ops::total_size(&path, stop).0, path, sure }).collect()
 }
@@ -117,7 +148,7 @@ pub fn names(l: &Local) -> Names {
 /// What flatpak keeps for a program.
 pub fn of_flat(home: &Path, id: &str, stop: &AtomicBool) -> Vec<Left> {
     let path = home.join(".var/app").join(id);
-    if !crate::flat::is_id(id) || !is_fair(home, &path) { return vec![]; }
+    if !crate::flat::is_id(id) || !is_fair(home, &path) || !is_whole(&path, &mounts(), stop) { return vec![]; }
     vec![Left { size: bowu_core::ops::total_size(&path, stop).0, path, sure: true }]
 }
 
@@ -126,7 +157,7 @@ pub fn away(home: &Path, v: &[PathBuf], log: &dyn Fn(&str)) -> usize {
     v.iter().filter(|p| {
         // Gone already is as good.
         if p.symlink_metadata().is_err() { return false; }
-        let r = if is_fair(home, p) { bowu_core::trash::delete(p, &Progress::default()).map(|_| ()).map_err(|e| e.to_string()) } else { Err("?".into()) };
+        let r = if is_fair(home, p) && is_whole(p, &mounts(), &AtomicBool::new(false)) { bowu_core::trash::delete(p, &Progress::default()).map(|_| ()).map_err(|e| e.to_string()) } else { Err("?".into()) };
         log(&crate::formats::clean(&format!("trash: {}{}", p.display(), r.as_ref().err().map_or(String::new(), |e| format!(": {e}")))));
         r.is_err()
     }).count()
@@ -186,6 +217,44 @@ mod tests {
         assert!(!ok(".config/krita") && !ok(".cache/krita") && find(&h, &named(&["krita"]), &HashSet::new(), &AtomicBool::new(false)).is_empty());
         assert_eq!(away(&h, &[h.join(".ssh"), h.join(".config/krita"), h.join("gone")], &|_| {}), 2);
         assert!(h.join(".ssh/id").exists() && h.join("Documents/krita/x").exists());
+    }
+    /// The test itself once more, where one folder is another one and one is on another disk.
+    #[test]
+    fn what_is_mounted_in_there_stays() {
+        const ME: &str = "manager::left::tests::what_is_mounted_in_there_stays";
+        let all = [".local/share/Steam/a/steamapps", ".cache/steam/x y", ".steam", ".config/steam/a", ".var/app/com.valvesoftware.Steam/data"];
+        let Some(h) = std::env::var_os("SIMI_MOUNTED").map(PathBuf::from) else {
+            let (_d, h) = home();
+            for p in all { put(&h, &format!("{p}/own")); }
+            put(&h, "other/game");
+            let at = |p: &str| h.join(p);
+            let mut c = std::process::Command::new("bwrap");
+            c.args(["--dev-bind", "/", "/"]);
+            for p in [0, 2, 4] { c.arg("--bind").arg(at("other")).arg(at(all[p])); }
+            c.arg("--tmpfs").arg(at(all[1])).arg("--setenv").arg("SIMI_MOUNTED").arg(&h).arg("--setenv").arg("HOME").arg(&h).arg("--setenv").arg("XDG_DATA_HOME").arg(at("data")).arg("--");
+            // Not inside every other container.
+            if !c.arg("true").output().is_ok_and(|o| o.status.success()) { return; }
+            let mut c2 = std::process::Command::new("bwrap");
+            c2.args(c.get_args().take(c.get_args().count() - 1)).arg(std::env::current_exe().unwrap()).args([ME, "--exact", "--nocapture"]);
+            let o = c2.output().unwrap();
+            assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("1 passed"), "{}", String::from_utf8_lossy(&o.stderr));
+            assert!(h.join("other/game").exists() && all.iter().all(|p| h.join(p).join("own").exists()));
+            return;
+        };
+        let no = AtomicBool::new(false);
+        let v = find(&h, &named(&["steam"]), &HashSet::new(), &no);
+        assert_eq!(v.iter().map(|l| l.path.strip_prefix(&h).unwrap().to_str().unwrap()).collect::<Vec<_>>(), [".config/steam"]);
+        assert!(of_flat(&h, "com.valvesoftware.Steam", &no).is_empty());
+        // Those that were chosen before that was mounted.
+        assert_eq!(away(&h, &[h.join(".local/share/Steam"), h.join(".cache/steam"), h.join(".steam"), h.join(".var/app/com.valvesoftware.Steam")], &|_| {}), 4);
+        // One that nobody lists, as btrfs has them, is seen by its number.
+        assert!(!is_whole(&h.join(".cache/steam"), &[], &no) && is_whole(&h.join(".config/steam"), &[], &no));
+    }
+    #[test]
+    fn where_something_is_mounted() {
+        let l = b"36 35 98:0 /mnt1 /mnt\\0402/a\\134b rw,noatime master:1 - ext3 /dev/root rw\n37 35 0:5 / /h/x\\011y rw - tmpfs t rw\n\nbad\n";
+        assert_eq!(mounted(l), [Path::new("/mnt 2/a\\b"), Path::new("/h/x\ty")]);
+        assert!(mounts().contains(&PathBuf::from("/")));
     }
     #[test]
     fn odd_names() {
