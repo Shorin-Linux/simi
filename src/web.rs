@@ -32,6 +32,23 @@ pub fn list(url: &str, to: &Path, most: usize, seconds: u32, seen: Option<&Path>
     let o = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|_| Miss::Down)?;
     if o.status.success() { Ok(()) } else { Err(missed(&String::from_utf8_lossy(&o.stderr))) }
 }
+/// Several small ones at once over one connection, each into its own file. All of them or an error.
+pub fn several(all: &[(String, std::path::PathBuf)], most: usize, seconds: u32) -> Result<(), Miss> {
+    let mut c = curl(true);
+    bowu_core::process::die_with_us(&mut c);
+    c.args(["--compressed", "-A", "simi", "--parallel", "--parallel-max", "5", "--fail-early", "--max-time", &seconds.to_string(), "--max-filesize", &most.to_string(), "-w", "%{stderr}%{http_code}"]);
+    for (url, to) in all { c.arg("-o").arg(to).args(["--url", url]); }
+    let o = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|_| Miss::Down)?;
+    if o.status.success() { Ok(()) } else { Err(missed(&String::from_utf8_lossy(&o.stderr))) }
+}
+/// How large a file is, without fetching it. That's all some servers say about whether it's still the same.
+pub fn size(url: &str, seconds: u32) -> Option<u64> {
+    let mut c = curl(true);
+    bowu_core::process::die_with_us(&mut c);
+    // It gives up as soon as the server has said that it's more than nothing.
+    let o = c.args(["-A", "simi", "--max-time", &seconds.to_string(), "--max-filesize", "1", "-D", "-", "-o", "/dev/null", "--url", url]).stderr(Stdio::null()).output().ok()?;
+    long(&String::from_utf8_lossy(&o.stdout))
+}
 /// An answer to a question with these values, which are sent as a form would.
 pub fn ask(url: &str, values: &[(&str, &str)], most: usize, seconds: u32) -> Result<Vec<u8>, Miss> {
     use std::io::Write;
@@ -62,7 +79,8 @@ pub fn load(url: &str, to: &Path, head: &Path, browser: bool) -> Command {
     c
 }
 /// How large it will be, by the last answer in `head`.
-pub fn length(head: &Path) -> Option<u64> { std::fs::read_to_string(head).ok()?.lines().rev().find_map(|l| { let (k, v) = l.split_once(':')?; k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())? }).filter(|n| *n > 0) }
+pub fn length(head: &Path) -> Option<u64> { long(&std::fs::read_to_string(head).ok()?) }
+fn long(head: &str) -> Option<u64> { head.lines().rev().find_map(|l| { let (k, v) = l.split_once(':')?; k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())? }).filter(|n| *n > 0) }
 
 /// Values of a list of texts in the AUR's answer, just as much of JSON as that needs.
 #[derive(Clone, Debug, PartialEq)]

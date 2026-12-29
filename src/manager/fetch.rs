@@ -25,6 +25,10 @@ const SHORT: u32 = 30;
 /// When the lists were last asked for, by its own time.
 const CHECKED: &str = "checked";
 const POPULAR: &str = "popular";
+/// Which list of all names was seen last.
+const NAMES: &str = "names.tag";
+/// So long it's believed that a list of the same size is the same one.
+const WEEK: Duration = Duration::from_secs(7 * 86400);
 
 /// Whether something is older than that, or isn't there.
 fn is_old(p: &Path, age: Duration) -> bool {
@@ -66,29 +70,30 @@ fn official(cache: &Path) -> Result<bool, Miss> {
 /// VAUR has a list of what's safe, and one of what isn't. All others there are in the AUR it hasn't looked at.
 fn vaur(cache: &Path) -> Result<bool, Miss> {
     let [safe, bad, rest] = [0, 1, 2].map(|n| Aur::Vaur.lists()[n]);
-    let (one, two, three, names) = (Part::of(cache, safe), Part::of(cache, bad), Part::of(cache, rest), Part::of(cache, "names.gz"));
-    web::list(&format!("{VAUR}/packages-meta-v1.json.gz"), &one.0, MOST, LONG, None, None)?;
-    if !is_whole(&one.0) { return Err(Miss::Server); }
+    let (one, two, three, names, tag, seen) = (Part::of(cache, safe), Part::of(cache, bad), Part::of(cache, rest), Part::of(cache, "names.gz"), Part::of(cache, NAMES), cache.join(NAMES));
+    let (old, list) = (cache.join(safe), format!("{VAUR}/packages-meta-v1.json.gz"));
+    // It can't be asked whether that has changed, but only how large it is. As two may happen to be of the same size, that only counts for some days.
+    let same = !is_old(&old, WEEK) && web::size(&list, SHORT).is_some_and(|n| old.metadata().is_ok_and(|m| m.len() == n)) && is_whole(&old);
+    if !same { web::list(&list, &one.0, MOST, LONG, None, None)?; if !is_whole(&one.0) { return Err(Miss::Server); } }
+
+    unsafe_ones(cache, &two)?;
+    let all = format!("{AUR}/packages.gz");
+    let known_ones = cache.join(rest).is_file();
+    web::list(&all, &names.0, MOST, LONG, (same && known_ones).then_some(seen.as_path()), Some(&tag.0))?;
+    if names.0.metadata().map_or(0, |m| m.len()) == 0 {
+        // Nothing new anywhere.
+        if same && known_ones && std::fs::read(&two.0).is_ok_and(|b| std::fs::read(cache.join(bad)).is_ok_and(|o| o == b)) { return Ok(false); }
+        web::list(&all, &names.0, MOST, LONG, None, Some(&tag.0))?;
+    }
+
     let mut known = std::collections::HashSet::new();
-    let mut p = std::process::Command::new("/usr/bin/gzip").args(["-dc", "--"]).arg(&one.0).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|_| Miss::Down)?;
+    let mut p = std::process::Command::new("/usr/bin/gzip").args(["-dc", "--"]).arg(if same { &old } else { &one.0 }).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().map_err(|_| Miss::Down)?;
     if let Some(o) = p.stdout.take() { super::gather::names(o, |n| { known.insert(n); }); }
     p.wait().ok();
     // Something else came, though it's packed as well.
     if known.is_empty() { return Err(Miss::Server); }
+    for l in std::fs::read_to_string(&two.0).map_err(|_| Miss::Down)?.lines() { known.extend(Json::read(l).iter().flat_map(|j| j.list("rows")).filter_map(|r| r.text("Name")).map(str::to_owned)); }
 
-    let mut f = std::fs::File::create(&two.0).map_err(|_| Miss::Down)?;
-    let (mut page, mut pages) = (1, 1);
-    while page <= pages {
-        let s = web::get(&format!("{VAUR}/api/packages?status=unsafe&page={page}"), ANSWER, SHORT)?;
-        let s = String::from_utf8_lossy(&s);
-        let j = Json::read(&s).ok_or(Miss::Server)?;
-        pages = (j.number("pages").unwrap_or(1.0) as u32).min(PAGES);
-        known.extend(j.list("rows").iter().filter_map(|r| r.text("Name")).map(str::to_owned));
-        writeln!(f, "{}", s.trim()).map_err(|_| Miss::Down)?;
-        page += 1;
-    }
-
-    web::list(&format!("{AUR}/packages.gz"), &names.0, MOST, LONG, None, None)?;
     let o = std::process::Command::new("/usr/bin/gzip").args(["-dc", "--"]).arg(&names.0).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().map_err(|_| Miss::Down)?;
     if !o.status.success() { return Err(Miss::Server); }
     let all = String::from_utf8_lossy(&o.stdout);
@@ -99,8 +104,25 @@ fn vaur(cache: &Path) -> Result<bool, Miss> {
         for c in new.chunks(ASKED) { let s = web::ask(&format!("{AUR}/rpc/v5/info"), &c.iter().map(|n| ("arg[]", *n)).collect::<Vec<_>>(), ANSWER, SHORT)?; writeln!(f, "{}", String::from_utf8_lossy(&s).trim()).map_err(|_| Miss::Down)?; }
     }
     // All of them or none, as they only fit together.
-    one.done(cache, safe)?; two.done(cache, bad)?; three.done(cache, rest)?;
+    if !same { one.done(cache, safe)?; }
+    two.done(cache, bad)?; three.done(cache, rest)?;
+    tag.done(cache, NAMES).ok();
     Ok(true)
+}
+/// What VAUR takes for unsafe, a page in each line. The first one says how many there are, and those come together.
+fn unsafe_ones(cache: &Path, to: &Part) -> Result<(), Miss> {
+    let page = |n: u32| format!("{VAUR}/api/packages?status=unsafe&page={n}");
+    let first = web::get(&page(1), ANSWER, SHORT)?;
+    let pages = |j: &Json| (j.number("pages").unwrap_or(1.0) as u32).min(PAGES);
+    let read = |b: &[u8]| Json::read(&String::from_utf8_lossy(b)).filter(|j| j.get("rows").is_some()).ok_or(Miss::Server);
+    let count = pages(&read(&first)?);
+    let more: Vec<Part> = (2..=count).map(|n| Part::of(cache, &format!("unsafe-{n}"))).collect();
+    if !more.is_empty() { web::several(&(2..=count).zip(&more).map(|(n, p)| (page(n), p.0.clone())).collect::<Vec<_>>(), ANSWER, SHORT)?; }
+    let mut f = std::fs::File::create(&to.0).map_err(|_| Miss::Down)?;
+    let mut put = |b: &[u8]| { read(b)?; writeln!(f, "{}", String::from_utf8_lossy(b).trim().replace(['\n', '\r'], " ")).map_err(|_| Miss::Down) };
+    put(&first)?;
+    for p in &more { put(&std::fs::read(&p.0).map_err(|_| Miss::Server)?)?; }
+    Ok(())
 }
 /// What pacman takes as one.
 fn is_name(n: &str) -> bool { !n.is_empty() && n.len() < 256 && !n.starts_with(['-', '.']) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"@._+-".contains(&b)) }

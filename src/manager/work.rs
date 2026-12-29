@@ -21,6 +21,7 @@ pub enum Ask {
     /** Reads what there is from last time. */ Open,
     /** Makes the list anew if something it's from has changed, and fetches the AUR's first if that's older than this. */ Renew(Duration),
     /** Something may have been installed or removed. */ Look,
+    /** The AUR's lists are there, or can't be had. True if they're new. Only the thread that fetches them says so. */ Fetched(bool),
     /** From now on it's this AUR. */ Aur(Aur),
 }
 pub enum News {
@@ -32,13 +33,14 @@ const LIST: &str = "programs";
 /// So long after pacman has let go it's looked again whether somebody else has begun.
 const BUSY: Duration = Duration::from_millis(400);
 
-struct Worker<F: Fn(News)> { cache: PathBuf, aur: Aur, tell: F, /** Of the list the window has. */ stamp: Option<u64>, /** Of what's installed as the window knows it. */ own: Vec<(i64, i64)> }
+struct Worker<F: Fn(News)> { cache: PathBuf, aur: Aur, tell: F, /** Of the list the window has. */ stamp: Option<u64>, /** Of what's installed as the window knows it. */ own: Vec<(i64, i64)>, /** For what's fetched meanwhile. */ me: mpsc::Sender<Ask>, /** Whose lists are coming just now, and what else was asked for since. */ comes: Option<Aur>, then: Option<Duration> }
 
 /// Starts it. What comes of it is told on that thread.
 pub fn start(cache: PathBuf, aur: Aur, tell: impl Fn(News) + Send + 'static) -> mpsc::Sender<Ask> {
     let (to, from) = mpsc::channel();
+    let me = to.clone();
     std::thread::spawn(move || {
-        let mut w = Worker { cache, aur, tell, stamp: None, own: vec![] };
+        let mut w = Worker { cache, aur, tell, stamp: None, own: vec![], me, comes: None, then: None };
         while let Ok(a) = from.recv() { w.go(a); }
     });
     to
@@ -57,11 +59,20 @@ impl<F: Fn(News)> Worker<F> {
                 self.gather();
             }
             Ask::Renew(age) => {
-                sweep(&self.cache);
+                if self.comes.is_none() { sweep(&self.cache); }
                 // What's there on this machine comes first: the AUR may take a while.
                 self.gather();
-                // Without a network it stays as it is, and it's tried again with the next start.
-                if fetch::lists_are_old(&self.cache, self.aur, age) && fetch::lists(&self.cache, self.aur).is_ok() { self.gather(); }
+                if let Some(a) = self.comes { if a != self.aur { self.then = Some(age); } return; }
+                if !fetch::lists_are_old(&self.cache, self.aur, age) { return (self.tell)(News::Done); }
+                // Something may be installed meanwhile, which mustn't wait for that. Without a network it stays as it is, and it's tried again with the next start.
+                let (cache, aur, me) = (self.cache.clone(), self.aur, self.me.clone());
+                self.comes = Some(aur);
+                std::thread::spawn(move || { let new = fetch::lists(&cache, aur).is_ok_and(|n| n); me.send(Ask::Fetched(new)).ok(); });
+            }
+            Ask::Fetched(new) => {
+                self.comes = None;
+                if new { self.gather(); }
+                if let Some(age) = self.then.take() { return self.go(Ask::Renew(age)); }
                 (self.tell)(News::Done);
             }
         }

@@ -427,7 +427,7 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
     let mut groups: HashMap<u32, Vec<u32>> = HashMap::new();
     for i in 0..v.len() as u32 { let r = g.of(i); if r != i || place.contains_key(&i) || i >= flat { let l = groups.entry(r).or_insert_with(|| vec![r]); if r != i { l.push(i); } } }
     for (i, d) in v.iter_mut().enumerate() { d.rec.lead = i as u32; }
-    let (mut common, intro): (Vec<_>, HashMap<&str, &str>) = (vec![], front::intro().collect());
+    let (mut common, intro): (Vec<_>, HashMap<&str, (&str, Option<&str>)>) = (vec![], front::intro().collect());
     for l in groups.values_mut() {
         l.sort_by_key(|i| { let d = &v[*i as usize]; let k = match sources[d.rec.source as usize].kind { Kind::Repo => 0, Kind::Aur => 1, Kind::Flat => 2 }; (!matches!(d.rec.mark, 0 | UNSEEN), place.get(i).map_or(usize::MAX, |p| p.1), k, if k == 1 { u32::MAX - d.rec.votes } else { 0 }, *i) });
         let row = l.iter().find_map(|i| place.get(i)).map(|p| p.0);
@@ -435,8 +435,9 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
         // What one of them knows is true of all. What comes first counts more, and what we say ourselves most.
         let get = |f: fn(&Draft) -> bool| l.iter().map(|i| &v[*i as usize]).find(|d| f(d)).cloned().unwrap_or_default();
         let (known, icon, cat) = (get(|d| d.rec.flags & PROGRAM != 0), get(|d| !d.icon.is_empty()).icon, get(|d| d.rec.cat > 0).rec.cat);
+        let told = l.iter().find_map(|i| intro.get(v[*i as usize].name.as_str()));
         // In their own words, if they have any for this user, and otherwise in ours.
-        let about = Some(get(|d| !d.about.is_empty()).about).filter(|a| !a.is_empty()).or_else(|| l.iter().find_map(|i| intro.get(v[*i as usize].name.as_str())).map(|s| s.to_string())).unwrap_or_default();
+        let about = Some(get(|d| !d.about.is_empty()).about).filter(|a| !a.is_empty()).or_else(|| told.map(|t| t.0.to_owned())).unwrap_or_default();
         for (n, i) in l.iter().enumerate() {
             let d = &mut v[*i as usize];
             (d.rec.lead, d.rec.next) = (l[0], l.get(n + 1).copied().unwrap_or(NONE));
@@ -445,6 +446,8 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
             if d.rec.cat == 0 { d.rec.cat = cat; }
             if d.title.is_empty() { (d.title, d.alias) = (known.title.clone(), known.alias.clone()); }
             if d.about.is_empty() { d.about = about.clone(); }
+            // The whole name still finds it.
+            if let Some(short) = told.and_then(|t| t.1) { let long = std::mem::replace(&mut d.title, short.into()); if d.alias.is_empty() { d.alias = long; } }
             if let Some(r) = row.map(|n| &front[n]) { if d.alias.is_empty() { d.alias = known.alias.clone(); } d.title = r.title.clone(); d.about = r.about.clone(); d.rec.cat = r.cat; d.rec.flags |= PROGRAM | COMMON; }
         }
     }

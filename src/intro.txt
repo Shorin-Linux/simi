@@ -1,4 +1,4 @@
-# 软件的中文介绍（草稿）：Flathub 名称 | 介绍。不在常用名单里、自己又没有中文介绍的软件用。
+# 软件的中文介绍（草稿）：Flathub 名称 | 介绍 | 短名称。不在常用名单里、自己又没有中文介绍的软件用。短名称可以不写，名称太长、卡片上放不下时才用。
 com.brave.Browser | 自带广告拦截的浏览器
 app.zen_browser.zen | 基于 Firefox 的浏览器
 io.github.Faugus.faugus-launcher | 运行 Windows 游戏
@@ -31,7 +31,7 @@ it.mijorus.gearlever | 管理 AppImage
 net.cozic.joplin_desktop | 开源笔记
 org.gnome.NetworkDisplays | 无线投屏
 me.proton.Pass | 密码管理
-org.onlyoffice.desktopeditors | 开源办公套件
+org.onlyoffice.desktopeditors | 开源办公套件 | ONLYOFFICE
 org.jellyfin.JellyfinDesktop | 影音库客户端
 com.anydesk.Anydesk | 远程桌面
 com.mattjakeman.ExtensionManager | 管理 GNOME 扩展

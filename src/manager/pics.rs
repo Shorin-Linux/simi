@@ -16,6 +16,8 @@ use super::signs::Sign;
 use super::stock::Stock;
 use crate::pictures::{Got, Pictures, Want};
 
+/// Those that come with this program, by the package's name.
+const OURS: &str = "/usr/share/simi/apps";
 /// So many bytes of icons nobody looks at just now are kept.
 const KEPT: usize = 4 << 20;
 /// And so many places of files.
@@ -85,7 +87,7 @@ impl Pics {
         let bare = MAKES.iter().find_map(|m| name.strip_suffix(m)).unwrap_or(name);
         let title = super::gather::slug(s.title(i));
         let id = s.id(i);
-        self.icons.find(&[id, name, bare, &title].iter().copied().filter(|n| !n.is_empty() && !n.contains('/')).collect::<Vec<_>>(), size, px)
+        self.icons.find(&[id, name, bare, &title].iter().copied().filter(|n| !n.is_empty() && !n.contains('/')).collect::<Vec<_>>(), size, px).or_else(|| ours(s, i))
     }
 
     pub fn take(&self, g: Got) {
@@ -115,6 +117,11 @@ impl Pics {
     }
 }
 
+/// Our own icon for a common program from the AUR, which nobody else has one for while it isn't installed.
+fn ours(s: &Stock, i: u32) -> Option<PathBuf> {
+    let all = std::iter::once(i).chain(s.same(i));
+    all.filter(|i| s.kind(*i) != super::shelf::Kind::Flat).map(|i| Path::new(OURS).join(format!("{}.png", s.name(i)))).find(|f| f.is_file())
+}
 /// The file for a place with a `*` for its size: the smallest that's large enough, or the largest there is.
 fn sized(p: &str, px: u32) -> Option<PathBuf> {
     let Some((head, tail)) = p.split_once('*') else { return Some(PathBuf::from(p)).filter(|p| p.exists()) };
@@ -136,6 +143,18 @@ mod tests {
         let at = |n: &str, px| sized(&format!("{}/*/{n}.png", d.path().display()), px).map(|p| p.strip_prefix(d.path()).unwrap().to_string_lossy().into_owned());
         assert_eq!([at("a", 40), at("a", 48), at("a", 50), at("a", 300), at("b", 112), at("c", 40)].map(|p| p.unwrap_or_default()), ["48x48/a.png", "48x48/a.png", "128x128/a.png", "128x128/a.png", "64x64/b.png", ""]);
         assert_eq!((sized("/nowhere/*/a.png", 40), sized("/nowhere/a.png", 40)), (None, None));
+    }
+    /// SIMI_LIST=<file> SIMI_ICONS=<theme> cargo test --release -p simi -- --ignored --nocapture the_common_ones_have
+    #[test]
+    #[ignore = "needs a list, and reads this system"]
+    fn the_common_ones_have_a_face() {
+        let shelf = crate::manager::shelf::Shelf::open(Path::new(&std::env::var("SIMI_LIST").unwrap())).unwrap();
+        let s = Stock::new(shelf, vec![]);
+        let p = Pics::new(&std::env::var("SIMI_ICONS").unwrap_or_default(), Pictures::with(crate::home::tests::painter, |_| std::time::Duration::from_secs(5), |_| ()));
+        for r in crate::manager::front::all() {
+            let i = r.from.iter().find_map(|f| { let n = f[0].strip_prefix(crate::manager::front::FLAT); s.find(n.is_some(), n.unwrap_or(&f[0])) });
+            println!("{:20} {}", r.title, i.map_or("nowhere".into(), |i| format!("{} {:?}", s.name(i), p.look(&s, i, 40.0, 80))));
+        }
     }
     #[test]
     fn only_so_many_are_kept() {
