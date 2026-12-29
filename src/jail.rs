@@ -13,6 +13,8 @@ use std::process::Command;
 use bowu_core::ops::Progress;
 use bowu_core::process;
 
+use crate::door::{self, Door};
+
 /// Where what was built before is unpacked, for what's built with it.
 pub const WITH: &str = "with";
 /// The user's workroom has these, and in there they're in /build. Only what runs with `writes` can change one.
@@ -44,7 +46,7 @@ pub fn jail_with(d: &Path, with: bool) -> Command {
 }
 /// It may also write to this folder of the workroom, which goes on being one of ours.
 pub fn writes(c: &mut Command, d: &Path, name: &str) { c.arg("--bind").arg(d.join(name)).arg(Path::new("/build").join(name)); }
-/// The same with the network. It's this computer's own, where programs may listen that ask nobody who they are because they're at no path. Those stay out of reach.
+/// The same with the network, for programs of the system's that are told where to go. It's this computer's own, where others may listen that ask nobody who they are because they're at no path. Those stay out of reach. What a stranger wrote gets a `Door`.
 pub fn online(mut c: Command) -> Command {
     c.arg("--share-net");
     for f in ["/etc/resolv.conf", "/etc/hosts", "/etc/gai.conf"] { c.args(["--ro-bind-try", f, f]); }
@@ -103,11 +105,13 @@ impl Run {
         for (n, _) in OWN { fs::create_dir(at.join(n))?; }
         Ok(Run { d: d.into(), at })
     }
-    /// `c` is one of the jails above.
-    pub fn makepkg(&self, mut c: Command, args: &[&str], p: &Progress, tick: impl Fn(u32), line: impl Fn(&str) + Sync) -> io::Result<(bool, String)> {
+    /// `c` is one of the jails above. With `out` there's a way to the internet. Whether something couldn't be reached there comes last.
+    pub fn makepkg(&self, mut c: Command, out: bool, args: &[&str], p: &Progress, tick: impl Fn(u32), line: impl Fn(&str) + Sync) -> io::Result<(bool, String, bool)> {
         for (n, to) in OWN { c.arg("--bind").arg(self.at.join(n)).arg(to); }
         writes(&mut c, &self.d, "from");
-        run(c, &[&["bash", "-c", MAKE, "simi"], args].concat(), p, tick, line)
+        let door = if out { c.arg("--share-net"); for (k, v) in door::told() { c.args(["--setenv", k, &v]); } Some(Door::new(&mut c)?) } else { None };
+        let (well, said) = run(c, &[&["bash", "-c", MAKE, "simi"], args].concat(), p, tick, line)?;
+        Ok((well, said, door.is_some_and(|d| d.is_lost())))
     }
     /// The packages it has made that can be one of these, the open files themselves.
     pub fn made(&self, names: &[String]) -> io::Result<Vec<File>> {

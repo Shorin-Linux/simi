@@ -6,6 +6,7 @@ mod audit;
 mod aur;
 mod brush;
 mod check;
+mod door;
 mod entry;
 mod find;
 mod flat;

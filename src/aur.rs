@@ -407,7 +407,7 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[Before], p: &Progress, tel
     // It has what it needs of it, and can't ask for more.
     if far.iter().any(|f| f.at.is_some()) { own.push("--holdver"); }
     let run = Run::new(d).map_err(|e| disk(&e))?;
-    let (ok, out) = run.makepkg(jail_with(d, d.join(WITH).is_dir()), &own, p, |_| {}, log).map_err(|e| other(&e))?;
+    let (ok, out, _) = run.makepkg(jail_with(d, d.join(WITH).is_dir()), false, &own, p, |_| {}, log).map_err(|e| other(&e))?;
     if stopped() { return Err(other(&"")); }
     if !ok { return Err(if FULL.iter().any(|s| out.contains(s)) { Trouble::Space } else if out.contains("did not pass the validity check") { /* What's there now is another version. */ Trouble::Gone } else { Trouble::Other(String::new()) }); }
     let mut made = vec![];

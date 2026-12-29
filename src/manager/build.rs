@@ -80,13 +80,13 @@ fn keys(d: &Path, r: &Recipe, i: &Info, log: &(dyn Fn(&str) + Sync)) {
         if let Ok(mut c) = c.spawn() { if let Some(mut i) = c.stdin.take() { i.write_all(&b).ok(); } c.wait().ok(); }
     }
 }
-/// Why makepkg didn't go on, by what it says.
-fn failed(out: &str) -> Why {
+/// Why makepkg didn't go on, by what it says. `lost` if something couldn't be reached.
+fn failed(out: &str, lost: bool) -> Why {
     let has = |s: &str| out.contains(s);
     if FULL.iter().any(|s| has(s)) { return Why::Pacman(Trouble::Space); }
     if has("PGP signatures could not be verified") { return Why::Say("无法验证源文件的签名".into()); }
     if has("did not pass the validity check") { return Why::Say("下载的文件与构建文件中的校验值不符".into()); }
-    if (has("Failure while downloading") || has("Failure while updating") || has("Failure while cloning")) && ALONE.iter().any(|s| has(s)) { return Why::Pacman(Trouble::Offline); }
+    if (has("Failure while downloading") || has("Failure while updating") || has("Failure while cloning")) && (lost || ALONE.iter().any(|s| has(s))) { return Why::Pacman(Trouble::Offline); }
     if has("Failure while downloading") || has("Failure while cloning") { return Why::Say("源文件下载失败".into()); }
     Why::Build
 }
@@ -132,9 +132,9 @@ pub fn build(r: &Recipe, names: &[String], before: &[Before], p: &Progress, tell
             *l = (Instant::now(), have, if l.2 == 0 { now } else { (l.2 * 3 + now) / 4 });
             tell(Step::Load(have, None, l.2));
         };
-        let (ok, out) = run()?.makepkg(jail::online(jail::jail(d)), &["--verifysource", "--skippgpcheck"], p, tick, log).map_err(|e| bad(&e))?;
+        let (ok, out, lost) = run()?.makepkg(jail::jail(d), true, &["--verifysource", "--skippgpcheck"], p, tick, log).map_err(|e| bad(&e))?;
         stop()?;
-        if !ok { return Err(failed(&out)); }
+        if !ok { return Err(failed(&out, lost)); }
     }
     tell(Step::Build);
     aur::lay(d, &mut r.info.needs(names), before).ok_or(Why::Build)?;
@@ -148,10 +148,10 @@ pub fn build(r: &Recipe, names: &[String], before: &[Before], p: &Progress, tell
         // Some try again and again before they give up, so that's seen as soon as it's said.
         let (this, asks) = (Progress::default(), AtomicBool::new(false));
         let hear = |l: &str| { log(l); if !net && ALONE.iter().any(|s| l.contains(s)) { asks.store(true, Relaxed); this.cancel.store(true, Relaxed); } };
-        let (ok, out) = run.makepkg(if net { jail::online(c) } else { c }, &own, &this, |_| if p.cancel.load(Relaxed) { this.cancel.store(true, Relaxed); }, hear).map_err(|e| bad(&e))?;
+        let (ok, out, lost) = run.makepkg(c, net, &own, &this, |_| if p.cancel.load(Relaxed) { this.cancel.store(true, Relaxed); }, hear).map_err(|e| bad(&e))?;
         stop()?;
         if ok { break run; }
-        if !asks.load(Relaxed) { return Err(failed(&out)); }
+        if !asks.load(Relaxed) { return Err(failed(&out, lost)); }
         // Most don't say so beforehand.
         net = true;
     };
@@ -181,8 +181,8 @@ mod tests {
         let (far, rest) = sources(&r.info);
         assert_eq!((far.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), rest), (vec!["a.tar.gz", "b.zip", "a.tar.gz.sig"], true));
         assert_eq!(["a.tar.gz.sig", "https://a/b.asc?raw=1", "Release.sig::http://a/Release.gpg", "p::git+https://x/p#tag=1?signed", "a.tar", "signed.tar", "x::https://a/b.asc"].map(is_signed), [true, true, true, true, false, false, false]);
-        assert_eq!(failed("curl: (6) Could not resolve host: x\n==> ERROR: Failure while downloading https://x"), Why::Pacman(Trouble::Offline));
-        assert_eq!(failed("==> ERROR: A failure occurred in build()."), Why::Build);
+        assert_eq!(failed("curl: (6) Could not resolve host: x\n==> ERROR: Failure while downloading https://x", false), Why::Pacman(Trouble::Offline));
+        assert_eq!(failed("==> ERROR: A failure occurred in build().", true), Why::Build);
     }
     #[test]
     fn what_has_a_network_at_once() {
@@ -216,7 +216,7 @@ package_two-more() { install -Dm644 /dev/null "$pkgdir/usr/share/two-more"; }
         assert!(b.as_ref().is_ok_and(|b| b.1.len() == 2), "{:?}\n{}", b.map(|_| ()), log.lock().unwrap());
         assert!(matches!(of(&r, &["other"]), Err(Why::Say(_))));
         // Only once it says that it can't do without does it get a network, and then still nobody else's servers.
-        r.files[0].bytes = build.replace("getent hosts example.org && return 1;", "[[ -e /etc/resolv.conf ]] || { echo 'Could not resolve host: x'; sleep 100; return 1; };").into();
+        r.files[0].bytes = build.replace("getent hosts example.org && return 1;", "[[ -n $https_proxy ]] || { echo 'Could not resolve host: x'; sleep 100; return 1; };").into();
         log.lock().unwrap().clear();
         let since = Instant::now();
         let b = of(&r, &["two"]);
@@ -236,7 +236,7 @@ package_two-more() { install -Dm644 /dev/null "$pkgdir/usr/share/two-more"; }
         (b, log.into_inner().unwrap())
     }
     /// Once more, and this time with a network, as if it had to be.
-    const AGAIN: &str = "[[ -e /etc/resolv.conf || -n $https_proxy ]] || { echo 'Could not resolve host: x'; sleep 60; }";
+    const AGAIN: &str = "[[ -n $https_proxy ]] || { echo 'Could not resolve host: x'; sleep 60; }";
     fn home() -> std::path::PathBuf {
         assert!(std::env::var_os("SIMI_BOX").is_some(), "only in a system made for that");
         let h = bowu_core::home();
@@ -321,6 +321,21 @@ package_two-more() { install -Dm644 /dev/null "$pkgdir/usr/share/two-more"; }
             let (b, log) = tried(&hostile(body, more), &[]);
             assert!(b.is_err(), "{body} {more}\n{log}");
         }
+    }
+    /// With a network it gets to the internet, and to nobody on this computer or beside it.
+    #[test]
+    #[ignore = "builds a package and needs the internet: only in a system made for that"]
+    fn it_only_reaches_the_internet() {
+        home();
+        let l = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        l.set_nonblocking(true).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let own = "$(python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect((\"192.0.2.1\", 9)); print(s.getsockname()[0])')";
+        let body = format!("{AGAIN}\nfor h in 127.0.0.1 localhost 0.0.0.0 10.0.0.1 192.168.1.1 {own} {}; do for p in '' '-x http://127.0.0.1:3128'; do for s in http https; do curl -sSf -m 5 $p $s://$h:{port}/ && echo reached; done; done; done\ncurl -sSf https://archlinux.org/ > /dev/null && echo well\ncurl -sSf http://archlinux.org/ -o /dev/null && echo plain\ngit ls-remote -q https://aur.archlinux.org/simi-no-such.git; git ls-remote https://github.com/libarchive/libarchive.git HEAD | grep -q HEAD && echo git",
+            std::net::UdpSocket::bind("0.0.0.0:0").and_then(|s| { s.connect("192.0.2.1:9")?; s.local_addr() }).map_or(String::new(), |a| a.ip().to_string()));
+        let (b, log) = tried(&hostile(&body, ""), &[]);
+        assert!(b.is_ok() && !log.contains("reached") && ["well", "plain", "git"].iter().all(|w| log.lines().any(|l| l == *w)), "{log}");
+        assert!(l.accept().is_err());
     }
     /// Whatever it leaves is gone afterwards.
     #[test]
