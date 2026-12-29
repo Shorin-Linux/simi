@@ -2,7 +2,7 @@
 //!
 //! It believes nothing it's told. Its only argument says what it was allowed to do: `install`, for the window about one file, or `manage`, for the one about all software. A job comes in as lines on stdin, an answer goes out as lines on stdout. Two jobs there always are: `get`, packages from pacman's own repositories, and `put`, package files whose bytes follow the job. Whoever may manage can also `drop` packages, `renew` everything the repositories have in a newer version, and see installed ones go that a new one can't be together with. No path ever comes in, so there's none to swap. The files are copied to where only root gets, and their sums compared with those of what the user was shown. Before pacman changes anything, what it's about to do is compared with what the user has agreed to, and it's never asked to do more. That goes for what would be removed as well.
 //!
-//! Updates are all or nothing: what's in pacman's own lists of the repositories always fits what's installed. The new lists are fetched into a copy, which is also what everything is downloaded by. They only take the place of pacman's when it's about to write, and the old ones come back if it doesn't.
+//! Updates are all or nothing: what's in pacman's own lists of the repositories always fits what's installed. The new lists are fetched into a copy, which is also what everything is downloaded by. They only take the place of pacman's when it's about to write, all of them or none, and the old ones come back if it doesn't.
 //!
 //! Two things it does on its own. What it installed only for building goes again at the end, however that came. As long as another one of these runs, whose window may be building with it, it's only remembered, and the last of them removes it. And what an installation left behind that was cut off is put in order, if it's about the same package.
 
@@ -29,6 +29,8 @@ const TOOLS: &str = "tools";
 /// Every one of these has a share in this as long as it runs, so that the last one knows that it is.
 const RUNS: &str = "/run/simi.lock";
 const SYNC: &str = "/var/lib/pacman/sync";
+/// Beside pacman's lists while ours are in their place: ours again in `new`, and in `old` what was there before. On the same disk, so that it takes no room to put one in the other's place.
+const SWAP: &str = "/var/lib/pacman/sync/.simi";
 /// Where the packages that say whose signatures are good have those.
 const KEYS: &str = "usr/share/pacman/keyrings/";
 /// What pacman says, and what's said then.
@@ -261,15 +263,20 @@ impl Job {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         if !keys.is_empty() && let Ok((_, l)) = self.now(&how("-S"), &names, &keys) {
             pacman(&how("-Sw"), &names, Some(input), &l)?;
-            self.again(input, |_| lists.with(|| pacman(&["-S"], &names, None, &[])))?;
             rest.retain(|i| !keys.contains(i));
-            if rest.is_empty() { lists.lay(); return Ok(()); }
+            self.again(input, |_| lists.with(|| {
+                self.now(&["-S"], &names, &keys)?;
+                let r = pacman(&["-S"], &names, None, &[]);
+                if rest.is_empty() && (r.is_ok() || are_any(&keys)) { lists.stay(); }
+                r
+            }))?;
+            if rest.is_empty() { return Ok(()); }
             loads = self.now(&how("-Su"), &torn, &rest)?.1;
         }
         if loads.iter().any(|l| l.0 > 0) { pacman(&how("-Suw"), &torn, Some(input), &loads)?; }
-        self.again(input, |input| {
-            // Still what it was before all that was downloaded.
-            let (now, loads) = self.now(&how("-Su"), &torn, &rest)?;
+        self.again(input, |input| lists.with(|| {
+            // Still what it was before all that was downloaded, and by the lists pacman is going to write by.
+            let (now, loads) = self.now(&["-Su"], &torn, &rest)?;
             if input.wants_out() { return Err(No("stopped".into())); }
             let stores = stores();
             let files: Vec<PathBuf> = now.iter().zip(&loads).filter(|(i, _)| cut.contains(&i.name)).filter_map(|(_, l)| stores.iter().map(|s| s.join(&l.1)).find(|p| p.exists())).collect();
@@ -277,16 +284,14 @@ impl Job {
             let mut a = vec!["-Su"];
             for o in &over { a.extend(["--overwrite", o]); }
             say("write");
-            lists.with(|| {
-                let r = pacman_told(&a, &torn, None, &[], Some(&self.gone));
-                // Even if it failed half way, what's there now is from the new lists.
-                if r.is_ok() || are_any(&rest) { lists.stay(); }
-                r
-            })?;
-            for i in &self.plan { fs::remove_dir_all(Path::new(HOME).join("left").join(&i.name)).ok(); }
-            fs::remove_dir(Path::new(HOME).join("left")).ok();
-            Ok(())
-        })
+            let r = pacman_told(&a, &torn, None, &[], Some(&self.gone));
+            // Even if it failed half way, what's there now is from the new lists.
+            if r.is_ok() || are_any(&rest) { lists.stay(); }
+            r
+        }))?;
+        for i in &self.plan { fs::remove_dir_all(Path::new(HOME).join("left").join(&i.name)).ok(); }
+        fs::remove_dir(Path::new(HOME).join("left")).ok();
+        Ok(())
     }
     fn go(&self, op: &str, what: &[&str], input: &mut Input, brought: &mut Vec<Brought>) -> R<()> {
         let cut = mend(&self.plan)?;
@@ -330,33 +335,77 @@ impl Lists {
         let l = Lists { own: Folder::new()?, stays: Cell::new(false) };
         let to = l.dir();
         // Whom pacman has download them has to get there. There's nothing to see on the way.
-        fs::create_dir_all(to.join("sync")).and_then(|()| fs::create_dir(l.was())).and_then(|()| std::os::unix::fs::symlink(LOCAL, to.join("local"))).map_err(|e| disk(&e))?;
+        fs::create_dir_all(to.join("sync")).and_then(|()| std::os::unix::fs::symlink(LOCAL, to.join("local"))).map_err(|e| disk(&e))?;
         // Those that are still the same aren't sent again.
-        for f in lists(Path::new(SYNC)) { copy(&f, &to.join("sync")).and_then(|()| copy(&f, &l.was())).map_err(|e| disk(&e))?; }
+        for f in lists(Path::new(SYNC)) { copy(&f, &to.join("sync")).map_err(|e| disk(&e))?; }
         Ok(l)
     }
     fn dir(&self) -> PathBuf { self.own.0.join("db") }
-    fn was(&self) -> PathBuf { self.own.0.join("was") }
     fn arg(&self) -> String { format!("--dbpath={}", self.dir().display()) }
-    /// Does something with the new ones in pacman's place. If they don't stay the old ones come back, so that nobody installs anything by lists that don't fit the system.
+    /// Does something with the new ones in pacman's place, if all of them could be put there. If they don't stay the old ones come back, so that nobody installs anything by lists that don't fit the system.
     fn with<T>(&self, how: impl FnOnce() -> R<T>) -> R<T> {
         self.stays.set(false);
-        self.lay();
+        let _swap = swap(&self.dir().join("sync"))?;
         let r = how();
-        if !self.stays.get() { self.take_back(); }
-        r
+        if self.stays.get() { fs::remove_dir_all(SWAP).ok(); return r; }
+        match (swap_back(), r) { (Err(No(e)), Err(r)) => { say(&format!("say error: {SYNC}: {e}")); Err(r) } (b, r) => b.and(r) }
     }
     fn stay(&self) { self.stays.set(true); }
-    fn lay(&self) { for f in lists(&self.dir().join("sync")) { copy(&f, Path::new(SYNC)).ok(); } }
-    fn take_back(&self) {
-        for f in lists(&self.dir().join("sync")) {
+}
+/// Puts these lists in the place of pacman's, all or none. It's ours for as long as what comes back is there.
+fn swap(from: &Path) -> R<File> {
+    let _held = Held::new()?;
+    settle()?;
+    let (to, part) = (Path::new(SYNC), Path::new(SYNC).join(".simi-part"));
+    let (new, old) = (part.join("new"), part.join("old"));
+    // Everything that needs room comes before anything is changed. The old ones get a second name.
+    let ready = || {
+        if part.exists() { fs::remove_dir_all(&part)?; }
+        fs::create_dir_all(&new).and_then(|()| fs::create_dir(&old))?;
+        for f in lists(from) {
             let Some(n) = f.file_name() else { continue };
-            let (there, old) = (Path::new(SYNC).join(n), self.was().join(n));
-            // Somebody else has fetched newer ones meanwhile.
-            if !is_same(&there, &f) { continue; }
-            if old.exists() { copy(&old, Path::new(SYNC)).ok(); } else { fs::remove_file(&there).ok(); }
+            if is_same(&to.join(n), &f) { continue; }
+            copy(&f, &new)?;
+            File::open(new.join(n))?.sync_all()?;
+            if to.join(n).exists() { fs::hard_link(to.join(n), old.join(n))?; }
         }
+        // A list that isn't signed any more.
+        for f in lists(to) { if let (Some(n), Some(l)) = (f.file_name(), f.file_stem()) && f.extension().is_some_and(|x| x == "sig") && new.join(l).exists() && !from.join(n).exists() { fs::hard_link(&f, old.join(n))?; } }
+        let d = File::open(&part)?;
+        d.try_lock()?;
+        for d in [&new, &old, &part] { File::open(d)?.sync_all()?; }
+        fs::rename(&part, SWAP)?;
+        File::open(to)?.sync_all()?;
+        Ok(d)
+    };
+    let d = ready().map_err(|e: std::io::Error| { fs::remove_dir_all(&part).ok(); disk(&e) })?;
+    let (new, old, by) = (Path::new(SWAP).join("new"), Path::new(SWAP).join("old"), to.join(".simi-list"));
+    let lay = || {
+        for f in lists(&new) { let Some(n) = f.file_name() else { continue }; fs::remove_file(&by).ok(); fs::hard_link(&f, &by).and_then(|()| fs::rename(&by, to.join(n)))?; }
+        for f in lists(&old) { if let Some(n) = f.file_name() && !new.join(n).exists() { fs::remove_file(to.join(n))?; } }
+        File::open(to)?.sync_all()
+    };
+    if let Err(e) = lay() { fs::remove_file(&by).ok(); swap_back()?; return Err(disk(&e)); }
+    Ok(d)
+}
+/// What was left of one that was cut off goes. It's only for whoever has pacman's lock.
+fn settle() -> R<()> {
+    let Ok(d) = File::open(SWAP) else { return Ok(()) };
+    if d.try_lock().is_err() { return Err(No(LOCKED.1.into())); }
+    fs::remove_dir_all(SWAP).map_err(|e| disk(&e))
+}
+/// What was there before comes back.
+fn swap_back() -> R<()> {
+    let (new, old) = (Path::new(SWAP).join("new"), Path::new(SWAP).join("old"));
+    let which = |p: &Path| fs::symlink_metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let mut r = Ok(());
+    for n in lists(&new).iter().chain(&lists(&old)).filter_map(|f| f.file_name()).collect::<BTreeSet<_>>() {
+        let (there, old) = (Path::new(SYNC).join(n), old.join(n));
+        // It never got there, or somebody else has fetched a newer one meanwhile.
+        if which(&there) != which(&new.join(n)) { continue; }
+        if let Err(e) = if old.exists() { fs::rename(&old, &there) } else { fs::remove_file(&there) } { r = Err(disk(&e)); }
     }
+    r.and_then(|()| fs::remove_dir_all(SWAP).map_err(|e| disk(&e)))
 }
 /// By how long they are and when they're from.
 fn is_same(a: &Path, b: &Path) -> bool { let of = |p: &Path| fs::metadata(p).ok().map(|m| (m.len(), m.mtime(), m.mtime_nsec())); of(a).is_some_and(|m| of(b) == Some(m)) }
