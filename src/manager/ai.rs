@@ -59,27 +59,32 @@ pub fn ask(w: &Who, rules: &str, text: &str, p: &Progress) -> Result<String, Str
     // There's nothing for it where it runs.
     std::fs::create_dir(d.join("empty")).map_err(|e| e.to_string())?;
     let input = put("text", text)?;
-    let mut c = Command::new(bin);
-    c.current_dir(d.join("empty"));
-    let model = |c: &mut Command, k: &str| if !w.model.is_empty() { c.args([k, &w.model]); };
     let out = d.join("answer");
-    match w.review {
-        Review::Claude => {
-            // Nothing the user has set up for other work plays into this. An older one doesn't know about that, and goes on.
-            c.env("CLAUDE_CODE_SAFE_MODE", "1").args(["-p", "--output-format", "text", "--no-session-persistence", "--strict-mcp-config", "--tools", "", "--system-prompt", rules]);
-            model(&mut c, "--model");
+    let rules_file = put("rules", rules)?;
+    let mut unknown: Vec<&str> = vec![];
+    let o = loop {
+        let mut c = Command::new(&bin);
+        c.current_dir(d.join("empty"));
+        let model = |c: &mut Command, k: &str| if !w.model.is_empty() { c.args([k, &w.model]); };
+        match w.review {
+            Review::Claude => {
+                // Nothing the user has set up for other work plays into this. An older one doesn't know about that, and goes on.
+                c.env("CLAUDE_CODE_SAFE_MODE", "1").args(["-p", "--output-format", "text", "--no-session-persistence", "--strict-mcp-config", "--tools", "", "--system-prompt", rules]);
+                model(&mut c, "--model");
+            }
+            Review::Codex => {
+                c.args(["exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--color", "never", "-s", "read-only", "-C"]).arg(d.join("empty")).arg("-c").arg(format!("model_instructions_file={}", Json::Text(rules_file.display().to_string()).write()));
+                for s in SHELL.iter().chain(CODEX.iter().filter(|s| !unknown.contains(s))) { c.args(["-c", s]); }
+                model(&mut c, "-m");
+                c.arg("-o").arg(&out).arg("-");
+            }
+            _ => { c.args(["ask", "--format", "text", "--bare", "--ephemeral", "--system-prompt", rules]); model(&mut c, "--model"); }
         }
-        Review::Codex => {
-            let f = put("rules", rules)?;
-            c.args(["exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "--color", "never", "-s", "read-only", "-C"]).arg(d.join("empty")).arg("-c").arg(format!("model_instructions_file={}", Json::Text(f.display().to_string()).write()));
-            for s in CODEX { c.args(["-c", s]); }
-            model(&mut c, "-m");
-            c.arg("-o").arg(&out).arg("-");
-        }
-        _ => { c.args(["ask", "--format", "text", "--bare", "--ephemeral", "--system-prompt", rules]); model(&mut c, "--model"); }
-    }
-    let file = std::fs::File::open(input).map_err(|e| e.to_string())?;
-    let o = run(c.stdin(file), None, p).map_err(|w| w.say(who))?;
+        let file = std::fs::File::open(&input).map_err(|e| e.to_string())?;
+        let o = run(c.stdin(file), None, p).map_err(|w| w.say(who))?;
+        if w.review == Review::Codex && !o.well && let Some(s) = doubted(&String::from_utf8_lossy(&o.noise)) && !unknown.contains(&s) { unknown.push(s); continue; }
+        break o;
+    };
     let said = if w.review == Review::Codex { std::fs::File::open(&out).ok().and_then(|f| { let mut v = vec![]; f.take(ANSWER as u64).read_to_end(&mut v).ok()?; Some(v) }).unwrap_or_default() } else { o.said.clone() };
     let said = String::from_utf8_lossy(&said).into_owned();
     if o.well && !said.trim().is_empty() { return Ok(said); }
@@ -87,8 +92,12 @@ pub fn ask(w: &Who, rules: &str, text: &str, p: &Progress) -> Result<String, Str
     let why = [&o.noise, &o.said].into_iter().find_map(|b| clean_lines(&String::from_utf8_lossy(b)).lines().rev().map(clean).find(|l| !l.is_empty()));
     Err(match why { Some(l) => format!("{}：{}", join(who, "运行失败"), l.chars().take(200).collect::<String>()), None => join(who, "运行失败") })
 }
-/// All it could do besides answering, and what it's told about that. One version doesn't know all of these, which it doesn't mind. What it still has then changes nothing where it may only read, and it can't read any text.
-const CODEX: [&str; 18] = ["project_doc_max_bytes=0", "web_search=\"disabled\"", "features.shell_tool=false", "features.unified_exec=false", "features.view_image=false", "features.apps=false", "features.plugins=false", "features.hooks=false", "features.multi_agent=false", "features.goals=false", "features.sleep_tool=false", "features.image_generation=false", "features.tool_suggest=false", "skills.include_instructions=false", "include_permissions_instructions=false", "include_environment_context=false", "include_apps_instructions=false", "include_collaboration_mode_instructions=false"];
+/// Without these it could read whatever the user can. One that doesn't know them isn't asked.
+const SHELL: [&str; 2] = ["features.shell_tool=false", "features.unified_exec=false"];
+/// What else it could do besides answering, and what it's told about that. A version that does not know one refuses to start, so that one is left out. What it still has changes nothing where it may only read.
+const CODEX: [&str; 17] = ["project_doc_max_bytes=0", "web_search=\"disabled\"", "agents.enabled=false", "features.view_image=false", "features.apps=false", "features.plugins=false", "features.hooks=false", "features.multi_agent=false", "features.goals=false", "features.sleep_tool=false", "features.image_generation=false", "features.tool_suggest=false", "skills.include_instructions=false", "include_permissions_instructions=false", "include_environment_context=false", "include_apps_instructions=false", "include_collaboration_mode_instructions=false"];
+/// Which of them it has refused.
+fn doubted(noise: &str) -> Option<&'static str> { let k = noise.split_once("unknown configuration field `")?.1.split('`').next()?; CODEX.into_iter().find(|s| s.split('=').next() == Some(k)) }
 
 /// Why nothing came back.
 enum Fail { Stopped, Late, Start(std::io::Error) }
@@ -224,6 +233,11 @@ mod tests {
         assert!(ask(&own("http://127.0.0.1:1".into()), "", "", &p).unwrap_err().contains("无法连接"));
         for place in ["", "file:///etc/passwd", "https://", "-K/etc/passwd", "https://a b", "http://a\nheader = x"] { assert!(ask(&own(place.into()), "", "", &p).unwrap_err().contains("不完整"), "{place}"); }
         assert!([["https://api.anthropic.com", "yes"], ["https://anthropic.com.evil.org/v1", ""], ["https://api.deepseek.com/anthropic", "yes"], ["https://x.org/v1", ""]].iter().all(|v| is_claude(v[0]) != v[1].is_empty()));
+    }
+    #[test]
+    fn what_a_codex_does_not_know_is_left_out() {
+        let e = |k: &str| format!("Error: unknown configuration field `{k}` for -c/--config. Use a dedicated flag.\n");
+        assert_eq!((doubted(&e("features.goals")), doubted(&e("features.shell_tool")), doubted(&e("features.unified_exec")), doubted("Error: goals"), doubted("unknown configuration field `")), (Some("features.goals=false"), None, None, None, None));
     }
     /// `WHO=claude`, where that's installed and talks to a server that only notes what it's sent.
     #[test]

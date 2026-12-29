@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use super::gather::{category, flatpaks, languages};
 use super::shelf::clean;
 use crate::check::is_name;
+use crate::pacman::{read, read_text};
 
 /// pacman's folder. While something is changed there's a lock in it.
 pub const PACMAN: &str = "/var/lib/pacman";
@@ -54,16 +55,16 @@ fn hold(v: &mut [Own], conf: &str) {
 fn packages(local: &Path, root: &Path) -> Vec<Own> {
     let dirs: Vec<PathBuf> = std::fs::read_dir(local).into_iter().flatten().flatten().map(|e| e.path()).collect();
     let langs = languages();
-    let read = |d: &PathBuf| {
-        let mut o = package(&std::fs::read_to_string(d.join("desc")).ok()?)?;
+    let one = |d: &PathBuf| {
+        let mut o = package(&read_text(&d.join("desc"))?)?;
         // Those are what the program itself is called like, if there are several.
-        let mut v: Vec<Entry> = std::fs::read(d.join("files")).ok().map(|s| entries(&s).filter_map(|f| entry(&root.join(f), &langs)).collect()).unwrap_or_default();
+        let mut v: Vec<Entry> = read(&d.join("files")).map(|s| entries(&s).filter_map(|f| entry(&root.join(f), &langs)).collect()).unwrap_or_default();
         v.sort_by_key(|e| { let n = e.file.file_stem().unwrap_or_default().to_string_lossy().to_lowercase(); (n != o.name && n.rsplit('.').next() != Some(&o.name), n.len()) });
         o.entry = v.into_iter().next();
         Some(o)
     };
     let mut v: Vec<Own> = std::thread::scope(|s| {
-        let work: Vec<_> = dirs.chunks(dirs.len().div_ceil(HANDS).max(1)).map(|c| s.spawn(move || c.iter().filter_map(read).collect::<Vec<_>>())).collect();
+        let work: Vec<_> = dirs.chunks(dirs.len().div_ceil(HANDS).max(1)).map(|c| s.spawn(move || c.iter().filter_map(one).collect::<Vec<_>>())).collect();
         work.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
     });
     v.sort_by(|a, b| a.name.cmp(&b.name));
@@ -99,7 +100,7 @@ fn memchr(s: &[u8], what: &[u8]) -> Option<usize> {
 }
 
 /// What a menu shows for a file. None if it shows nothing.
-fn entry(file: &Path, langs: &[String]) -> Option<Entry> { let s = std::fs::read_to_string(file).ok()?; Some(Entry { file: file.into(), ..shown(&s, langs)? }) }
+fn entry(file: &Path, langs: &[String]) -> Option<Entry> { let s = read_text(file)?; Some(Entry { file: file.into(), ..shown(&s, langs)? }) }
 fn shown(s: &str, langs: &[String]) -> Option<Entry> {
     let mut kv: HashMap<&str, &str> = HashMap::new();
     for l in s.lines().skip_while(|l| l.trim() != "[Desktop Entry]").skip(1).take_while(|l| !l.starts_with('[')) { if let Some((k, v)) = l.split_once('=') { kv.entry(k.trim()).or_insert(v.trim()); } }
@@ -117,7 +118,7 @@ fn programs(place: &Path, user: bool) -> Vec<Own> {
     let mut v: Vec<Own> = std::fs::read_dir(place.join("app")).into_iter().flatten().flatten().filter_map(|e| {
         let name = e.file_name().into_string().ok().filter(|n| crate::flat::is_id(n))?;
         let at = e.path().join("current/active");
-        let deploy = std::fs::read(at.join("deploy")).ok()?;
+        let deploy = read(&at.join("deploy"))?;
         let time = at.join("deploy").metadata().map_or(0, |m| m.mtime());
         let export = place.join("exports/share/applications");
         Some(Own { flat: true, user, size: size(&deploy), version: said(&deploy, "appdata-version"), about: said(&deploy, "appdata-summary"), licence: said(&deploy, "appdata-license"), time, entry: entry(&export.join(format!("{name}.desktop")), &langs), name, ..Default::default() })
@@ -153,6 +154,10 @@ mod tests {
         put("bash-5-1", "%NAME%\nbash\n\n%VERSION%\n5-1\n", "%FILES%\nusr/\n");
         put("half-1-1", "", "");
         std::fs::write(local.join("ALPM_DB_VERSION"), "9").unwrap();
+        // Nothing of pacman's, but there where it would be. Reading them would never end.
+        for n in ["link-1-1", "pipe-1-1"] { std::fs::create_dir_all(local.join(n)).unwrap(); }
+        std::os::unix::fs::symlink("/dev/zero", local.join("link-1-1/desc")).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(local.join("pipe-1-1/desc")).status().unwrap().success());
         for (n, more) in [("a", ""), ("org.vlc", "Name[zh]=播放器\nCategories=AudioVideo;Player;\nIcon=vlc\n"), ("z", "NoDisplay=true\n")] { std::fs::write(apps.join(format!("{n}.desktop")), format!("#\n[Desktop Entry]\nType=Application\nName=X\nExec=x\n{more}[Desktop Action new]\nName=no\n")).unwrap(); }
         let v = packages(&local, d.path());
         assert_eq!((v.len(), v[0].name.as_str(), v[0].entry.as_ref(), v[0].along), (2, "bash", None, false));

@@ -268,10 +268,7 @@ pub fn room() -> std::io::Result<TempDir> {
     let d = bowu_core::cache_dir().join("simi");
     fs::create_dir_all(&d)?;
     // Whatever was left behind by one that was killed.
-    for e in fs::read_dir(&d)?.flatten() {
-        let n = e.file_name();
-        if let Some(pid) = n.to_str().and_then(|n| n.strip_prefix(".bowu-")).and_then(|n| n.split('-').next()) && pid.parse::<u32>().is_ok() && !Path::new("/proc").join(pid).exists() { fs::remove_dir_all(e.path()).ok(); }
-    }
+    TempDir::sweep(&d);
     TempDir::new(&d)
 }
 
@@ -308,7 +305,9 @@ pub fn jail_with(d: &Path, with: bool) -> Command {
     c.args(["--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64"]);
     let opt = d.join(WITH).join("opt");
     if with && opt.is_dir() { c.args(["--overlay-src", "/opt", "--overlay-src"]).arg(opt).args(["--ro-overlay", "/opt"]); } else { c.args(["--ro-bind-try", "/opt", "/opt"]); }
-    for f in ["/etc/makepkg.conf", "/etc/makepkg.conf.d", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/etc/ssl/certs", "/etc/ca-certificates", "/etc/fonts", "/etc/alternatives", "/etc/java-openjdk", "/var/lib/pacman/local"] { c.args(["--ro-bind-try", f, f]); }
+    // What compilers and the like keep outside /usr: without the first two no manual page can be made from DocBook, for example.
+    for f in ["/etc/xml", "/etc/sgml", "/etc/texmf", "/var/lib/texmf", "/etc/mono", "/etc/dotnet", "/etc/java-openjdk", "/etc/os-release", "/etc/ssl/openssl.cnf", "/etc/services", "/etc/protocols", "/etc/mime.types",
+        "/etc/makepkg.conf", "/etc/makepkg.conf.d", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/etc/ssl/certs", "/etc/ca-certificates", "/etc/fonts", "/etc/alternatives", "/var/lib/pacman/local"] { c.args(["--ro-bind-try", f, f]); }
     c.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind"]).arg(d).args(["/build", "--ro-bind"]).arg(d.join("pacman.conf")).args(["/etc/pacman.conf", "--chdir", "/build/recipe"]);
     for (k, v) in [("PATH", "/usr/bin:/usr/bin/core_perl"), ("HOME", "/build/home"), ("LANG", "C.UTF-8"), ("LC_ALL", "C.UTF-8"), ("USER", "user"), ("TERM", "dumb"), /* It would only expect the refusal it gets outside. */ ("FAKEROOTDONTTRYCHOWN", "1")] { c.args(["--setenv", k, v]); }
     c

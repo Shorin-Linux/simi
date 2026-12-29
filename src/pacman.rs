@@ -16,6 +16,19 @@ use crate::versions;
 const LOCAL: &str = "/var/lib/pacman/local";
 const PACMAN: &str = "/usr/bin/pacman";
 
+/// The longest file of pacman's or flatpak's own that's read. The one of a package with 100,000 files has 10 MB.
+const LONGEST: u64 = 256 << 20;
+/// A file of theirs, or a menu entry. Only if it's one: a pipe or a device in its place would keep us forever.
+pub fn read(p: &Path) -> Option<Vec<u8>> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let f = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(p).ok()?;
+    let m = f.metadata().ok().filter(|m| m.is_file() && m.len() <= LONGEST)?;
+    let mut v = Vec::with_capacity(m.len() as usize);
+    f.take(LONGEST).read_to_end(&mut v).ok()?;
+    Some(v)
+}
+pub fn read_text(p: &Path) -> Option<String> { String::from_utf8(read(p)?).ok() }
+
 /// A package that's installed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Local { pub name: String, pub version: String, pub url: String, pub conflicts: Vec<String>, pub provides: Vec<String>, pub depends: Vec<String> }
@@ -23,7 +36,7 @@ pub struct Local { pub name: String, pub version: String, pub url: String, pub c
 /// Everything installed. pacman takes ten times as long to say it.
 pub fn locals() -> Vec<Local> { locals_in(Path::new(LOCAL)) }
 fn locals_in(d: &Path) -> Vec<Local> {
-    std::fs::read_dir(d).into_iter().flatten().flatten().filter_map(|e| local(&std::fs::read_to_string(e.path().join("desc")).ok()?)).collect()
+    std::fs::read_dir(d).into_iter().flatten().flatten().filter_map(|e| local(&read_text(&e.path().join("desc"))?)).collect()
 }
 fn local(s: &str) -> Option<Local> {
     let (mut l, mut part) = (Local::default(), "");
@@ -36,7 +49,7 @@ fn local(s: &str) -> Option<Local> {
 }
 /// What an installed package's menu entries are.
 pub fn entries(name: &str, version: &str) -> Vec<PathBuf> {
-    let s = std::fs::read_to_string(Path::new(LOCAL).join(format!("{name}-{version}")).join("files")).unwrap_or_default();
+    let s = read_text(&Path::new(LOCAL).join(format!("{name}-{version}")).join("files")).unwrap_or_default();
     s.lines().filter(|l| l.starts_with("usr/share/applications/") && l.ends_with(".desktop")).map(|l| Path::new("/").join(l)).collect()
 }
 
@@ -45,7 +58,7 @@ pub fn is_whole(name: &str) -> bool {
     let Some(d) = std::fs::read_dir(LOCAL).into_iter().flatten().flatten().map(|e| e.path()).find(|p| check::name_of(p) == Some(name) && !check::is_half(p)) else { return true };
     if check::is_torn(&d) { return false; }
     let Ok(o) = Command::new("/usr/bin/bsdcat").arg(d.join("mtree")).stdin(Stdio::null()).stderr(Stdio::null()).output() else { return true };
-    let files = std::fs::read_to_string(d.join("files")).unwrap_or_default();
+    let files = read_text(&d.join("files")).unwrap_or_default();
     match lacks(&String::from_utf8_lossy(&o.stdout), &files, Path::new("/")) {
         Lacks::Nothing => true, Lacks::Some => false,
         // pacman knows what it was told to leave out.

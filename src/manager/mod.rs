@@ -66,9 +66,9 @@ pub fn run() {
     let (mut fine, mut say): (Vec<String>, Vec<String>) = (vec![], vec![]);
     for (title, removed, r) in lanes.finish() {
         match r {
-            Ok(None) => fine.push(crate::view::join(if removed { "已卸载" } else { "已安装" }, &title)),
-            Ok(Some(s)) => say.push(crate::view::join(&title, &s)),
-            Err(e) => if let crate::install::End::Why(w) = e { say.push(format!("{}：{}", crate::view::join(&title, if removed { "卸载失败" } else { "安装失败" }), crate::view::why(&w))); },
+            Ok(None) => fine.push(format!("{} {title}", if removed { "已卸载" } else { "已安装" })),
+            Ok(Some(s)) => say.push(format!("{title} {s}")),
+            Err(e) => if let crate::install::End::Why(w) = e { say.push(format!("{title} {}：{}", if removed { "卸载失败" } else { "安装失败" }, crate::view::why(&w))); },
         }
     }
     // Once, for all of it, and what went wrong first.

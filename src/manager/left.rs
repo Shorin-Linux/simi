@@ -111,7 +111,7 @@ pub fn others(locals: &[Local], but: &[String]) -> HashSet<String> {
 pub fn names(l: &Local) -> Names {
     let mut n = Names::default();
     n.package(&l.name);
-    for e in crate::pacman::entries(&l.name, &l.version) { if let Some(f) = e.file_name().and_then(|f| f.to_str()) { n.entry(f, &std::fs::read_to_string(&e).unwrap_or_default()); } }
+    for e in crate::pacman::entries(&l.name, &l.version) { if let Some(f) = e.file_name().and_then(|f| f.to_str()) { n.entry(f, &crate::pacman::read_text(&e).unwrap_or_default()); } }
     n
 }
 /// What flatpak keeps for a program.

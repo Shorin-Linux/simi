@@ -34,12 +34,12 @@ impl Sort {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-pub struct Prefs { pub view: View, /** Whether there's a sidebar, and how wide. */ pub side: bool, pub wide: f32, /** The order of all programs, and the other way round. */ pub get: (Sort, bool), /** The same of the installed ones. */ pub has: (Sort, bool), pub aur: Aur, /** Who looks at recipes. None until the user has chosen. */ pub ai: Option<Review>, /** Where a server of the user's own is, and what it's asked for. */ pub place: String, pub model: String, /** What the others are asked for. Only set by hand. */ pub models: Vec<(Review, String)>, /** How old lists may be. Only set by hand. */ pub age: Duration }
-impl Default for Prefs { fn default() -> Self { Prefs { view: View::Cards, side: true, wide: SIDE, get: (Sort::Common, false), has: (Sort::Name, false), aur: Aur::Vaur, ai: None, place: String::new(), model: String::new(), models: vec![], age: Duration::from_secs(u64::from(AGE) * 3600) } } }
+pub struct Prefs { pub view: View, /** Whether there's a sidebar, and how wide. */ pub side: bool, pub wide: f32, /** The order of all programs, and the other way round. */ pub get: (Sort, bool), /** The same of the installed ones. */ pub has: (Sort, bool), pub aur: Aur, /** Who looks at recipes. None until the user has chosen. */ pub ai: Option<Review>, /** Where a server of the user's own is, and what it's asked for. */ pub place: String, pub model: String, /** What the others are asked for. Only set by hand. */ pub models: Vec<(Review, String)>, /** How old lists may be. Only set by hand. */ pub age: Duration, /** What there was to save last time. */ pub was: String }
+impl Default for Prefs { fn default() -> Self { Prefs { view: View::Cards, side: true, wide: SIDE, get: (Sort::Common, false), has: (Sort::Name, false), aur: Aur::Vaur, ai: None, place: String::new(), model: String::new(), models: vec![], age: Duration::from_secs(u64::from(AGE) * 3600), was: String::new() } } }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { bowu_core::config_dir().join("simi/config") }
-    pub fn load() -> Self { Self::read(&std::fs::read_to_string(Self::file()).unwrap_or_default()) }
+    pub fn load() -> Self { let mut p = Self::read(&std::fs::read_to_string(Self::file()).unwrap_or_default()); p.was = p.text(); p }
     fn read(s: &str) -> Self {
         let mut p = Prefs::default();
         for (k, v) in s.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim())) {
@@ -64,16 +64,21 @@ impl Prefs {
         let ai = self.ai.map_or(String::new(), |r| format!("ai={}\n", r.key()));
         format!("view={}\nsidebar={}\nsidebar-width={}\nsort={}\nsort-down={}\ninstalled-sort={}\ninstalled-sort-down={}\naur={}\n{ai}own-address={}\nown-model={}\n", if self.view == View::List { "list" } else { "cards" }, self.side as u8, self.wide.round(), self.get.0.key(), self.get.1 as u8, self.has.0.key(), self.has.1 as u8, self.aur.key(), self.place, self.model)
     }
-    /// What we don't write ourselves stays as it was set by hand.
-    pub fn save(&self) {
+    /// The file as it's to be: what changed since `was`, and the rest as another window or the user's hand left it.
+    fn text_over(&self, old: &str, was: &str) -> String {
+        let key = |l: &str| l.split('=').next().unwrap_or("").trim().to_owned();
+        let own = self.text();
+        let new: Vec<&str> = own.lines().filter(|l| was.lines().all(|w| w != *l) || !old.lines().any(|o| key(o) == key(l))).collect();
+        old.lines().filter(|l| !key(l).is_empty() && !new.iter().any(|n| key(n) == key(l))).chain(new.iter().copied()).flat_map(|l| [l, "\n"]).collect()
+    }
+    pub fn save(&mut self) {
         // Tests have no business with anybody's settings.
         if cfg!(test) { return; }
         let f = Self::file();
-        let own = self.text();
-        let old = std::fs::read_to_string(&f).unwrap_or_default();
-        let rest: String = old.lines().filter(|l| { let k = l.split('=').next().unwrap_or("").trim(); !k.is_empty() && !own.lines().any(|o| o.split('=').next() == Some(k)) }).flat_map(|l| [l, "\n"]).collect();
+        let text = self.text_over(&std::fs::read_to_string(&f).unwrap_or_default(), &self.was);
         let part = f.with_extension(format!("{}.part", std::process::id()));
-        if let Err(e) = std::fs::create_dir_all(f.parent().unwrap()).and_then(|()| std::fs::write(&part, own + &rest)).and_then(|()| std::fs::rename(&part, &f)) { std::fs::remove_file(&part).ok(); eprintln!("simi: {}: {e}", f.display()); }
+        if let Err(e) = std::fs::create_dir_all(f.parent().unwrap()).and_then(|()| std::fs::write(&part, text)).and_then(|()| std::fs::rename(&part, &f)) { std::fs::remove_file(&part).ok(); eprintln!("simi: {}: {e}", f.display()); return; }
+        self.was = self.text();
     }
     /// What that one is asked for.
     pub fn model(&self, r: Review) -> &str { self.models.iter().rfind(|m| m.0 == r).map_or(r.model(), |m| &m.1) }
@@ -89,6 +94,17 @@ mod tests {
     fn what_is_saved_is_read_back() {
         let p = Prefs { view: View::List, side: false, wide: 240.0, get: (Sort::Size, true), has: (Sort::Time, true), aur: Aur::Official, ai: Some(Review::Own), place: "https://a.org/v1".into(), model: "b/c:d=e".into(), ..Default::default() };
         assert_eq!((Prefs::read(&p.text()), Prefs::read(&Prefs::default().text()), Prefs::read("")), (p, Prefs::default(), Prefs::default()));
+    }
+    #[test]
+    fn two_windows_leave_each_others_changes() {
+        let (first, was) = (Prefs { ai: Some(Review::Own), place: "https://a.org".into(), side: false, ..Default::default() }, Prefs::default().text());
+        let file = first.text_over("# mine\nlist-hours=6\n", &was);
+        let second = Prefs { get: (Sort::Size, true), ..Default::default() };
+        let p = Prefs::read(&second.text_over(&file, &was));
+        assert_eq!(p, Prefs { get: (Sort::Size, true), age: Duration::from_secs(6 * 3600), ..first });
+        assert!(file.starts_with("# mine\n") && second.text_over(&file, &was).matches("sort=").count() == 2 && second.text_over(&file, &was).lines().count() == file.lines().count());
+        // What was changed and changed back is a change as well.
+        assert_eq!(Prefs::read(&Prefs::default().text_over("sidebar=0\n", "sidebar=0\n")).side, true);
     }
     #[test]
     fn what_makes_no_sense_changes_nothing() {

@@ -66,7 +66,10 @@ pub fn program(s: &Manager) -> Vec<Item> {
 
 pub fn sources(s: &Manager) -> Vec<Item> {
     let (Some(at), now) = (s.at, s.now()) else { return vec![] };
-    s.stock.same(at).into_iter().map(|i| Item::Do { label: s.source(i).into(), sign: (Some(i) == now).then_some(Sign::Tick), key: "", about: s.about_source(i), cmd: Cmd::Source(i) }).collect()
+    let all = s.stock.same(at);
+    // Two of the AUR's own are told apart by their packages.
+    let label = |i: u32| { let n = s.source(i); if all.iter().filter(|o| s.source(**o) == n).count() > 1 { format!("{n}（{}）", s.stock.name(i)) } else { n.to_owned() } };
+    all.iter().map(|&i| Item::Do { label: label(i), sign: (Some(i) == now).then_some(Sign::Tick), key: "", about: s.about_source(i), cmd: Cmd::Source(i) }).collect()
 }
 pub fn aurs(s: &Manager) -> Vec<Item> { Aur::ALL.iter().map(|(a, n)| tick(n, s.prefs.aur == *a, "", Cmd::Aur(*a))).collect() }
 pub fn reviews(s: &Manager) -> Vec<Item> { let now = s.prefs.ai.unwrap_or_default(); Review::ALL.iter().filter(|(r, ..)| *r == now || super::ai::is_there(*r)).map(|(r, _, n)| tick(n, now == *r, "", Cmd::Review(*r))).collect() }

@@ -26,10 +26,15 @@ const KEY: usize = 4 << 20;
 const SHORT: u32 = 20;
 /// How often it's looked how much has come.
 const LOOK: Duration = Duration::from_millis(400);
-/// What programs say when they'd have needed the network.
-const ALONE: [&str; 12] = ["Could not resolve host", "Could not resolve proxy", "Temporary failure in name resolution", "Name or service not known", "getaddrinfo", "EAI_AGAIN", "etwork is unreachable", "dial tcp", "failed to lookup address", "nodename nor servname", "UnknownHostException", "NameResolutionError"];
+/// What programs say when they'd have needed the network. The first is makepkg's own, about recipes that ask for their checksums there.
+const ALONE: [&str; 13] = ["does not allow empty values", "Could not resolve host", "Could not resolve proxy", "Temporary failure in name resolution", "Name or service not known", "getaddrinfo", "EAI_AGAIN", "etwork is unreachable", "dial tcp", "failed to lookup address", "nodename nor servname", "UnknownHostException", "NameResolutionError"];
 
-fn is_signed(s: &str) -> bool { let s = s.split("::").last().unwrap_or(s); let end = s.split(['?', '#']).next().unwrap_or(s); [".sig", ".asc", ".sign"].iter().any(|e| end.ends_with(e)) || s.contains("signed") && s.contains(['?', '#']) }
+fn is_signed(s: &str) -> bool {
+    // makepkg goes by what it's called here, not there.
+    let (name, url) = s.split_once("::").unwrap_or((s, s));
+    let end = name.split(['?', '#']).next().unwrap_or(name);
+    [".sig", ".asc", ".sign"].iter().any(|e| end.ends_with(e)) || url.contains("signed") && url.contains(['?', '#'])
+}
 /// What can be downloaded without makepkg, and whether there's more than that.
 fn sources(i: &Info) -> (Vec<Far>, bool) {
     let (mut far, mut rest): (Vec<Far>, _) = (vec![], false);
@@ -54,8 +59,10 @@ fn write(r: &Recipe, d: &Path) -> std::io::Result<()> {
 }
 /// The keys its sources are signed with. One that can't be had shows when they're checked.
 fn keys(d: &Path, r: &Recipe, i: &Info, log: &(dyn Fn(&str) + Sync)) {
-    use std::io::Write;
+    use std::{io::Write, os::unix::fs::DirBuilderExt};
     if !i.sources().iter().any(|s| is_signed(&s.0)) { return; }
+    // In a home that isn't there yet gpg keeps them with a server of its own, which it can't start there.
+    if fs::DirBuilder::new().mode(0o700).create(d.join("home/.gnupg")).is_err() { return; }
     for k in i.whole("validpgpkeys").iter().filter(|k| matches!(k.len(), 40 | 64) && k.bytes().all(|b| b.is_ascii_hexdigit())).take(RING) {
         let own = r.files.iter().find(|f| f.path.to_ascii_lowercase() == format!("keys/pgp/{}.asc", k.to_ascii_lowercase())).map(|f| f.bytes.clone());
         let Some(b) = own.or_else(|| KEYS.iter().find_map(|at| web::get(&format!("{at}{}", k.to_ascii_uppercase()), KEY, SHORT).ok())) else { log(&format!("==> {k}: ?")); continue };
@@ -157,7 +164,7 @@ mod tests {
         let r = recipe("pkgbase = a\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\tsource = https://x.org/a.tar.gz\n\tsource = b.zip::http://x.org/dl?id=1\n\tsource = own.patch\n\tsource = p::git+https://x.org/p.git#tag=1?signed\n\tsource = https://x.org/a.tar.gz.sig\n\tsource = https://x.org/dir/\n\tsource = ../up::https://x.org/c\n\npkgname = a\n", Known::Fine);
         let (far, rest) = sources(&r.info);
         assert_eq!((far.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), rest), (vec!["a.tar.gz", "b.zip", "a.tar.gz.sig"], true));
-        assert_eq!(["a.tar.gz.sig", "x::https://a/b.asc?raw=1", "p::git+https://x/p#tag=1?signed", "a.tar", "signed.tar"].map(is_signed), [true, true, true, false, false]);
+        assert_eq!(["a.tar.gz.sig", "https://a/b.asc?raw=1", "Release.sig::http://a/Release.gpg", "p::git+https://x/p#tag=1?signed", "a.tar", "signed.tar", "x::https://a/b.asc"].map(is_signed), [true, true, true, true, false, false, false]);
         assert_eq!(failed("curl: (6) Could not resolve host: x\n==> ERROR: Failure while downloading https://x"), Why::Pacman(Trouble::Offline));
         assert_eq!(failed("==> ERROR: A failure occurred in build()."), Why::Build);
     }
@@ -167,7 +174,7 @@ mod tests {
     fn it_sees_nothing_of_ours() {
         let info = "pkgbase = two\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = two\n\npkgname = two-more\n";
         let build = r#"pkgbase=two; pkgname=(two two-more); pkgver=1; pkgrel=1; arch=(any)
-build() { ls -A /home /root /run 2>/dev/null | grep . && return 1; [[ -x $startdir/run.sh ]] || return 1; getent hosts example.org && return 1; python3 - <<'X'
+build() { ls -A /home /root /run 2>/dev/null | grep . && return 1; [[ -x $startdir/run.sh && -r /etc/os-release ]] || return 1; getent hosts example.org && return 1; python3 - <<'X'
 import socket
 try: socket.socket(socket.AF_UNIX).connect("\0simi-test-server")
 except OSError: raise SystemExit(0)
@@ -193,5 +200,27 @@ package_two-more() { install -Dm644 /dev/null "$pkgdir/usr/share/two-more"; }
         let since = Instant::now();
         let b = of(&r, &["two"]);
         assert!(b.is_ok() && since.elapsed() < Duration::from_secs(60), "{:?}\n{}", b.map(|_| ()), log.lock().unwrap());
+    }
+    /// Signed sources are checked against the keys that come along, in a home that has no keys yet.
+    #[test]
+    #[ignore = "builds a package: only in a system made for that"]
+    fn it_checks_who_signed() {
+        let d = tempfile::tempdir().unwrap();
+        let gpg = |a: &[&str]| { let o = std::process::Command::new("gpg").current_dir(d.path()).args(["--homedir", d.path().to_str().unwrap(), "--batch", "--passphrase", "", "--pinentry-mode", "loopback"]).args(a).output().unwrap(); assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr)); o.stdout };
+        fs::write(d.path().join("a"), "what is signed").unwrap();
+        gpg(&["--quick-gen-key", "Test <test@example.org>", "ed25519", "sign", "never"]);
+        gpg(&["--detach-sign", "a"]);
+        let list = String::from_utf8(gpg(&["--list-keys", "--with-colons"])).unwrap();
+        let key = list.lines().find_map(|l| l.strip_prefix("fpr:")).unwrap().trim_matches(':').to_owned();
+        let info = format!("pkgbase = a\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\tsource = a\n\tsource = a.sig\n\tvalidpgpkeys = {key}\n\npkgname = a\n");
+        let file = |n: &str, b: Vec<u8>| File { path: n.into(), bytes: b, runs: false };
+        let mut r = std::sync::Arc::into_inner(recipe(&info, Known::Fine)).unwrap();
+        r.files = vec![file("PKGBUILD", format!("pkgname=a; pkgver=1; pkgrel=1; arch=(any); source=(a a.sig); sha256sums=(SKIP SKIP); validpgpkeys=({key})\npackage() {{ install -Dm644 a -t \"$pkgdir/usr/share/a\"; }}\n").into()),
+            file("a", fs::read(d.path().join("a")).unwrap()), file("a.sig", fs::read(d.path().join("a.sig")).unwrap()), file(&format!("keys/pgp/{key}.asc"), gpg(&["--armor", "--export"]))];
+        let log = Mutex::new(String::new());
+        let of = |r: &Recipe| build(r, &["a".into()], &[], &Progress::default(), &|_| {}, &|l| { let mut s = log.lock().unwrap(); s.push_str(l); s.push('\n'); }).map(|_| ());
+        assert_eq!(of(&r), Ok(()), "{}", log.lock().unwrap());
+        r.files[1].bytes = b"something else".to_vec();
+        assert_eq!(of(&r), Err(Why::Say("无法验证源文件的签名".into())), "{}", log.lock().unwrap());
     }
 }

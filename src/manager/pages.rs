@@ -58,13 +58,13 @@ pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<E
             At::Ask(go) => {
                 let i = s.stock.find(t.name.0, &t.name.1);
                 let old = go.iter().map(|g| format!("{} {}", g.name, g.version)).collect::<Vec<_>>().join("\n");
-                let e = e.child(head(i.map_or_else(|| cube(s, l, 56.0, 1.1), |i| face(s, l, i, 56.0, 1.1)), l, format!("{}？", join("安装", &t.title)), String::new())).child(facts(l, vec![("替换", said(old, l.ink))]));
+                let e = e.child(head(i.map_or_else(|| cube(s, l, 56.0, 1.1), |i| face(s, l, i, 56.0, 1.1)), l, format!("安装 {}？", t.title), String::new())).child(facts(l, vec![("替换", said(old, l.ink))]));
                 done(e, vec![one("no", "取消", Kindly::Plain, Act::Stop(t.id)), one("yes", "安装", Kindly::Main, Act::Agree(t.id))])
             }
             At::Review(_) => done(e.child(name(s, l, t)).child(row().gap(8.0).center_y().child(turning(s, l)).child(self::t("正在审查", l.mute).line(LINE))), vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))]),
             At::Decide(d) => done(decide(s, l, e, t, d), [d.has_failed().then(|| one("again", "重试", Kindly::Plain, Act::Judge(t.id))), Some(if d.is_calm() { one("yes", "安装", Kindly::Main, Act::Agree(t.id)) } else { one("yes", "仍然安装", Kindly::Red, Act::Agree(t.id)) })].into_iter().flatten().collect()),
-            At::Failed(w) => done(middle(s, l, e, t, join(&t.title, t.what.failed()), crate::view::why(w)), [t.log_file().map(|_| one("log", "查看日志", Kindly::Plain, Act::Log(t.id))), Some(one("again", "重试", Kindly::Main, Act::Again(t.id)))].into_iter().flatten().collect()),
-            _ => done(middle(s, l, e, t, if t.has_begun() { join(t.what.doing(), &t.title) } else { t.title.clone() }, t.phase(false)), if can_stop(t) { vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))] } else { vec![] }),
+            At::Failed(w) => done(middle(s, l, e, t, format!("{} {}", t.title, t.what.failed()), crate::view::why(w)), [t.log_file().map(|_| one("log", "查看日志", Kindly::Plain, Act::Log(t.id))), Some(one("again", "重试", Kindly::Main, Act::Again(t.id)))].into_iter().flatten().collect()),
+            _ => done(middle(s, l, e, t, if t.has_begun() { format!("{} {}", t.what.doing(), t.title) } else { t.title.clone() }, t.phase(false)), if can_stop(t) { vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))] } else { vec![] }),
         });
     }
     let v = s.leaving.as_ref()?;
@@ -72,7 +72,7 @@ pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<E
     let along = v.found.as_ref().map_or(vec![], |f| f.along(&v.name.1));
     let all = std::iter::once(i).chain(along.iter().filter_map(|n| s.stock.find(false, n))).map(|i| u64::from(s.stock.size(i))).sum::<u64>();
     let cant = v.found.as_ref().is_some_and(|f| f.plan.is_err());
-    let mut e = e.child(head(face(s, l, i, 56.0, 1.1), l, if cant { join("无法卸载", s.stock.title(i)) } else { format!("{}？", join("卸载", s.stock.title(i))) }, if all > 0 && !cant { join("释放", &state::size(all.min(u64::from(u32::MAX)) as u32)) } else { String::new() }));
+    let mut e = e.child(head(face(s, l, i, 56.0, 1.1), l, if cant { format!("无法卸载 {}", s.stock.title(i)) } else { format!("卸载 {}？", s.stock.title(i)) }, if all > 0 && !cant { join("释放", &state::size(all.min(u64::from(u32::MAX)) as u32)) } else { String::new() }));
     let no = |n| one("no", n, Kindly::Plain, Act::Stay);
     Some(match &v.found {
         None => done(e.child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在查找残留文件", l.mute).line(LINE))), vec![no("取消"), one("gone", "卸载", Kindly::Red, Act::Nothing)]),
@@ -170,7 +170,7 @@ pub fn panel(s: &Manager, l: &Tone, (w, h): (f32, f32)) -> El {
             .children(stop.map(|i| flat(s, l, &format!("stop-{i}"), "取消", Sign::Close, None, false, Act::Stop(i))))
     };
     let on = s.tasks.iter().map(|t| {
-        let (one, two) = if let At::Failed(w) = &t.at { (join(&t.title, t.what.failed()), crate::view::why(w)) } else { (if t.has_begun() { join(t.what.doing(), &t.title) } else { t.title.clone() }, t.phase(false)) };
+        let (one, two) = if let At::Failed(w) = &t.at { (format!("{} {}", t.title, t.what.failed()), crate::view::why(w)) } else { (if t.has_begun() { format!("{} {}", t.what.doing(), t.title) } else { t.title.clone() }, t.phase(false)) };
         line(format!("task-{}", t.id), icon(s, l, t, 32.0), one, two, !t.is_on(), Act::Task(t.id), can_stop(t).then_some(t.id))
     });
     let old = s.over.iter().enumerate().map(|(n, o)| line(format!("over-{n}"), s.stock.find(o.name.0, &o.name.1).map_or_else(|| cube(s, l, 32.0, 1.1), |i| face(s, l, i, 32.0, 1.1)), o.title.clone(), o.say.clone(), false, Act::Over(n), None));

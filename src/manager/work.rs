@@ -118,6 +118,7 @@ impl<F: Fn(News)> Worker<F> {
 
 /// Takes away what was only half done when its window was closed. The name says whose it was.
 fn sweep(cache: &Path) {
+    bowu_core::process::TempDir::sweep(cache);
     for e in std::fs::read_dir(cache).into_iter().flatten().flatten() {
         let name = e.file_name();
         let whose = name.to_str().and_then(|n| n.strip_suffix(".part")?.rsplit_once('.')?.1.parse::<u32>().ok());
