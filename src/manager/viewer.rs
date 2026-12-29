@@ -10,7 +10,7 @@ use super::tasks::Quit;
 use super::tone::Tone;
 use super::view::{El, HEAD, Kindly, LINE, ends, scroll_bar, t, turning};
 use crate::aur::Odd;
-use crate::formats::is_unseen;
+use crate::formats::{clean, is_unseen};
 use crate::install::Why;
 
 /// The text and its lines.
@@ -52,7 +52,7 @@ pub fn sheets(v: &[Arc<Recipe>]) -> Vec<Sheet> {
     v.iter().flat_map(|r| {
         let mut f: Vec<_> = r.files.iter().collect();
         f.sort_by_key(|f| first(&f.path));
-        f.into_iter().map(|f| Sheet { name: if v.len() > 1 { format!("{}/{}", r.base, f.path) } else { f.path.clone() }, lines: lines(f) })
+        f.into_iter().map(|f| { let name = clean(&f.path); Sheet { name: if v.len() > 1 { format!("{}/{name}", r.base) } else { name }, lines: lines(f) } })
     }).collect()
 }
 /// The scripts among what only showed once it was built.
@@ -146,6 +146,10 @@ mod tests {
         let names = |v: &[Arc<Recipe>]| sheets(v).into_iter().map(|s| s.name).collect::<Vec<_>>();
         assert_eq!(names(std::slice::from_ref(&r)), ["PKGBUILD", "a.install", ".SRCINFO", ".gitignore"]);
         assert_eq!(names(&[r.clone(), r.clone()])[..2], ["a/PKGBUILD", "a/a.install"]);
+        // One that's made to look like a picture.
+        let mut odd = Recipe { base: "a".into(), files: vec![], ..Arc::into_inner(recipe("pkgbase = a\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = a\n", Known::Fine)).unwrap() };
+        odd.files.push(File { path: "a\u{202e}gnp.\u{200b}sh".into(), bytes: b"x".to_vec(), runs: false });
+        assert_eq!(names(&[Arc::new(odd)]), ["agnp.sh"]);
         let mut v = Reading::new(1, Some(Ok(sheets(&[r]))), None);
         assert!(v.fit(80) && !v.fit(80) && v.rows.len() == 1 && v.turn(1) && v.fit(80) && v.rows.len() == 3 && v.fit(40) && v.rows.len() == 5 && !v.turn(9) && !v.turn(1));
     }
