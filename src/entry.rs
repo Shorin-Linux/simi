@@ -52,7 +52,8 @@ pub fn start(line: &str) -> Start {
     let Some(w) = words(line) else { return Start { set: vec![], args: line.split_whitespace().map(|w| w.trim_matches(['"', '\''])).find(|w| ["%f", "%F", "%u", "%U"].contains(w)).map(str::to_owned).into_iter().collect() } };
     let (mut i, mut set, all) = (0, vec![], files(&w));
     if w.first().is_some_and(|w| w.rsplit('/').next() == Some("env")) { i = 1; }
-    while let Some((k, v)) = w.get(i).and_then(|w| is_set(w)) { set.push((k.to_owned(), v.to_owned())); i += 1; }
+    // That one is ours to say.
+    while let Some((k, v)) = w.get(i).and_then(|w| is_set(w)) { if k != QUIET.0 { set.push((k.to_owned(), v.to_owned())); } i += 1; }
     if w.get(i).is_some_and(|p| OTHERS.contains(&p.rsplit('/').next().unwrap_or(p)) || p.starts_with('-') && i == 1) { return Start { set, args: all.into_iter().collect() }; }
     // The files only once, and nothing that's no longer in use.
     let mut had = false;
@@ -175,6 +176,7 @@ mod tests {
             ("a \"b c\" $(d) `e`", " \"b c\" \"\\\\$(d)\" \"\\\\`e\\\\`\""),
         ] { assert_eq!(exec(line), format!("{own}{rest}"), "{line}"); }
         assert_eq!(exec("env GDK_BACKEND=x11 A=\"b c\" audacity %F"), "env DESKTOPINTEGRATION=1 GDK_BACKEND=x11 \"A=b c\" \"/a b/X.AppImage\" %F");
+        assert_eq!(exec("env DESKTOPINTEGRATION=0 A=1 DESKTOPINTEGRATION= audacity %F"), "env DESKTOPINTEGRATION=1 A=1 \"/a b/X.AppImage\" %F");
         assert_eq!(start("env -u A b %U"), Start { set: vec![], args: vec!["%U".into()] });
     }
     #[test]

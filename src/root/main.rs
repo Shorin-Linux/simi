@@ -30,6 +30,8 @@ const MOST: u64 = 64 << 30;
 fn main() {
     // SAFETY: only system calls, before there's anything else.
     unsafe {
+        // Whatever else we were given isn't ours, and pacman and what it runs would get it too.
+        libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
         if libc::geteuid() != 0 { eprintln!("simi-root: pkexec"); std::process::exit(1); }
         libc::umask(0o022);
         // Closing the window or the terminal is no reason to stop half way.
