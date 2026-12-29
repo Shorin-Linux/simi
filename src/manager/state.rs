@@ -69,7 +69,7 @@ impl Manager {
     pub fn new(theme: Theme, prefs: Prefs, helper: Pictures, waker: Waker, (to, from): (mpsc::Sender<Msg>, mpsc::Receiver<Msg>), work: Option<mpsc::Sender<Ask>>, cache: PathBuf, began: std::time::Instant) -> Self {
         let ui = super::input::Ui::new(&prefs, began);
         Manager {
-            tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helper), theme, prefs, stock: Stock::new(nothing(), vec![]), blank: true, bare: true, busy: true, tab: Tab::Get(0), words: TextEdit::default(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false,
+            tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helper), theme, prefs, stock: Stock::new(nothing(), vec![]), blank: true, bare: true, busy: true, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false,
             at: None, picked: HashMap::new(), chosen: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, ui, jobs: vec![], cache, to, from, waker, work, menus: Cell::new(0),
         }
     }
@@ -190,7 +190,7 @@ impl Manager {
         self.tab = t;
         (self.at, self.dialog, self.finding, self.stale, self.top) = (None, None, false, true, true);
         self.chosen.clear();
-        self.words = TextEdit::default();
+        self.words = seek::field();
         if t == Tab::Hot { self.ui.tried = false; self.warm(); }
     }
     /// The page of what's popular. It's asked for only when somebody opens it, and once a day at most.
@@ -215,19 +215,19 @@ impl Manager {
     }
     /// The words have changed.
     pub fn typed(&mut self) {
-        if !self.is_searching() && !self.words.text.is_empty() && self.words.preedit.is_empty() { self.words = TextEdit::default(); }
+        if !self.is_searching() && !self.words.text.is_empty() && self.words.preedit.is_empty() { self.words = seek::field(); }
         (self.at, self.dialog, self.finding, self.stale, self.top) = (None, None, true, true, true);
     }
     pub fn stop_finding(&mut self) {
         if self.is_searching() { (self.stale, self.top) = (true, true); }
-        (self.words, self.finding) = (TextEdit::default(), false);
+        (self.words, self.finding) = (seek::field(), false);
     }
     pub fn mark(&mut self, i: u32) { if let Some(n) = self.chosen.iter().position(|c| *c == i) { self.chosen.remove(n); } else if self.can_mark(i) { self.chosen.push(i); } }
     pub fn aim(&mut self, i: u32) { if self.at != Some(i) { self.at = Some(i); self.ui.side.to(0.0); self.ui.side.bar.turn(); } }
 
     pub fn work(&mut self, j: Job) {
         // What asks for nothing, or for what must not be done like this, ends here.
-        let only = |v: Vec<u32>, fits: &dyn Fn(u32) -> bool| Some(v.into_iter().filter(|i| fits(*i)).collect::<Vec<_>>()).filter(|v| !v.is_empty());
+        let only = |v: Vec<u32>, fits: &dyn Fn(u32) -> bool| Some(v.into_iter().filter(|i| fits(*i) && self.stock.is_sound(*i)).collect::<Vec<_>>()).filter(|v| !v.is_empty());
         let j = match j {
             Job::Install(v) => only(v, &|i| self.stock.has(i).is_none()).map(Job::Install),
             Job::Remove(v) => only(v, &|i| self.stock.has(i).is_some()).map(Job::Remove),

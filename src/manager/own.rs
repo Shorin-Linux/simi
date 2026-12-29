@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::gather::{category, flatpaks, languages};
 use super::shelf::clean;
+use crate::check::is_name;
 
 /// pacman's folder. While something is changed there's a lock in it.
 pub const PACMAN: &str = "/var/lib/pacman";
@@ -65,13 +66,13 @@ fn package(s: &str) -> Option<Own> {
         if l.is_empty() { continue; }
         if l.starts_with('%') && l.ends_with('%') { part = l; continue; }
         match part {
-            "%NAME%" => o.name = clean(l), "%VERSION%" => o.version = clean(l), "%BASE%" => o.base = clean(l), "%DESC%" => o.about = clean(l), "%URL%" => o.url = clean(l),
+            "%NAME%" => o.name = l.into(), "%VERSION%" => o.version = clean(l), "%BASE%" => o.base = l.into(), "%DESC%" => o.about = clean(l), "%URL%" => o.url = clean(l),
             "%SIZE%" => o.size = u32::try_from(l.parse::<u64>().unwrap_or(0).div_ceil(1024)).unwrap_or(u32::MAX), "%INSTALLDATE%" => o.time = l.parse().unwrap_or(0),
             "%REASON%" => o.along = l == "1", "%LICENSE%" => join(&mut o.licence, &clean(l)), "%DEPENDS%" => join(&mut o.needs, l.split(['<', '>', '=']).next().unwrap_or("")),
             _ => {}
         }
     }
-    (!o.name.is_empty()).then_some(o)
+    (is_name(&o.name) && (o.base.is_empty() || is_name(&o.base))).then_some(o)
 }
 /// The menu entries among a package's files.
 fn entries(s: &[u8]) -> impl Iterator<Item = &str> {
@@ -104,7 +105,7 @@ fn shown(s: &str, langs: &[String]) -> Option<Entry> {
 fn programs(place: &Path, user: bool) -> Vec<Own> {
     let langs = languages();
     let mut v: Vec<Own> = std::fs::read_dir(place.join("app")).into_iter().flatten().flatten().filter_map(|e| {
-        let name = e.file_name().into_string().ok().filter(|n| !n.chars().any(char::is_control))?;
+        let name = e.file_name().into_string().ok().filter(|n| crate::flat::is_id(n))?;
         let at = e.path().join("current/active");
         let deploy = std::fs::read(at.join("deploy")).ok()?;
         let time = at.join("deploy").metadata().map_or(0, |m| m.mtime());

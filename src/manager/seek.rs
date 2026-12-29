@@ -5,6 +5,7 @@
 //! fit. Only when there's nothing at all are loose letters looked for, as fzf does.
 
 use bowu_core::pinyin::{self, Fits};
+use bowu_ui::edit::TextEdit;
 
 use super::front::CATS;
 use super::shelf::{Kind, PROGRAM, Rec, Shelf, UNSEEN};
@@ -17,8 +18,23 @@ const MORE: u8 = 20;
 /// What a program with a face has before others that fit as well.
 const KNOWN: u16 = 5;
 
-/// What's typed, as it's looked for.
-pub fn words(s: &str) -> Vec<String> { s.split_whitespace().map(str::to_lowercase).collect() }
+/// How long what's typed may be, and each word, in characters, and how many words are looked for. All programs' names together aren't worth more, and each word means going through everything there is.
+const LONGEST: usize = 256;
+const LETTERS: usize = 64;
+const WORDS: usize = 8;
+
+/// What it's typed into.
+pub fn field() -> TextEdit { TextEdit::upto(LONGEST) }
+/// What's typed, as it's looked for: each word once.
+pub fn words(s: &str) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    for w in s.split_whitespace() {
+        let w: String = w.chars().flat_map(char::to_lowercase).take(LETTERS).collect();
+        if !v.contains(&w) { v.push(w); }
+        if v.len() == WORDS { break; }
+    }
+    v
+}
 
 fn low(b: u8) -> u8 { b.to_ascii_lowercase() }
 /// Whether a word can begin after this.

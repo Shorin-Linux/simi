@@ -14,6 +14,7 @@ use bowu_core::xml;
 
 use super::front::{self, FLAT};
 use super::shelf::{self, ALONE, COMMON, Draft, Kind, NONE, OLD, Orders, PROGRAM, Rec, Source, UNSEEN, clean};
+use crate::check::is_name;
 use crate::table;
 use crate::web::Json;
 
@@ -23,6 +24,11 @@ const CONF: &str = "/etc/pacman.conf";
 const CATALOGUES: [&str; 2] = ["/usr/share/swcatalog", "/var/lib/swcatalog"];
 /// As many dependencies as are ever shown.
 pub const NEEDS: usize = 14;
+/// As many reasons as are given for what isn't safe.
+const REASONS: usize = 8;
+/// No list has more in it than that, unpacked, nor more packages.
+pub const UNPACKED: u64 = 512 << 20;
+const MANY: usize = 1 << 20;
 /// The stamp of what was made from nothing.
 pub const NEVER: u64 = 0;
 
@@ -95,10 +101,11 @@ fn from(program: &str, args: &[&std::ffi::OsStr]) -> Option<(std::process::Child
 }
 fn said(program: &str, args: &[&std::ffi::OsStr]) -> Vec<u8> {
     let mut v = vec![];
-    if let Some((mut c, mut o)) = from(program, args) { o.read_to_end(&mut v).ok(); c.wait().ok(); }
+    if let Some((mut c, o)) = from(program, args) { o.take(UNPACKED).read_to_end(&mut v).ok(); c.wait().ok(); }
     v
 }
-fn unpacked(p: &Path) -> Option<(std::process::Child, std::process::ChildStdout)> { p.is_file().then(|| from("/usr/bin/gzip", &["-dc".as_ref(), "--".as_ref(), p.as_os_str()]))? }
+/// To be read to its end or let go before the program is waited for.
+pub fn unpacked(p: &Path) -> Option<(std::process::Child, std::io::Take<std::process::ChildStdout>)> { p.is_file().then(|| from("/usr/bin/gzip", &["-dc".as_ref(), "--".as_ref(), p.as_os_str()]))?.map(|(c, o)| (c, o.take(UNPACKED))) }
 
 /// Bytes in KiB, where one that's there is never nothing.
 fn kib(n: u64) -> u32 { u32::try_from(n.div_ceil(1024)).unwrap_or(u32::MAX) }
@@ -113,21 +120,21 @@ fn packages(s: &str, source: u8) -> Vec<Draft> {
     for l in s.lines() {
         if l.is_empty() { continue; }
         if l.starts_with('%') && l.ends_with('%') {
-            part = l;
-            if l == "%FILENAME%" { v.push(Draft { rec: Rec { source, next: NONE, ..Default::default() }, ..Default::default() }); (needs, more) = (0, false); }
+            (part, needs, more) = (l, 0, false);
+            if l == "%FILENAME%" { v.push(Draft { rec: Rec { source, next: NONE, ..Default::default() }, ..Default::default() }); }
             continue;
         }
         let Some(d) = v.last_mut() else { continue };
         match part {
-            "%NAME%" => d.name = clean(l), "%VERSION%" => d.version = clean(l), "%DESC%" => d.own = clean(l), "%URL%" => d.url = clean(l), "%BASE%" => d.base = clean(l),
+            "%NAME%" => d.name = l.into(), "%VERSION%" => d.version = clean(l), "%DESC%" => d.own = clean(l), "%URL%" => d.url = clean(l), "%BASE%" => d.base = l.into(),
             "%CSIZE%" => d.rec.load = kib(l.parse().unwrap_or(0)), "%ISIZE%" => d.rec.size = kib(l.parse().unwrap_or(0)),
-            "%LICENSE%" => join(&mut d.licence, &clean(l)),
-            "%DEPENDS%" => { needs += 1; if needs <= NEEDS { join(&mut d.needs, l.split(['<', '>', '=']).next().unwrap_or("")); } else if !std::mem::replace(&mut more, true) { d.needs += " …"; } }
+            "%LICENSE%" => { needs += 1; if needs <= NEEDS { join(&mut d.licence, &clean(l)); } }
+            "%DEPENDS%" => { needs += 1; if needs <= NEEDS { join(&mut d.needs, &clean(l.split(['<', '>', '=']).next().unwrap_or(""))); } else if !std::mem::replace(&mut more, true) { d.needs += " …"; } }
             _ => {}
         }
     }
-    v.retain(|d| !d.name.is_empty());
-    for d in &mut v { if d.base == d.name { d.base.clear(); } }
+    v.retain(|d| is_name(&d.name) && (d.base.is_empty() || is_name(&d.base)));
+    for d in &mut v { d.licence = clean(&d.licence); if d.base == d.name { d.base.clear(); } }
     v.sort_by(|a, b| a.name.cmp(&b.name));
     v.dedup_by(|a, b| a.name == b.name);
     v
@@ -169,7 +176,7 @@ pub fn names(from: impl Read, mut f: impl FnMut(String)) { objects(from, |s| if 
 fn aur(from: impl Read, source: u8, unseen: bool) -> Vec<Draft> {
     let mut v = vec![];
     objects(from, |s| {
-        let Some(j) = Json::read(s) else { return };
+        let Some(j) = Json::read(s).filter(|_| v.len() < MANY) else { return };
         // The AUR's own interface has them in an envelope, and so has the list of the unsafe ones.
         let inner = ["results", "rows"].iter().find_map(|k| Some(j.list(k)).filter(|l| !l.is_empty()));
         for j in inner.unwrap_or(std::slice::from_ref(&j)) { v.extend(package(j, source, unseen)); }
@@ -178,10 +185,12 @@ fn aur(from: impl Read, source: u8, unseen: bool) -> Vec<Draft> {
 }
 fn package(j: &Json, source: u8, unseen: bool) -> Option<Draft> {
     let t = |k: &str| clean(j.text(k).unwrap_or(""));
-    let name = Some(t("Name")).filter(|n| !n.is_empty())?;
-    let base = t("PackageBase");
+    // What can't be one is nobody's name, and it would be a dangerous word for pacman and for git.
+    let name = j.text("Name").filter(|n| is_name(n))?.to_owned();
+    let base = j.text("PackageBase").unwrap_or("").to_owned();
+    if !base.is_empty() && !is_name(&base) { return None; }
     let mark = if j.text("Status") == Some("unsafe") { (j.number("Score").unwrap_or(0.0) as u8).clamp(1, 10) } else if unseen { UNSEEN } else { 0 };
-    let why = if (1..UNSEEN).contains(&mark) { j.list("Findings").iter().filter_map(|f| if let Json::Text(t) = f { Some(clean(t)) } else { None }).collect::<Vec<_>>().join(" ") } else { String::new() };
+    let why = if (1..UNSEEN).contains(&mark) { j.list("Findings").iter().filter_map(|f| if let Json::Text(t) = f { Some(clean(t)) } else { None }).take(REASONS).collect::<Vec<_>>().join(" ") } else { String::new() };
     Some(Draft { why, base: if base == name { String::new() } else { base }, version: t("Version"), own: t("Description"), url: t("URL"), rec: Rec { source, mark, next: NONE, votes: j.number("NumVotes").unwrap_or(0.0) as u32, popular: j.number("Popularity").unwrap_or(0.0) as f32, flags: if j.number("OutOfDate").is_some() { OLD } else { 0 } | if j.text("Maintainer").is_none() { ALONE } else { 0 }, ..Default::default() }, name, ..Default::default() })
 }
 /// All of them, by name. The first one counts where there are several.
@@ -368,7 +377,7 @@ fn describe(repos: &mut [Draft], known: &[About]) {
 
 /// Flathub's programs and what else it has, by what flatpak calls them, with all their sites.
 fn flathub(v: Vec<About>, source: u8) -> Vec<(Draft, Vec<String>)> {
-    let mut v: Vec<_> = v.into_iter().filter(|a| a.kind != "runtime").map(|a| {
+    let mut v: Vec<_> = v.into_iter().filter(|a| a.kind != "runtime" && crate::flat::is_id(&a.whose)).map(|a| {
         let d = Draft { rec: Rec { source, cat: a.cat, next: NONE, flags: if a.is_program() { PROGRAM } else { 0 }, ..Default::default() }, title: a.name, alias: a.plain, about: if a.read { a.about.clone() } else { String::new() }, own: a.about, version: a.version, url: a.page, licence: a.licence, icon: a.icon, id: a.id.trim_end_matches(".desktop").into(), name: a.whose, ..Default::default() };
         (d, a.sites)
     }).collect();
@@ -383,6 +392,8 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
     let (front, rows) = (front::all(), table::all());
     // Of the common ones: where in the list, and which of its sources.
     let mut place: HashMap<u32, (usize, usize)> = HashMap::new();
+    // All that our own lists name.
+    let mut listed = std::collections::HashSet::new();
     {
         let mut by: HashMap<&str, Vec<u32>> = HashMap::with_capacity(v.len());
         for (i, d) in v.iter().enumerate() { let l = by.entry(&d.name).or_default(); if let Some(&f) = l.first() { g.join(f, i as u32); } l.push(i as u32); }
@@ -392,13 +403,14 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
         for (i, d) in (flat..).zip(&v[flat as usize..]).filter(|d| d.1.rec.flags & PROGRAM != 0) { called.entry(slug(&d.alias)).or_default().push(i); }
         for (n, r) in front.iter().enumerate() {
             let mut first = None;
-            for (k, a) in r.from.iter().enumerate() { for i in find(&a[0]) { g.join(*first.get_or_insert(i), i); place.entry(i).or_insert((n, k)); } }
+            for (k, a) in r.from.iter().enumerate() { for i in find(&a[0]) { g.join(*first.get_or_insert(i), i); place.entry(i).or_insert((n, k)); listed.insert(i); } }
             // Everybody means the same program by these names, so what's called just like it on Flathub is it.
             if let (Some(f), Some([i])) = (first, called.get(&slug(&r.title)).map(Vec::as_slice)) { g.join(f, *i); }
         }
         for r in &rows {
             let all: Vec<u32> = r.packages.iter().flat_map(|p| find(&p[0])).chain(r.flat.iter().flat_map(|f| find(&format!("{FLAT}{f}")))).collect();
             for w in all.windows(2) { g.join(w[0], w[1]); }
+            listed.extend(all);
         }
         for (i, d) in v[..flat as usize].iter().enumerate() {
             if !d.id.is_empty() && d.rec.flags & PROGRAM != 0 && let Some(f) = ids.get(&d.id.to_ascii_lowercase()) { g.join(i as u32, *f); }
@@ -424,12 +436,17 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
         }
     }
 
+    // Whose word is good that it's the program it says it is. Anybody can write any site into a package of the AUR.
+    let is_aur = |d: &Draft| sources[d.rec.source as usize].kind == Kind::Aur;
+    let first = |d: &Draft| !is_aur(d) || d.rec.mark == 0 && d.rec.votes >= KNOWN;
+    let same = |i: u32, d: &Draft| !is_aur(d) || listed.contains(&i) || d.rec.mark == 0 || d.rec.mark == UNSEEN && d.rec.votes >= KNOWN;
     let mut groups: HashMap<u32, Vec<u32>> = HashMap::new();
     for i in 0..v.len() as u32 { let r = g.of(i); if r != i || place.contains_key(&i) || i >= flat { let l = groups.entry(r).or_insert_with(|| vec![r]); if r != i { l.push(i); } } }
     for (i, d) in v.iter_mut().enumerate() { d.rec.lead = i as u32; }
     let (mut common, intro): (Vec<_>, HashMap<&str, (&str, Option<&str>)>) = (vec![], front::intro().collect());
     for l in groups.values_mut() {
-        l.sort_by_key(|i| { let d = &v[*i as usize]; let k = match sources[d.rec.source as usize].kind { Kind::Repo => 0, Kind::Aur => 1, Kind::Flat => 2 }; (!matches!(d.rec.mark, 0 | UNSEEN), place.get(i).map_or(usize::MAX, |p| p.1), k, if k == 1 { u32::MAX - d.rec.votes } else { 0 }, *i) });
+        // What isn't safe comes last. The others are as our list has them, and what isn't in it only comes before Flathub if somebody has looked at it and many know it.
+        l.sort_by_key(|i| { let d = &v[*i as usize]; let k = match sources[d.rec.source as usize].kind { Kind::Repo => 0, Kind::Aur if first(d) => 1, Kind::Flat => 2, Kind::Aur => 3 }; (!matches!(d.rec.mark, 0 | UNSEEN), place.get(i).map_or(usize::MAX, |p| p.1), k, d.rec.mark == UNSEEN, if k % 2 == 1 { u32::MAX - d.rec.votes } else { 0 }, *i) });
         let row = l.iter().find_map(|i| place.get(i)).map(|p| p.0);
         if let Some(n) = row { common.push((n, l[0])); }
         // What one of them knows is true of all. What comes first counts more, and what we say ourselves most.
@@ -441,6 +458,8 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
         for (n, i) in l.iter().enumerate() {
             let d = &mut v[*i as usize];
             (d.rec.lead, d.rec.next) = (l[0], l.get(n + 1).copied().unwrap_or(NONE));
+            // It's offered, but by its own name and without the other's face.
+            if !same(*i, d) { continue; }
             d.rec.flags |= known.rec.flags & PROGRAM;
             if d.icon.is_empty() { d.icon = icon.clone(); }
             if d.rec.cat == 0 { d.rec.cat = cat; }
@@ -511,8 +530,8 @@ pub fn serve(aur: &str) {
     // Whatever changes while it's read makes it too old, and not the other way round.
     let stamp = f.stamp();
     let (sources, v, o) = all(&f);
-    let mut out = std::io::stdout().lock();
-    if out.write_all(&shelf::write(stamp, &sources, &v, &o)).and_then(|()| out.flush()).is_err() { std::process::exit(1); }
+    let (mut out, b) = (std::io::stdout().lock(), shelf::write(stamp, &sources, &v, &o));
+    if b.len() as u64 > UNPACKED || out.write_all(&b).and_then(|()| out.flush()).is_err() { std::process::exit(1); }
 }
 
 #[cfg(test)]
@@ -573,13 +592,61 @@ mod tests {
         let sites = [vec![], vec!["example.me".into()], vec![], vec!["firefox.com".into()]];
         let o = arrange(&from, &mut v, 7, &sites);
         let with = |n: &str| { let mut i = v.iter().find(|d| d.name == n).unwrap().rec.lead; let mut l = vec![]; while i != NONE { l.push(v[i as usize].name.as_str()); i = v[i as usize].rec.next; } l };
-        assert_eq!((with("org.mozilla.firefox"), with("pass"), with("me.example.Pass"), with("foo-bar")), (vec!["firefox", "firefox-bin", "org.mozilla.firefox"], vec!["pass"], vec!["me.example.Pass"], vec!["foo-bar"]));
+        assert_eq!((with("org.mozilla.firefox"), with("pass"), with("me.example.Pass"), with("foo-bar")), (vec!["firefox", "org.mozilla.firefox", "firefox-bin"], vec!["pass"], vec!["me.example.Pass"], vec!["foo-bar"]));
         // What isn't safe comes last.
         assert_eq!(with("lm-studio"), ["ai.lm.Studio", "lm-studio"]);
         // The common ones first, and then all others by name. What's no program isn't there.
         let names: Vec<&str> = o.cards.iter().map(|i| v[*i as usize].title.as_str()).collect();
         assert_eq!(names, ["Firefox", "Foo Bar", "LM Studio", "Pass", "Zathura"]);
         assert_eq!((v[0].about.as_str(), v[0].rec.cat, v[0].rec.rank, v[10].title.as_str(), o.all.len(), o.han.len()), ("开源浏览器", 2, 0, "Firefox", 11, 3));
+    }
+    /// By name: all sources of the program, as a card offers them.
+    fn sources<'a>(v: &'a [Draft], n: &str) -> Vec<&'a str> { let mut i = v.iter().find(|d| d.name == n).unwrap().rec.lead; let mut l = vec![]; while i != NONE { l.push(v[i as usize].name.as_str()); i = v[i as usize].rec.next; } l }
+    #[test]
+    fn nobody_pushes_in_before_flathub() {
+        let from = [(Kind::Aur, "AUR"), (Kind::Flat, "Flathub")].map(|(kind, n)| Source { kind, name: n.into() });
+        // As many votes and how it was judged, beside a program from Flathub whose site it says is its own.
+        let with = |name: &str, votes: u32, mark: u8, flat: (&str, &str)| {
+            let mut v = vec![Draft { name: name.into(), url: "https://damask.app/x".into(), own: "words".into(), rec: Rec { source: 0, votes, mark, next: NONE, ..Default::default() }, ..Default::default() },
+                Draft { name: flat.0.into(), title: flat.1.into(), alias: flat.1.into(), icon: "/icon".into(), about: "Wallpapers".into(), rec: Rec { source: 1, cat: 8, next: NONE, flags: PROGRAM, ..Default::default() }, ..Default::default() }];
+            arrange(&from, &mut v, 1, &[vec!["damask.app".into()]]);
+            v
+        };
+        let damask = ("app.drey.Damask", "Damask");
+        let first = |votes, mark| { let v = with("damask-bin", votes, mark, damask); sources(&v, "damask-bin")[0] == "damask-bin" };
+        // Unknown, not reviewed however many votes there are, and unsafe: Flathub's own comes first.
+        assert_eq!([first(0, 0), first(KNOWN - 1, 0), first(0, UNSEEN), first(9999, UNSEEN), first(9999, 5), first(KNOWN, 0)], [false, false, false, false, false, true]);
+        assert_eq!(sources(&with("damask-bin", 0, UNSEEN, damask), "damask-bin"), ["app.drey.Damask", "damask-bin"]);
+        // One that nobody knows or has looked at only says it's the same. It goes by its own name, and has no icon but its own.
+        let face = |votes, mark| { let v = with("damask-bin", votes, mark, damask); (v[0].title.clone(), v[0].icon.clone(), v[0].about.clone(), v[0].rec.flags & PROGRAM) };
+        for (votes, mark) in [(0, UNSEEN), (KNOWN - 1, UNSEEN), (9999, 5)] { assert_eq!(face(votes, mark), ("damask-bin".into(), String::new(), "words".into(), 0)); }
+        for (votes, mark) in [(0, 0), (KNOWN, UNSEEN)] { assert_eq!(face(votes, mark), ("Damask".into(), "/icon".into(), "Wallpapers".into(), PROGRAM)); }
+        // Those everybody means are in our own list, and that says what comes first, with the official AUR too. Unless it's unsafe.
+        let own = |mark| { let v = with("google-chrome", 0, mark, ("com.google.Chrome", "Google Chrome")); (sources(&v, "google-chrome")[0].to_owned(), v[0].title.clone()) };
+        assert_eq!(own(UNSEEN), ("google-chrome".into(), "Google Chrome".into()));
+        assert_eq!(own(6).0, "com.google.Chrome");
+    }
+    #[test]
+    fn only_what_can_be_a_name_is_one() {
+        let j = |n: &str, b: &str| format!(r#"{{"Name":"{n}","PackageBase":"{b}","Version":"1"}}"#);
+        let bad = ["-Rdd", "../../x", "a b", "a/b", ".", "..", "a;b", "--root=/x", "ä", "a\\nb"];
+        let all = bad.iter().flat_map(|b| [j(b, "x"), j("x", b)]).chain([j("good", "good-base"), j("c++@1.0_x", "")]).collect::<Vec<_>>().join(",");
+        assert_eq!(aur(format!("[{all}]").as_bytes(), 0, false).iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["good", "c++@1.0_x"]);
+        let db: String = bad.iter().flat_map(|b| [(*b, "x"), ("x", *b)]).chain([("good", "good")]).map(|(n, b)| format!("%FILENAME%\nf\n\n%NAME%\n{n}\n\n%BASE%\n{b}\n\n")).collect();
+        assert_eq!(packages(&db.replace("\\n", "\t"), 0).iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["good"]);
+        let app = |id: &str| format!("<component type='desktop-application'><id>x</id><name>X</name><bundle type='flatpak'>app/{id}/x86_64/stable</bundle></component>");
+        let x = format!("<components>{}</components>", ["-y", "a", "..", "a..b", "org.a.b;c", "org.good.App"].map(app).concat());
+        assert_eq!(flathub(catalogue(x.as_bytes(), Path::new("/"), &[]), 0).iter().map(|f| f.0.name.as_str()).collect::<Vec<_>>(), ["org.good.App"]);
+    }
+    #[test]
+    fn texts_from_elsewhere_are_short_and_plain() {
+        let long = "word ".repeat(100_000);
+        let j = format!(r#"[{{"Name":"a","Version":"1","Status":"unsafe","Score":3,"Description":"safe\u202Eexe.txt\u200b {long}","Findings":["one\n\u2066two","{long}","{long}","{long}","{long}","{long}","{long}","{long}","{long}","{long}","{long}"]}}]"#);
+        let v = aur(j.as_bytes(), 0, false);
+        assert!(v[0].own.starts_with("safeexe.txt word word") && v[0].own.chars().count() <= 512 && v[0].why.starts_with("one two word") && v[0].why.chars().count() <= 4096, "{} {}", v[0].own.len(), v[0].why.len());
+        let many = "GPL\n".repeat(100_000);
+        let v = packages(&format!("%FILENAME%\nf\n\n%NAME%\na\n\n%DESC%\nx\u{202e}y\n\n%LICENSE%\n{many}\n%DEPENDS%\na\tb\u{202e}>=1\n"), 0);
+        assert!(v[0].own == "xy" && v[0].licence.len() <= 512 && v[0].needs == "a b", "{:?} {} {:?}", v[0].own, v[0].licence.len(), v[0].needs);
     }
     #[test]
     fn categories_fit() {

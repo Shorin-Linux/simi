@@ -56,7 +56,10 @@ pub struct Orders { /** Programs: the common ones, then all others by name. */ p
 const PARTS: usize = 9;
 const HEAD: usize = 16 + PARTS * 8;
 
-pub fn clean(s: &str) -> String { s.split(|c: char| c.is_control() || c.is_whitespace()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ") }
+/// How every text gets into it.
+pub use crate::formats::tidy as clean;
+/// No field is longer, in bytes, whoever wrote the file.
+const LONGEST: usize = 16 << 10;
 
 /// The whole file. `stamp` says what it was made from.
 pub fn write(stamp: u64, sources: &[Source], drafts: &[Draft], o: &Orders) -> Vec<u8> {
@@ -155,6 +158,8 @@ impl Shelf {
 
     fn line(&self, part: usize, at: u32) -> &str {
         let p = self.part(part).get(at as usize..).unwrap_or(&[]);
+        // All fields together. Whoever goes through every line shouldn't look for its end for long either.
+        let p = &p[..p.len().min(LONGEST)];
         std::str::from_utf8(&p[..p.iter().position(|b| *b == b'\n').unwrap_or(0)]).unwrap_or("")
     }
     fn field(&self, part: usize, at: u32, n: usize) -> &str { self.line(part, at).split('\t').nth(n).unwrap_or("") }
@@ -228,5 +233,9 @@ pub mod tests {
         for _ in 0..300 { let mut b = v.clone(); for c in b.iter_mut().skip(HEAD) { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); if seed >> 28 == 0 { *c = (seed >> 8) as u8; } } if let Some(s) = Shelf::of(&b) { use_all(s); } }
     }
     #[test]
-    fn texts_stay_in_their_line() { assert_eq!(clean(" a\tb\n c\u{0}d  e "), "a b c d e"); }
+    fn texts_stay_in_their_line() {
+        assert_eq!(clean(" a\tb\n c\u{0}d  e "), "a b c d e");
+        // Nothing turns it around or hides in it, and it ends.
+        assert_eq!((clean("a\u{202e}b\u{200b} \u{feff} c\u{2028}d").as_str(), clean(&"ab ".repeat(1 << 20)).len(), clean(&"好".repeat(600)).chars().count()), ("ab c d", 512, 512));
+    }
 }

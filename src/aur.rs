@@ -303,8 +303,8 @@ fn jail_with(d: &Path, with: bool) -> Command {
 }
 /// Fetches one state of a project and nothing besides: no history, none of the projects it may contain, nothing that would run. Only https, and only where it says. In the same place as building, but with a network.
 const CLONE: &str = r#"
-git init -q --bare --template= "$3" && cd "$3" && exec git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=45 -c credential.helper= -c core.hooksPath=/dev/null -c transfer.fsckObjects=true \
-    fetch -q --depth=1 --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-maintenance "$1" "$2"
+git init -q --bare --template= -- "$3" && cd -- "$3" && exec git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=45 -c credential.helper= -c core.hooksPath=/dev/null -c transfer.fsckObjects=true \
+    fetch -q --depth=1 --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-maintenance -- "$1" "$2"
 "#;
 fn clone(d: &Path, f: &Far, get: &str) -> Command {
     let mut c = jail(d);

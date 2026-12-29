@@ -30,6 +30,19 @@ pub fn clean(s: &str) -> String {
     let s: String = s.chars().map(|c| if c == '\t' { ' ' } else { c }).filter(|c| !is_unseen(*c)).take(LINE).collect();
     s.trim().to_owned()
 }
+/// The same where blanks and ends of lines only part words, as in a list.
+pub fn tidy(s: &str) -> String {
+    let (mut out, mut gap, mut n) = (String::new(), false, 0);
+    for c in s.chars() {
+        if c.is_whitespace() || c.is_control() { gap = n > 0; continue; }
+        if is_unseen(c) { continue; }
+        n += 1 + usize::from(gap);
+        if n > LINE { break; }
+        if std::mem::take(&mut gap) { out.push(' '); }
+        out.push(c);
+    }
+    out
+}
 /// The same for more than one line.
 pub fn clean_lines(s: &str) -> String { s.lines().take(LINES).map(|l| { let l = l.replace('\t', "    "); let n = l.len() - l.trim_start().len(); format!("{}{}", " ".repeat(n.min(40)), clean(&l)) }).collect::<Vec<_>>().join("\n").trim_end().to_owned() }
 /// Text that a shell, pacman or glib reads as well, as they have it: a line ends only there, and only these two are blanks. Rust's own count many more, and what's a note to one could be a command to the other.

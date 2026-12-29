@@ -78,6 +78,8 @@ impl Stock {
     pub fn licence(&self, i: u32) -> &str { let (s, n) = self.at(i); Some(s.licence(n)).filter(|u| !u.is_empty()).or_else(|| Some(&self.has(i)?.licence)).unwrap_or("") }
     pub fn needs(&self, i: u32) -> &str { let (s, n) = self.at(i); Some(s.needs(n)).filter(|u| !u.is_empty()).or_else(|| Some(&self.has(i)?.needs)).unwrap_or("") }
     pub fn why(&self, i: u32) -> &str { let (s, i) = self.at(i); s.why(i) }
+    /// Whether it's called something that can be handed to pacman, git or flatpak. The list may say anything.
+    pub fn is_sound(&self, i: u32) -> bool { if self.kind(i) == Kind::Flat { crate::flat::is_id(self.name(i)) } else { [self.name(i), self.base(i)].iter().all(|n| crate::check::is_name(n)) } }
     pub fn base(&self, i: u32) -> &str { let (s, i) = self.at(i); s.base(i) }
     /// A file with a * for the size, or the name of one of the desktop's icons.
     pub fn icon(&self, i: u32) -> &str { let (s, n) = self.at(i); self.entry(i).map(|e| e.icon.as_str()).filter(|i| !i.is_empty()).unwrap_or_else(|| s.icon(n)) }
@@ -337,6 +339,8 @@ pub mod tests {
             now(&format!("{n} {} {:?}", l.len(), l.iter().take(5).map(|i| s.title(*i)).collect::<Vec<_>>()));
         }
         for v in [View::Cards, View::List] { for w in ["a", "a", "f", "fi", "fire"] { let l = s.search(v, Tab::Get(0), &seek::words(w)); now(&format!("{w} {} of {}", l.len(), s.pool(v, Tab::Get(0)))); } }
+        // The longest there can be: nothing fits, and so loose letters are looked for as well.
+        for w in ["a".repeat(10_000), "abcdefgh".repeat(1250), (0..200).map(|n| format!("lib{n} ")).collect(), "的".repeat(10_000)] { let mut f = seek::field(); f.insert(&w); let l = s.search(View::Cards, Tab::Get(0), &seek::words(&f.text)); now(&format!("{}… {}", w.chars().take(8).collect::<String>(), l.len())); }
         if let Ok(p) = std::env::var("SIMI_LIKED") {
             let l: Vec<Liked> = std::fs::read_to_string(p).unwrap().lines().filter_map(|l| l.split_once('\t')).map(|(i, n)| Liked { id: i.into(), name: n.into() }).collect();
             for f in [true, false] { let v = s.popular(&l, f); now("popular"); for (n, i) in v.iter().enumerate() { println!("{:2} {:28} {:34} {}", n + 1, s.title(*i), s.name(*i), s.from(*i)); } }

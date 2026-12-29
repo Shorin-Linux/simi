@@ -282,6 +282,8 @@ impl Manager {
         let to = match self.at.and_then(|a| self.items.iter().position(|i| *i == a)) { None => 0, Some(i) if far => (i as isize + by).clamp(0, n - 1), Some(i) => i as isize + by };
         if (0..n).contains(&to) { self.aim(self.items[to as usize]); self.ui.reveal = true; }
     }
+    /// The first line of what the clipboard has. False if there's nothing in it.
+    fn pasted(&mut self, t: &str) -> bool { let t = t.lines().next().unwrap_or("").trim(); if !t.is_empty() { self.words.insert(t); } !t.is_empty() }
     /// One step back: out of the dialog, the search, what's chosen, and to all programs.
     fn back(&mut self) {
         if self.dialog.is_some() { self.dialog = None; } else if self.finding { self.stop_finding(); } else if !self.chosen.is_empty() { self.chosen.clear(); self.full = false; } else if self.tab != Tab::Get(0) { self.go(Tab::Get(0)); }
@@ -356,7 +358,7 @@ impl Program for Manager {
             Event::Preedit(t) => { if self.words.preedit == t || self.dialog.is_some() { return; } self.ui.hint.enough(); if !t.is_empty() { self.menu = None; self.finding = true; } self.words.preedit = t; }
             Event::Commit(t) => { if self.dialog.is_some() || self.words.text.is_empty() && t.trim().is_empty() { return; } self.ui.hint.enough(); self.menu = None; self.words.insert(&t); self.typed(); }
             Event::Erase(a, b) => { let c = self.words.sel.1; self.words.set_selection(c.saturating_sub(a), c + b); self.words.insert(""); self.typed(); }
-            Event::Data(_, Some(d)) => { let t = String::from_utf8_lossy(&d); let t = t.lines().next().unwrap_or("").trim(); if t.is_empty() || self.dialog.is_some() { return; } self.words.insert(t); self.typed(); }
+            Event::Data(_, Some(d)) => { if self.dialog.is_some() || !self.pasted(&String::from_utf8_lossy(&d)) { return; } self.typed(); }
             Event::DragOver(..) => { if self.dropping { return; } self.menu = None; self.dropping = true; }
             Event::DragLeave => self.dropping = false,
             Event::Dropped { uris, .. } => { self.dropping = false; if let Some(p) = uris.lines().find_map(|l| bowu_core::from_uri(l.trim())) { self.dropped(p); } }
@@ -494,7 +496,7 @@ mod tests {
     use super::super::own::Own;
     use super::super::stock::{MORE, Sort, Stock, nothing, tests::stock};
     use super::super::work::News;
-    use super::super::{file, state::Msg};
+    use super::super::{file, seek, state::Msg};
     use std::sync::mpsc;
 
     fn manager(v: View) -> Manager {
@@ -562,6 +564,31 @@ mod tests {
         assert!(s.words.text.is_empty() && s.finding);
     }
 
+    #[test]
+    fn a_long_search_is_no_burden() {
+        let mut s = manager(View::Cards);
+        assert!(s.pasted(&format!("  {}\nmore", "alphabeta ".repeat(9000))) && !s.pasted(" \nmore"));
+        s.typed();
+        assert!(s.words.text.chars().count() <= 256, "{}", s.words.text.len());
+        // Many letters more change nothing.
+        for _ in 0..300 { s.words.insert("a"); s.typed(); }
+        assert!(s.words.text.chars().count() <= 256);
+        // Words that are there twice are looked for once, very long ones by how they begin, and there's an end to how many.
+        assert_eq!(seek::words("a B b a  A"), ["a", "b"]);
+        let v = seek::words(&(0..200).map(|n| format!("word{n} ")).collect::<String>());
+        assert!(v.len() <= 8 && v[0] == "word0" && seek::words(&"x".repeat(9999))[0].len() <= 64);
+    }
+    #[test]
+    fn nothing_is_done_with_what_cant_be_a_name() {
+        use super::super::shelf::{Kind, Orders, Shelf, Source, tests::draft, write};
+        let mut v = vec![draft("-Rdd", "", "", 0), draft("../../x", "", "", 0), draft("good", "", "", 0), draft("fine", "", "", 0), draft("--all", "", "", 1), draft("org.good.App", "", "", 1)];
+        v[3].base = "--upload-pack=x".into();
+        let from = [(Kind::Aur, "AUR"), (Kind::Flat, "Flathub")].map(|(kind, n)| Source { kind, name: n.into() });
+        let mut s = manager(View::List);
+        s.stock = Stock::new(Shelf::of(&write(1, &from, &v, &Orders::default())).unwrap(), vec![]);
+        s.work(Job::Install((0..6).collect()));
+        assert_eq!(s.jobs, [Job::Install(vec![2, 5])]);
+    }
     #[test]
     fn only_what_fits_is_asked_for() {
         let mut s = manager(View::List);
