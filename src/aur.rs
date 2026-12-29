@@ -212,25 +212,15 @@ pub fn fetch_by(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed,
     let (build, said) = std::thread::scope(|s| { let a = s.spawn(|| file(".SRCINFO")); (file("PKGBUILD"), a.join().unwrap_or(Err(Miss::Down))) });
     let (Some(build), Some(said)) = (some(build)?, some(said)?) else { return no("没有配方") };
     let Some(i) = Info::read(&String::from_utf8_lossy(&said)) else { return no("读不了 .SRCINFO") };
+    if i.base != l.base { return no("配方和说明不一致"); }
+    // What a stranger wrote doesn't run before somebody has agreed to it. Until then what counts is what's written beside it, and what it really does is looked at when it's built.
     let near = match sources(&i, allowed) { Ok(s) => s.1, Err(u) => return no(&format!("下载来源不在表里：{u}")) };
     if near.len() > 64 { return no("文件太多"); }
     let mut files = vec![("PKGBUILD".to_owned(), build)];
     let got: Vec<_> = std::thread::scope(|s| near.iter().map(|n| s.spawn(|| (n.clone(), file(n)))).collect::<Vec<_>>().into_iter().map(|t| t.join()).collect());
     for r in got { let Ok((n, b)) = r else { return Err(Miss::Down) }; let Some(b) = some(b)? else { return no(&format!("缺少 {n}")) }; files.push((n, b)); }
-    let mut r = Recipe { place, names, info: Info::default(), files, row: if let Allowed::Row(r) = allowed { Some((*r).clone()) } else { None } };
-    let Some(d) = room().ok().filter(|d| r.write(d.path()).is_ok()) else { return no("不能写入缓存") };
-    // What counts is what makepkg makes of it, not what's written beside it.
-    let Some(i) = read(d.path()) else { return no("makepkg 读不了配方") };
-    let need = match sources(&i, allowed) { Ok(s) => s.1, Err(u) => return no(&format!("下载来源不在表里：{u}")) };
-    if i.base != l.base || !r.names.iter().all(|n| i.fits_here(n)) || need.iter().any(|n| !r.files.iter().any(|f| f.0 == *n)) { return no("配方和说明不一致"); }
-    if let Some(t) = i.tools().iter().find(|d| FETCHERS.contains(&crate::versions::wish(d).0)) { return no(&format!("{t} 构建时要联网")); }
-    // For what's in the table somebody has read them.
-    if matches!(allowed, Allowed::Makers(_)) && let Some(w) = crate::plain::unfit(&r.files, &i.scripts()) { return no(&format!("不只是打包：{w}")); }
-    // Any other script may only do what's harmless. What rights the makers give nobody has compared here.
-    let is_fine = |f: &(String, Vec<u8>)| is_known(&f.1, allowed) || !f.0.ends_with(".hook") && std::str::from_utf8(&f.1).is_ok_and(|s| crate::plain::as_root(s, &crate::plain::World { rises: &|_| false, ..crate::plain::GUESS }).is_none());
-    if matches!(allowed, Allowed::Row(_)) && let Some((n, b)) = r.files.iter().find(|f| (i.scripts().contains(&f.0) || f.0.ends_with(".hook")) && !is_fine(f)) { return no(&format!("安装脚本 {n} 变了：{}", sum(b).unwrap_or_default().get(..32).unwrap_or(""))); }
-    r.info = i;
-    Ok(Some(r))
+    let r = Recipe { place, names, info: i, files, row: if let Allowed::Row(r) = allowed { Some((*r).clone()) } else { None } };
+    match r.sources(&r.info, allowed) { Ok(_) => Ok(Some(r)), Err(w) => no(&w) }
 }
 /// Whether this is a script somebody has read before it was put into the table.
 fn is_known(script: &[u8], allowed: &Allowed) -> bool { matches!(allowed, Allowed::Row(r) if sum(script).is_some_and(|s| r.sums.iter().any(|k| s.starts_with(k.as_str())))) }
@@ -238,6 +228,18 @@ fn is_known(script: &[u8], allowed: &Allowed) -> bool { matches!(allowed, Allowe
 impl Recipe {
     /// What it has to keep to. `makers` is for one that isn't in the table.
     pub fn allowed<'a>(&'a self, makers: &'a [String]) -> Allowed<'a> { match &self.row { Some(r) => Allowed::Row(r), None => Allowed::Makers(makers) } }
+    /// What has to be downloaded for it if this is what it does, or why it isn't one to be offered.
+    fn sources(&self, i: &Info, allowed: &Allowed) -> Result<Vec<Far>, String> {
+        let (far, near) = sources(i, allowed).map_err(|u| format!("下载来源不在表里：{u}"))?;
+        if i.base != self.info.base || !self.names.iter().all(|n| i.fits_here(n)) || near.iter().any(|n| !self.files.iter().any(|f| f.0 == *n)) { return Err("配方和说明不一致".into()); }
+        if let Some(t) = i.tools().iter().find(|d| FETCHERS.contains(&crate::versions::wish(d).0)) { return Err(format!("{t} 构建时要联网")); }
+        // For what's in the table somebody has read them.
+        if matches!(allowed, Allowed::Makers(_)) && let Some(w) = crate::plain::unfit(&self.files, &i.scripts()) { return Err(format!("不只是打包：{w}")); }
+        // Any other script may only do what's harmless. What rights the makers give nobody has compared here.
+        let is_fine = |f: &(String, Vec<u8>)| is_known(&f.1, allowed) || !f.0.ends_with(".hook") && std::str::from_utf8(&f.1).is_ok_and(|s| crate::plain::as_root(s, &crate::plain::World { rises: &|_| false, ..crate::plain::GUESS }).is_none());
+        if matches!(allowed, Allowed::Row(_)) && let Some((n, b)) = self.files.iter().find(|f| (i.scripts().contains(&f.0) || f.0.ends_with(".hook")) && !is_fine(f)) { return Err(format!("安装脚本 {n} 变了：{}", sum(b).unwrap_or_default().get(..32).unwrap_or(""))); }
+        Ok(far)
+    }
     /// Whether one of these needs makes use of it.
     fn serves(&self, needs: &[String]) -> bool { self.info.serves(&self.names, needs) }
     /// Whether it says itself that what it needs is only there for browsers.
@@ -388,8 +390,9 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[Before], p: &Progress, tel
     let room = room().map_err(|e| disk(&e))?;
     let d = room.path();
     r.write(d).map_err(|e| disk(&e))?;
-    // Once more, as some addresses only last for a while.
-    let (far, _) = read(d).and_then(|i| sources(&i, allowed).ok()).ok_or_else(|| other(&"PKGBUILD"))?;
+    // What counts is what makepkg makes of it, not what's written beside it. Some addresses also only last for a while.
+    let i = read(d).ok_or_else(|| other(&"PKGBUILD"))?;
+    let far = r.sources(&i, allowed).map_err(|w| { log(&format!("==> {}: {}", r.info.base, crate::formats::clean(&w))); Trouble::Other(String::new()) })?;
     let stopped = || p.cancel.load(Relaxed);
     download(d, &far, r.wants_browser(), p, tell, log, None)?;
     tell(Step::Build);
@@ -465,7 +468,7 @@ fn unpack(d: &Path, f: &fs::File) -> Option<()> {
 pub fn disk(e: &std::io::Error) -> Trouble { if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) { Trouble::Space } else { Trouble::Other(e.to_string()) } }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     const WPS: &str = "pkgbase = wps-office-cn\n\tpkgver = 12.1.2\n\tpkgrel = 3\n\tepoch = 1\n\tarch = x86_64\n\tmakedepends = libarchive\n\tdepends = gtk3\n\tsource_x86_64 = wps.deb::https://wps-linux-personal.wpscdn.cn/wps/x.deb?t=1\n\tsha256sums_x86_64 = 00\n\npkgname = wps-office-cn\n\tinstall = wps-office-cn.install\n\tdepends = fontconfig\n\tdepends = libxrender\n\tconflicts = wps-office\n\npkgname = wps-office-mime-cn\n\tdepends = \n";
     fn row(hosts: &str) -> Row { Row { hosts: hosts.split(',').map(Into::into).collect(), ..Default::default() } }
@@ -580,6 +583,35 @@ mod tests {
         let mut c = jail(d.path());
         for n in ["from", "to", "home", "work"] { c.arg("--tmpfs").arg(Path::new("/build").join(n)); }
         assert!(c.args(["--", "makepkg", "--config", "/build/makepkg.conf", "--printsrcinfo"]).output().unwrap().stdout.starts_with(b"pkgbase = a"));
+    }
+    /// A recipe is a program. As long as nobody has agreed to it, it's only read, and what's written beside it isn't believed any longer than that.
+    #[test]
+    fn nothing_of_it_runs_before_its_time() {
+        if !can_shut_in() { return; }
+        const INFO: &str = "pkgbase = a\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\tinstall = a.install\n\tsource = https://a.com/x\n\tsha256sums = 00\n\npkgname = a\n";
+        let row = Row { keepers: vec!["me".into()], ..row("a.com") };
+        let l = Listed { name: "a".into(), base: "a".into(), url: String::new(), keeper: "me".into(), score: Some(1.0) };
+        for (allowed, place) in [(Allowed::Row(&row), Place::Aur), (Allowed::Makers(&["a.com".into()]), Place::Vaur)] {
+            let of = |pk: &str| fetch_by(place, &l, vec!["a".into()], &allowed, &|n| Ok(match n { "PKGBUILD" => pk.into(), ".SRCINFO" => INFO.into(), "a.install" => b"post_install() {\n  :\n}\n".to_vec(), "evil" => b"post_install() {\n  evil\n}\n".to_vec(), _ => return Err(Miss::Gone) })).unwrap().unwrap();
+            const OWN: &str = "pkgname=a\npkgver=1\npkgrel=1\narch=(any)\ninstall=a.install\nsource=(https://a.com/x)\nsha256sums=(00)\npackage() {\n  :\n}\n";
+            let t = Instant::now();
+            let r = of(&OWN.replace("pkgver=1", "pkgver=2\nwhile [ -e /build ]; do sleep 0.1; done"));
+            assert!(r.info.version == "1-1" && t.elapsed() < Duration::from_secs(5), "{} {:?}", r.info.version, t.elapsed());
+            for (what, with, why) in [("https://a.com/x", "https://evil.com/x", "下载来源不在表里：https://evil.com/x"), ("package()", "makedepends=(npm)\npackage()", "npm 构建时要联网"), ("a.install", "evil", "配方和说明不一致"), ("pkgname=a", "pkgbase=b\npkgname=a", "配方和说明不一致"), ("arch=(any)", "arch=(riscv64)", "配方和说明不一致")] {
+                let log = Mutex::new(String::new());
+                let b = build(&of(&OWN.replace(what, with)), &allowed, &[], &Progress::default(), &|_| panic!("it went on: {why}"), &|l| log.lock().unwrap().push_str(l));
+                assert!(b.is_err() && *log.lock().unwrap() == format!("==> a: {why}"), "{why} {}", log.lock().unwrap());
+            }
+        }
+    }
+    /// What isn't as it says of itself, and so won't be built.
+    pub fn lies(r: &Recipe, allowed: &Allowed) -> Option<String> {
+        let d = room().unwrap();
+        r.write(d.path()).unwrap();
+        let Some(i) = read(d.path()) else { return Some("?".into()) };
+        if let Err(w) = r.sources(&i, allowed) { return Some(w); }
+        if i.version != r.info.version { println!("  {} {} {}", i.base, r.info.version, i.version); }
+        r.names.iter().flat_map(|n| ["depends", "makedepends", "conflicts", "provides", "replaces", "backup", "groups"].map(|k| (n, k))).find(|(n, k)| i.of(n, k) != r.info.of(n, k)).map(|(n, k)| format!("{n} {k} {:?} {:?}", r.info.of(n, k), i.of(n, k)))
     }
     #[test]
     fn what_takes_more_than_packing() {

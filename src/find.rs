@@ -385,7 +385,10 @@ mod tests {
             let far: Vec<String> = r.packages.iter().flatten().cloned().collect();
             let there = pacman::there(&far);
             let aur = if matches!(&a, Answer::Offer(o) if !o.recipes.is_empty()) { match aur::ask(Place::Aur, &far) { Ok(l) => r.packages.iter().any(|p| matches!(recipes(Place::Aur, p, &l, &there, &Allowed::Row(r)), Ok(Some(_)))).to_string(), Err(e) => format!("{e:?}") } } else { "-".into() };
-            let ok = matches!(&a, Answer::Offer(o) if o.but.is_none()) && aur != "false";
+            // It's only found out when it's built, which these would then refuse.
+            let lies: Vec<String> = if let Answer::Offer(o) = &a { o.recipes.iter().filter_map(|r| aur::tests::lies(r, &r.allowed(&o.makers))).collect() } else { vec![] };
+            for l in &lies { println!("  {}: {l}", r.title); }
+            let ok = matches!(&a, Answer::Offer(o) if o.but.is_none()) && aur != "false" && lies.is_empty();
             if !ok { bad.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
             println!("{} {} | {said} | 直接从 AUR：{aur} | {t:.1} 秒", if ok { "好" } else { "坏" }, r.title);
         }); });
