@@ -193,7 +193,7 @@ fn with(root: &mut Root, job: &Job, w: &Way) -> R<(String, bool)> {
             for (i, r) in o.recipes.iter().enumerate().skip(built.len()) {
                 let at = at + each * i as f32;
                 let part = Mutex::new(at);
-                let before: Vec<(&aur::Recipe, &aur::Room)> = o.recipes.iter().zip(built.iter()).collect();
+                let before = aur::before(&o.recipes, &built);
                 let b = aur::build(r, &r.allowed(&o.makers), &before, &stop.now, &|s| {
                     let mut p = part.lock().unwrap();
                     let d = match s { aur::Step::From(name, url) => { log.note(&format!("==> {url}")); return log.add(&format!("  -> Downloading {name}...")); } aur::Step::Load(n, all, v) => { *p = p.max(all.map_or(at, |a| along((at, at + each * 0.7), n as f32 / a.max(1) as f32))); Doing::Load(n, all, v) } aur::Step::Build => { *p = at + each * 0.75; Doing::Build } };

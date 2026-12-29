@@ -37,6 +37,8 @@ pub fn by_flat(id: &str) -> Option<Row> { rows(TABLE).find(|r| r.flat.as_deref()
 pub fn need(name: &str) -> Option<Row> { rows(TABLE).find(|r| r.names.is_empty() && r.title == name) }
 /// What's installed together with this one.
 pub fn group(package: &str) -> Vec<String> { rows(TABLE).flat_map(|r| r.packages).find(|p| p[0] == package).unwrap_or_default() }
+/// The row it's in, if that says where its recipe may get its files from.
+pub fn of(package: &str) -> Option<Row> { rows(TABLE).find(|r| !r.hosts.is_empty() && r.packages.iter().any(|p| p.iter().any(|n| n == package))) }
 /// Whether it's a program in here.
 pub fn has(package: &str) -> bool { rows(TABLE).any(|r| r.packages.iter().any(|p| p[0] == package)) }
 

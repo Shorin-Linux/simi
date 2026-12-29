@@ -20,7 +20,7 @@ use crate::web::{self, Json, Miss};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Place { Vaur, Aur }
 impl Place {
-    fn url(self) -> &'static str { match self { Place::Vaur => "https://vaur.butterfly.so", Place::Aur => "https://aur.archlinux.org" } }
+    pub fn url(self) -> &'static str { match self { Place::Vaur => "https://vaur.butterfly.so", Place::Aur => "https://aur.archlinux.org" } }
     pub fn name(self) -> &'static str { match self { Place::Vaur => "VAUR", Place::Aur => "AUR" } }
 }
 
@@ -28,7 +28,7 @@ impl Place {
 const ODD: f64 = 5.0;
 const SMALL: usize = 4 << 20;
 /// What they build with these gets half of itself from the network then, where nobody checks it. There's no network when building.
-const FETCHERS: [&str; 13] = ["npm", "pnpm", "yarn", "nodejs", "corepack", "cargo", "rust", "rustup", "go", "dotnet-sdk", "fvm", "maven", "gradle"];
+pub const FETCHERS: [&str; 13] = ["npm", "pnpm", "yarn", "nodejs", "corepack", "cargo", "rust", "rustup", "go", "dotnet-sdk", "fvm", "maven", "gradle"];
 
 /// What the server says about a package.
 #[derive(Clone, Debug, PartialEq)]
@@ -69,25 +69,27 @@ impl Info {
     }
     fn arch() -> String { format!("_{}", crate::pacman::machine()) }
     /// What one of its packages says, or else what's said for all of them.
-    fn of(&self, name: &str, key: &str) -> Vec<String> {
+    pub fn of(&self, name: &str, key: &str) -> Vec<String> {
         let e = self.each.iter().find(|e| e.0 == name);
         [key.to_owned(), format!("{key}{}", Self::arch())].iter().flat_map(|k| e.and_then(|e| e.1.get(k)).or_else(|| self.all.get(k)).cloned().unwrap_or_default()).collect()
     }
-    fn fits_here(&self, name: &str) -> bool { self.each.iter().any(|e| e.0 == name) && self.of(name, "arch").iter().any(|a| a == "any" || a == crate::pacman::machine()) }
+    pub fn fits_here(&self, name: &str) -> bool { self.each.iter().any(|e| e.0 == name) && self.of(name, "arch").iter().any(|a| a == "any" || a == crate::pacman::machine()) }
     pub fn as_local(&self, name: &str) -> Local { Local { name: name.into(), version: self.version.clone(), conflicts: self.of(name, "conflicts"), provides: self.of(name, "provides"), ..Default::default() } }
+    /// Whether one of these needs makes use of one of its packages called so.
+    pub fn serves(&self, names: &[String], needs: &[String]) -> bool { names.iter().any(|n| { let l = self.as_local(n); needs.iter().any(|d| crate::versions::fits(&l.name, &l.version, &l.provides, d)) }) }
     /// What has to be there to build and run these.
     pub fn needs(&self, names: &[String]) -> Vec<String> {
         let mut v: Vec<String> = names.iter().flat_map(|n| self.of(n, "depends")).collect();
         v.extend(self.tools());
         v
     }
-    fn tools(&self) -> Vec<String> {
+    pub fn tools(&self) -> Vec<String> {
         let mut v: Vec<String> = ["makedepends".to_owned(), format!("makedepends{}", Self::arch())].iter().filter_map(|k| self.all.get(k)).flatten().cloned().collect();
         if self.sources().iter().any(|s| s.0.contains(GIT)) && !v.iter().any(|t| t == "git") { v.push("git".into()); }
         v
     }
     /// Each source, and whether its contents are checked against a sum.
-    fn sources(&self) -> Vec<(String, bool)> {
+    pub fn sources(&self) -> Vec<(String, bool)> {
         let mut out = vec![];
         for end in [String::new(), Self::arch()] {
             let sums: Vec<&Vec<String>> = ["sha256", "sha384", "sha512", "b2", "sha224"].iter().filter_map(|k| self.all.get(&format!("{k}sums{end}"))).collect();
@@ -96,6 +98,10 @@ impl Info {
         out
     }
     fn scripts(&self) -> Vec<String> { self.beside("install") }
+    /// The packages it makes.
+    pub fn packages(&self) -> impl Iterator<Item = &str> { self.each.iter().map(|e| e.0.as_str()) }
+    /// What's said once for all of them.
+    pub fn whole(&self, key: &str) -> &[String] { self.all.get(key).map_or(&[], Vec::as_slice) }
     /// What a package says about itself that isn't what the recipe does. That's what was shown.
     pub fn differs(&self, name: &str, pkginfo: &str) -> Option<String> {
         let said = |k: &str| -> Vec<&str> { lines(pkginfo).filter_map(|l| l.split_once('=')).filter(|(n, _)| bare(n) == k).map(|(_, v)| bare(v)).collect() };
@@ -121,14 +127,14 @@ impl Info {
     }
 }
 
-fn is_file_name(s: &str) -> bool { !s.is_empty() && s.len() < 200 && !s.starts_with('-') && s != "." && s != ".." && !s.contains(['/', '\\', '\0']) && !s.chars().any(char::is_control) }
+pub fn is_file_name(s: &str) -> bool { !s.is_empty() && s.len() < 200 && !s.starts_with('-') && s != "." && s != ".." && !s.contains(['/', '\\', '\0']) && !s.chars().any(char::is_control) }
 
 /// Where a recipe may get its files from.
 pub enum Allowed<'a> { /** These places. */ Row(&'a Row), /** Whoever made what was downloaded. */ Makers(&'a [String]) }
 
 /// Something to download, and what it'll be called.
 #[derive(PartialEq, Debug)]
-struct Far { name: String, url: String, /** What of a project's repository, as git asks for it. */ at: Option<String> }
+pub struct Far { pub name: String, pub url: String, /** What of a project's repository, as git asks for it. */ pub at: Option<String> }
 const GIT: &str = "git+https://";
 /// A project as it was at one tag or commit: where it is, and how git asks for it and keeps it. Nothing that would be something else tomorrow.
 fn state(url: &str) -> Option<(String, String)> {
@@ -179,7 +185,7 @@ fn sources(i: &Info, allowed: &Allowed) -> Result<(Vec<Far>, Vec<String>), Strin
 
 /// All it takes to build one or more packages.
 #[derive(Clone, Debug)]
-pub struct Recipe { pub place: Place, pub names: Vec<String>, pub info: Info, files: Vec<(String, Vec<u8>)>, /** What the table says about it, if it's from there. */ pub row: Option<Row> }
+pub struct Recipe { pub place: Place, pub names: Vec<String>, pub info: Info, pub files: Vec<(String, Vec<u8>)>, /** What the table says about it, if it's from there. */ pub row: Option<Row> }
 
 fn sum(b: &[u8]) -> Option<String> { sum_by("/usr/bin/sha256sum", b).filter(|s| crate::check::is_sum(s)) }
 /// What one of these programs says of it.
@@ -194,7 +200,7 @@ pub fn sum_by(program: &str, b: &[u8]) -> Option<String> {
 /// Fetches a recipe and looks it over. None if it isn't one to be offered.
 pub fn fetch(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed) -> Result<Option<Recipe>, Miss> { fetch_by(place, l, names, allowed, &|n| web::get(&format!("{}/cgit/aur.git/plain/{}?h={}", place.url(), bowu_core::escape(n.as_bytes()), l.base), SMALL, 20)) }
 /// `file` gets one of its files.
-fn fetch_by(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed, file: &(dyn Fn(&str) -> Result<Vec<u8>, Miss> + Sync)) -> Result<Option<Recipe>, Miss> {
+pub fn fetch_by(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed, file: &(dyn Fn(&str) -> Result<Vec<u8>, Miss> + Sync)) -> Result<Option<Recipe>, Miss> {
     let no = |why: &str| { if cfg!(test) { println!("  {} {}: {why}", place.name(), l.base); } Ok(None) };
     // One it hasn't looked at yet is no better than the AUR's.
     if place == Place::Vaur && l.score.is_none_or(|s| s > ODD) { return no("没有评分或评分太高"); }
@@ -232,11 +238,11 @@ impl Recipe {
     /// What it has to keep to. `makers` is for one that isn't in the table.
     pub fn allowed<'a>(&'a self, makers: &'a [String]) -> Allowed<'a> { match &self.row { Some(r) => Allowed::Row(r), None => Allowed::Makers(makers) } }
     /// Whether one of these needs makes use of it.
-    fn serves(&self, needs: &[String]) -> bool { self.names.iter().any(|n| { let l = self.info.as_local(n); needs.iter().any(|d| crate::versions::fits(&l.name, &l.version, &l.provides, d)) }) }
+    fn serves(&self, needs: &[String]) -> bool { self.info.serves(&self.names, needs) }
     /// Whether it says itself that what it needs is only there for browsers.
-    fn wants_browser(&self) -> bool { self.files.iter().find(|f| f.0 == "PKGBUILD").is_some_and(|f| lines(&String::from_utf8_lossy(&f.1)).any(|l| bare(l).starts_with("DLAGENTS") && l.contains("Mozilla"))) }
+    fn wants_browser(&self) -> bool { self.files.iter().find(|f| f.0 == "PKGBUILD").is_some_and(|f| wants_browser(&String::from_utf8_lossy(&f.1))) }
     /// Whether it does more than pack what's there already. Recipes don't name what base-devel has, and that's a lot to install for nothing.
-    fn has_tools(s: &str) -> bool {
+    pub fn has_tools(s: &str) -> bool {
         const TOOLS: [&str; 34] = ["autoconf", "autoreconf", "autoheader", "autom4te", "aclocal", "automake", "bison", "yacc", "flex", "lex", "gcc", "g++", "cc", "c++", "cpp", "groff", "troff", "nroff", "libtool", "libtoolize", "m4", "make", "patch", "pkgconf", "pkg-config", "sudo", "makeinfo", "texi2any", "install-info", "which", "debugedit", "perl", "python", "python3"];
         lines(s).map(bare).filter(|l| !l.starts_with('#')).any(|l| {
             let l = l.strip_prefix("function ").unwrap_or(l);
@@ -248,13 +254,17 @@ impl Recipe {
         for n in ["recipe", "from", "to", "home", "work"] { fs::create_dir(d.join(n))?; }
         for (n, b) in &self.files { fs::write(d.join("recipe").join(n), b)?; }
         fs::write(d.join("pacman.conf"), "[options]\nArchitecture = auto\n")?;
-        // Packed quickly, as it's unpacked again right away.
-        fs::write(d.join("makepkg.conf"), "source /etc/makepkg.conf\nunset SRCPKGDEST LOGDEST GPGKEY\nexport PKGDEST=/build/to SRCDEST=/build/from BUILDDIR=/build/work PACKAGER='simi <simi@localhost>'\nMAKEFLAGS=${MAKEFLAGS:--j$(nproc)}\nCARCH=MACHINE\nPKGEXT=.pkg.tar.zst\nCOMPRESSZST=(zstd -c -q -T0 -1 -)\nBUILDENV=(!distcc !color !ccache !check !sign)\nOPTIONS+=(!debugSTRIP)\n".replace("STRIP", if self.row.is_some() { "" } else { /* As the makers have it. */ " !strip" }).replace("MACHINE", crate::pacman::machine()))
+        fs::write(d.join("makepkg.conf"), settings(if self.row.is_some() { " !debug" } else { /* As the makers have it. */ " !debug !strip" }))
     }
 }
 
+/// makepkg's settings where it's built. It's packed quickly, as it's unpacked again right away.
+pub fn settings(options: &str) -> String { "source /etc/makepkg.conf\nunset SRCPKGDEST LOGDEST GPGKEY\nexport PKGDEST=/build/to SRCDEST=/build/from BUILDDIR=/build/work PACKAGER='simi <simi@localhost>'\nMAKEFLAGS=${MAKEFLAGS:--j$(nproc)}\nCARCH=MACHINE\nPKGEXT=.pkg.tar.zst\nCOMPRESSZST=(zstd -c -q -T0 -1 -)\nBUILDENV=(!distcc !color !ccache !check !sign)\nOPTIONS+=(OPTS)\n".replace("OPTS", options.trim()).replace("MACHINE", crate::pacman::machine()) }
+/// Whether a recipe says itself that what it needs is only there for browsers.
+pub fn wants_browser(build: &str) -> bool { lines(build).any(|l| bare(l).starts_with("DLAGENTS") && l.contains("Mozilla")) }
+
 /// A folder to work in, on the disk, which goes away again.
-fn room() -> std::io::Result<TempDir> {
+pub fn room() -> std::io::Result<TempDir> {
     let d = bowu_core::cache_dir().join("simi");
     fs::create_dir_all(&d)?;
     // Whatever was left behind by one that was killed.
@@ -282,11 +292,11 @@ pub fn in_order(mut v: Vec<Recipe>) -> Option<Vec<Recipe>> {
 }
 
 /// Where what was built before is unpacked, for what's built with it.
-const WITH: &str = "with";
+pub const WITH: &str = "with";
 /// Runs something where it sees the system but nothing of the user's, has no network, and can write only to `d`, which is /build there.
-fn jail(d: &Path) -> Command { jail_with(d, false) }
+pub fn jail(d: &Path) -> Command { jail_with(d, false) }
 /// Only for building itself: what comes out of it is looked at with the system's own programs.
-fn jail_with(d: &Path, with: bool) -> Command {
+pub fn jail_with(d: &Path, with: bool) -> Command {
     let mut c = Command::new("/usr/bin/nice");
     c.args(["-n", "10", "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv"]);
     // As if it were installed already.
@@ -296,9 +306,19 @@ fn jail_with(d: &Path, with: bool) -> Command {
     if each { c.args(["--ro-bind", "/usr", "/usr"]); for (to, f) in &more { c.arg("--overlay-src").arg(to).arg("--overlay-src").arg(f).arg("--ro-overlay").arg(to); } }
     else { c.args(["--overlay-src", "/usr", "--overlay-src"]).arg(d.join(WITH).join("usr")).args(["--ro-overlay", "/usr"]); }
     c.args(["--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64"]);
-    for f in ["/opt", "/etc/makepkg.conf", "/etc/makepkg.conf.d", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/etc/ssl/certs", "/etc/ca-certificates", "/etc/fonts", "/etc/alternatives", "/etc/java-openjdk", "/var/lib/pacman/local"] { c.args(["--ro-bind-try", f, f]); }
+    let opt = d.join(WITH).join("opt");
+    if with && opt.is_dir() { c.args(["--overlay-src", "/opt", "--overlay-src"]).arg(opt).args(["--ro-overlay", "/opt"]); } else { c.args(["--ro-bind-try", "/opt", "/opt"]); }
+    for f in ["/etc/makepkg.conf", "/etc/makepkg.conf.d", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/etc/ssl/certs", "/etc/ca-certificates", "/etc/fonts", "/etc/alternatives", "/etc/java-openjdk", "/var/lib/pacman/local"] { c.args(["--ro-bind-try", f, f]); }
     c.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind"]).arg(d).args(["/build", "--ro-bind"]).arg(d.join("pacman.conf")).args(["/etc/pacman.conf", "--chdir", "/build/recipe"]);
     for (k, v) in [("PATH", "/usr/bin:/usr/bin/core_perl"), ("HOME", "/build/home"), ("LANG", "C.UTF-8"), ("LC_ALL", "C.UTF-8"), ("USER", "user"), ("TERM", "dumb"), /* It would only expect the refusal it gets outside. */ ("FAKEROOTDONTTRYCHOWN", "1")] { c.args(["--setenv", k, v]); }
+    c
+}
+/// The same with the network. It's this computer's own, where programs may listen that ask nobody who they are because they're at no path. Those stay out of reach.
+pub fn online(mut c: Command) -> Command {
+    c.arg("--share-net");
+    for f in ["/etc/resolv.conf", "/etc/hosts", "/etc/gai.conf"] { c.args(["--ro-bind-try", f, f]); }
+    for k in ["http_proxy", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] { if let Some(v) = std::env::var_os(k) { c.args(["--setenv", k]).arg(v); } }
+    crate::shut::apart(&mut c);
     c
 }
 /// Fetches one state of a project and nothing besides: no history, none of the projects it may contain, nothing that would run. Only https, and only where it says. In the same place as building, but with a network.
@@ -307,18 +327,15 @@ git init -q --bare --template= -- "$3" && cd -- "$3" && exec git -c protocol.all
     fetch -q --depth=1 --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-maintenance -- "$1" "$2"
 "#;
 fn clone(d: &Path, f: &Far, get: &str) -> Command {
-    let mut c = jail(d);
-    c.arg("--share-net");
-    for f in ["/etc/resolv.conf", "/etc/hosts", "/etc/gai.conf"] { c.args(["--ro-bind-try", f, f]); }
-    for k in ["http_proxy", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] { if let Some(v) = std::env::var_os(k) { c.args(["--setenv", k]).arg(v); } }
+    let mut c = online(jail(d));
     c.args(["--setenv", "GIT_TERMINAL_PROMPT", "0", "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--chdir", "/build/from", "--", "bash", "-c", CLONE, "simi", &f.url, get, &f.name]);
     c
 }
 /// How much there is of a download.
-fn weight(p: &Path) -> u64 { if p.is_dir() { fs::read_dir(p.join("objects/pack")).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum() } else { p.metadata().map_or(0, |m| m.len()) } }
+pub fn weight(p: &Path) -> u64 { if p.is_dir() { fs::read_dir(p.join("objects/pack")).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum() } else { p.metadata().map_or(0, |m| m.len()) } }
 
 /// What makepkg makes of a recipe. Running it that far must leave nothing behind: what's downloaded next is written from outside, and would follow a link.
-fn read(d: &Path) -> Option<Info> {
+pub fn read(d: &Path) -> Option<Info> {
     let run = |a: &[&str]| {
         let p = Progress::default();
         let end = Instant::now() + Duration::from_secs(20);
@@ -347,23 +364,16 @@ pub enum Step { /** A file, and where it's from. */ From(String, String), /** By
 #[derive(Debug)]
 pub struct Built { pub file: fs::File, pub size: u64, pub sum: String, pub name: String, pub version: String }
 /// Opens something a stranger could have made, which may be no file at all.
-fn open(p: &Path) -> Option<fs::File> {
+pub fn open(p: &Path) -> Option<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p).ok().filter(|f| f.metadata().is_ok_and(|m| m.is_file()))
 }
 
-/// The packages of one recipe, and the folder they're in.
-pub type Room = (TempDir, Vec<Built>);
-/// Downloads what a recipe needs and builds it. `before` are those built already that it may need. The folder with the packages in it goes away with what's returned first.
-pub fn build(r: &Recipe, allowed: &Allowed, before: &[(&Recipe, &Room)], p: &Progress, tell: &(dyn Fn(Step) + Sync), log: &(dyn Fn(&str) + Sync)) -> Result<Room, Trouble> {
-    let other = |e: &dyn std::fmt::Display| Trouble::Other(e.to_string());
-    let room = room().map_err(|e| disk(&e))?;
-    let d = room.path();
-    r.write(d).map_err(|e| disk(&e))?;
-    // Once more, as some addresses only last for a while.
-    let (far, _) = read(d).and_then(|i| sources(&i, allowed).ok()).ok_or_else(|| other(&"PKGBUILD"))?;
+/// Downloads one after the other into `from`, from outside of the jail: that way it can be told how far it is. What can't be had is noted in `rest` if there is one, for those that make do without it.
+#[allow(clippy::too_many_arguments)]
+pub fn download(d: &Path, far: &[Far], asks: bool, p: &Progress, tell: &(dyn Fn(Step) + Sync), log: &(dyn Fn(&str) + Sync), mut rest: Option<&mut Vec<Trouble>>) -> Result<(), Trouble> {
     let stopped = || p.cancel.load(Relaxed);
-    let asks = r.wants_browser();
+    let other = |e: &dyn std::fmt::Display| Trouble::Other(e.to_string());
     let whole: Mutex<(u64, Vec<Option<u64>>)> = Mutex::new((0, vec![None; far.len()]));
     for (n, f) in far.iter().enumerate() {
         let (name, url) = (&f.name, &f.url);
@@ -388,10 +398,32 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[(&Recipe, &Room)], p: &Pro
         // The server's own no.
         if !ok && !stopped() && f.at.is_none() && out.contains("(22)") { (ok, out) = get(!asks)?; }
         if stopped() { return Err(other(&"")); }
-        if !ok { log(&out); return Err(if out.contains("(23)") || FULL.iter().any(|s| out.contains(s)) { Trouble::Space } else if out.contains("find remote ref") { Trouble::Gone } else { match web::failed(&out) { Miss::Gone => Trouble::Gone, Miss::Server => Trouble::Server, Miss::Down => Trouble::Offline } }); }
+        if !ok {
+            log(&out);
+            let why = if out.contains("(23)") || FULL.iter().any(|s| out.contains(s)) { Trouble::Space } else if out.contains("find remote ref") { Trouble::Gone } else { match web::failed(&out) { Miss::Gone => Trouble::Gone, Miss::Server => Trouble::Server, Miss::Down => Trouble::Offline } };
+            let Some(rest) = rest.as_deref_mut().filter(|_| why != Trouble::Space) else { return Err(why) };
+            for f in [&to, &head] { fs::remove_file(f).ok(); }
+            rest.push(why);
+            continue;
+        }
         whole.lock().unwrap().0 += weight(&to);
         fs::remove_file(&head).ok();
     }
+    Ok(())
+}
+
+/// The packages of one recipe, and the folder they're in.
+pub type Room = (TempDir, Vec<Built>);
+/// Downloads what a recipe needs and builds it. `before` are those built already that it may need. The folder with the packages in it goes away with what's returned first.
+pub fn build(r: &Recipe, allowed: &Allowed, before: &[Before], p: &Progress, tell: &(dyn Fn(Step) + Sync), log: &(dyn Fn(&str) + Sync)) -> Result<Room, Trouble> {
+    let other = |e: &dyn std::fmt::Display| Trouble::Other(e.to_string());
+    let room = room().map_err(|e| disk(&e))?;
+    let d = room.path();
+    r.write(d).map_err(|e| disk(&e))?;
+    // Once more, as some addresses only last for a while.
+    let (far, _) = read(d).and_then(|i| sources(&i, allowed).ok()).ok_or_else(|| other(&"PKGBUILD"))?;
+    let stopped = || p.cancel.load(Relaxed);
+    download(d, &far, r.wants_browser(), p, tell, log, None)?;
     tell(Step::Build);
     // Before the recipe can get at them.
     let theirs = if r.row.is_some() { None } else {
@@ -402,11 +434,7 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[(&Recipe, &Room)], p: &Pro
     };
     let mut needs = r.info.needs(&r.names);
     // The last ones first: what they need themselves came before them.
-    for (e, b) in before.iter().rev() {
-        if !e.serves(&needs) { continue; }
-        needs.extend(e.info.needs(&e.names));
-        for b in &b.1 { unpack(d, &b.file).ok_or_else(|| Trouble::Other(String::new()))?; }
-    }
+    lay(d, &mut needs, before).ok_or_else(|| Trouble::Other(String::new()))?;
     let mut make = jail_with(d, d.join(WITH).is_dir());
     make.args(["--", "makepkg", "--config", "/build/makepkg.conf", "--nodeps", "--noconfirm", "--nocheck", "--skippgpcheck", "--noprogressbar"]);
     // It has what it needs of it, and can't ask for more.
@@ -441,16 +469,29 @@ fn others(l: &crate::read::List, names: &[String], makers: &[String]) -> Option<
     v.extend(pacman::owned(&at, names)?);
     Some(v)
 }
+/// One that's built already: its recipe, which packages of it there are, and those.
+pub struct Before<'a> { pub info: &'a Info, pub names: &'a [String], pub room: &'a Room }
+/// Of these recipes, those that are built.
+pub fn before<'a>(r: &'a [Recipe], built: &'a [Room]) -> Vec<Before<'a>> { r.iter().zip(built).map(|(r, room)| Before { info: &r.info, names: &r.names, room }).collect() }
+/// Unpacks those of `before` that something needs, and what they need themselves.
+pub fn lay(d: &Path, needs: &mut Vec<String>, before: &[Before]) -> Option<()> {
+    for b in before.iter().rev() {
+        if !b.info.serves(b.names, needs) { continue; }
+        needs.extend(b.info.needs(b.names));
+        for b in &b.room.1 { unpack(d, &b.file)?; }
+    }
+    Some(())
+}
 /// Puts a package's files where the next one is built with them.
 fn unpack(d: &Path, f: &fs::File) -> Option<()> {
     let to = d.join(WITH);
     fs::create_dir_all(to.join("usr")).ok()?;
     let mut c = jail(d);
     // By its descriptor's own name, for a place in the file of its own.
-    c.args(["--", "bsdtar", "-xf", "/proc/self/fd/0", "-C", "/build/with", "--no-same-permissions", "--include", "usr/*"]).stdin(f.try_clone().ok()?);
+    c.args(["--", "bsdtar", "-xf", "/proc/self/fd/0", "-C", "/build/with", "--no-same-permissions", /* What pacman knows about it. */ "--exclude", "^.[A-Z]*"]).stdin(f.try_clone().ok()?);
     c.output().ok()?.status.success().then_some(())
 }
-fn disk(e: &std::io::Error) -> Trouble { if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) { Trouble::Space } else { Trouble::Other(e.to_string()) } }
+pub fn disk(e: &std::io::Error) -> Trouble { if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) { Trouble::Space } else { Trouble::Other(e.to_string()) } }
 
 #[cfg(test)]
 mod tests {
@@ -614,7 +655,7 @@ mod tests {
         let v = in_order(vec![r("simi-c", "simi-b", &format!("cat {there}/a {there}/b > c; ls {there} | grep -c other >> c || :")), r("simi-b", "simi-a", &format!("sed s/a/b/ {there}/a > b")), r("simi-a", "", "echo a > a"), r("simi-other", "", "echo x > other")]).unwrap();
         let mut built: Vec<Room> = vec![];
         for r in &v {
-            let before: Vec<_> = v.iter().zip(&built).collect();
+            let before = super::before(&v, &built);
             let log = Mutex::new(String::new());
             let b = build(r, &Allowed::Row(&row), &before, &Progress::default(), &|_| {}, &|l| { let mut s = log.lock().unwrap(); s.push_str(l); s.push('\n'); });
             built.push(b.unwrap_or_else(|e| panic!("{} {e:?} {}", r.names[0], log.lock().unwrap())));

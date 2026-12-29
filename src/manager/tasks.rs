@@ -5,17 +5,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use bowu_core::ops::Progress;
+
 use super::jobs::{self, News, Work};
 use super::file::File;
 use super::left::{self, Left};
+use super::prefs::Review;
+use super::recipe::{self, Known, Make, Recipe, Wish};
+use super::review::{self, Level, Verdict};
+use super::{ai, setup};
 use super::state::{Dialog, Job, Manager, Msg};
 use super::stock::View;
+use super::viewer::{self, Reading};
 use super::work::Ask;
 use crate::check::Item;
 use crate::install::{Doing, End, Log, Shown, Why};
 use crate::pacman::{self, Trouble};
 use super::shelf::Kind;
 
+/// So long a recipe that was read is the one that's built.
+const FRESH: Duration = Duration::from_secs(30 * 60);
 /// How often the last lines of a log are looked at while they can be seen.
 pub const LINES: Duration = Duration::from_millis(200);
 
@@ -30,26 +39,39 @@ impl What {
 }
 #[derive(Clone, PartialEq, Debug)]
 pub enum At {
-    /** It's being found out what it takes. */ Look, /** These have to go for it, if the user agrees. */ Ask(Vec<Item>), Wait, Password, Run(Doing),
+    /** It's being found out what it takes. */ Look, /** Nobody has looked at its recipe yet, and the user hasn't said who's to do that. */ Choose(Vec<Item>), /** That one is looking. */ Review(Vec<Item>), /** These have to go for it, if the user agrees. */ Ask(Vec<Item>), /** So does a recipe nobody has looked through, or a dangerous one. */ Decide(Decide), Wait, Password, Run(Doing),
     /** It's done, and the list doesn't know yet. What there's to say about it. */ Done(Option<String>), Failed(Why),
 }
+/// What's to be decided before a recipe from the AUR may do anything.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Decide { /** What has to go for it. */ pub go: Vec<Item>, /** What's known about each package it takes: what it's called, whether that's the program itself, and what's said about it. */ pub said: Vec<(String, bool, Said)> }
+impl Decide {
+    /// Nothing about it needs a second thought.
+    pub fn is_calm(&self) -> bool { self.said.iter().all(|s| matches!(&s.2, Said::Judged(v) if v.level == Level::Low)) }
+    /// One that should have looked couldn't.
+    pub fn has_failed(&self) -> bool { self.said.iter().any(|s| matches!(s.2, Said::Failed(_))) }
+}
+#[derive(Clone, PartialEq, Debug)]
+pub enum Said { /** Nobody has looked at it. */ Nobody, /** The AI has. */ Judged(Verdict), /** It couldn't, for this reason. */ Failed(String), /** VAUR has, and takes it for so dangerous, for this reason. */ Unsafe(u8, String) }
 pub struct Task {
     pub id: u64, pub name: Name, pub title: String, pub what: What, pub at: At, pub part: f32, /** It can still be stopped. */ pub free: bool, pub since: Instant, pub lines: Vec<String>,
-    log: Option<Arc<Log>>, seen: u64, /** What to begin with once the user agrees. */ ready: Option<Work>, /** How it's tried once more. */ again: Again,
+    log: Option<Arc<Log>>, seen: u64, /** What to begin with once the user agrees. */ ready: Option<Work>, /** How it's tried once more. */ again: Again, /** Whoever finds something out for it stops once it's gone. */ quit: Option<Quit>, /** The user was told that it's dangerous. */ knew: bool,
 }
 #[derive(Clone, Debug)]
-enum Again { /** The one of that name in the list. */ Listed, File(PathBuf) }
+enum Again { /** The one of that name in the list. */ Listed, File(PathBuf), /** What was decided about already, with what may go for it. */ Made(Arc<Make>, Vec<Item>) }
 impl Task {
     pub fn is_on(&self) -> bool { !matches!(self.at, At::Failed(_)) }
     /// It's its turn.
     pub fn has_begun(&self) -> bool { matches!(self.at, At::Run(_) | At::Done(_)) }
     /// The last lines, if there are others.
     pub fn hear(&mut self) -> bool { if let Some(l) = &self.log && let Some(v) = l.lines(&mut self.seen) { self.lines = v; true } else { false } }
+    /// What will be built once the user agrees.
+    pub fn make(&self) -> Option<&Arc<Make>> { if let Some(Work::Make { make, .. }) = &self.ready { Some(make) } else { None } }
     pub fn log_file(&self) -> Option<PathBuf> { self.log.as_ref()?.path() }
     /// What it's at. `alone` where nothing else says whether it's being removed.
     pub fn phase(&self, alone: bool) -> String {
         match &self.at {
-            At::Look | At::Run(Doing::Prepare) => "准备中".into(), At::Wait => "等待中".into(), At::Ask(_) => "等待确认".into(), At::Password => "等待输入密码".into(),
+            At::Look | At::Run(Doing::Prepare) => "准备中".into(), At::Wait => "等待中".into(), At::Ask(_) | At::Decide(_) | At::Choose(_) => "等待确认".into(), At::Review(_) => "正在审查".into(), At::Password => "等待输入密码".into(),
             At::Run(Doing::Install) | At::Done(_) if self.what == What::Remove => if alone { "正在卸载".into() } else { String::new() },
             At::Run(Doing::Install) | At::Done(_) => "正在安装".into(),
             // How long it still takes isn't said here, there's no room for it.
@@ -63,10 +85,11 @@ impl Task {
 pub struct Over { pub name: Name, pub title: String, pub say: String }
 
 /// What's asked before a program is removed.
-pub struct Leaving { pub name: Name, id: u64, /** Once that's known. */ pub found: Option<Found>, /** All that goes along is named. */ pub all: bool, #[allow(dead_code)] off: Off }
-/// Whoever is looking for it stops once this is gone.
-struct Off(Arc<AtomicBool>);
-impl Drop for Off { fn drop(&mut self) { self.0.store(true, Relaxed); } }
+pub struct Leaving { pub name: Name, id: u64, /** Once that's known. */ pub found: Option<Found>, /** All that goes along is named. */ pub all: bool, #[allow(dead_code)] quit: Quit }
+/// Whoever is looking for something stops once this is gone.
+pub struct Quit(Arc<Progress>);
+impl Quit { pub fn new() -> (Self, Arc<Progress>) { let p = Arc::new(Progress::default()); (Quit(p.clone()), p) } }
+impl Drop for Quit { fn drop(&mut self) { self.0.cancel.store(true, Relaxed); } }
 /// What goes along, and what it leaves behind, each with whether that's to go too.
 pub struct Found { pub plan: Result<Vec<Item>, Why>, pub left: Vec<(Left, bool)> }
 impl Found {
@@ -80,6 +103,8 @@ impl Many { pub fn count(&self) -> usize { self.tasks.len() + self.flats } }
 /// What somebody else has found out for a job.
 pub enum Looked {
     /** What installing takes, and what would have to go. */ Get(u64, Result<(Work, Vec<Item>), Why>),
+    /** The same for one that has to be built. */ Make(u64, Result<(Arc<Make>, Vec<Item>), Why>), /** The recipe somebody wants to read. */ Read(u64, Result<Arc<Recipe>, Why>),
+    /** What the AI has made of these recipes. */ Judged(u64, Vec<(Arc<Recipe>, Result<Verdict, String>)>),
     /** What removing one takes. */ Leave(u64, Found),
     /** What removing several takes: all of what goes, and which of them can't. */ Many(Many, Vec<(u64, Why)>),
 }
@@ -101,7 +126,7 @@ impl Manager {
         let id = self.next_id();
         self.tasks.retain(|t| t.name != name);
         self.over.retain(|o| o.name != name);
-        self.tasks.push(Task { id, name, title, what, at: At::Look, part: 0.0, free: true, since: Instant::now(), lines: vec![], log: None, seen: 0, ready: None, again });
+        self.tasks.push(Task { id, name, title, what, at: At::Look, part: 0.0, free: true, since: Instant::now(), lines: vec![], log: None, seen: 0, ready: None, again, quit: None, knew: false });
         Some(id)
     }
     /// Finds something out on another thread. Without anybody who'd do it there's nothing to find out.
@@ -119,13 +144,46 @@ impl Manager {
     }
     fn get(&mut self, i: u32, anyway: bool) {
         let (name, title, kind) = (self.name_of(i), self.stock.title(i).to_owned(), self.stock.kind(i));
-        let targets = vec![format!("{}/{}", self.stock.from(i), name.1)];
-        if kind == Kind::Aur { return; }
+        let from = self.stock.from(i).to_owned();
+        if kind == Kind::Aur { return self.get_made(i, name, title); }
         let Some(id) = self.note(name.clone(), title, What::Install, Again::Listed) else { return };
         // flatpak has to ask the network first, and does so when it's its turn.
         if kind == Kind::Flat { return self.queue(id, Work::Flat(name.1), false); }
         self.anyway(id, anyway);
-        self.look(move || Looked::Get(id, takes(targets)));
+        // Some belong together. What no repository has of them isn't missed.
+        self.look(move || Looked::Get(id, { let more = pacman::there(&super::front::together(&name.1)[1..]); takes(std::iter::once(format!("{from}/{}", name.1)).chain(more.into_iter().map(|t| format!("{}/{}", t.repo, t.name))).collect()) }));
+    }
+    fn get_made(&mut self, i: u32, name: Name, title: String) {
+        let Some(id) = self.note(name.clone(), title, What::Install, Again::Listed) else { return };
+        let (quit, p) = Quit::new();
+        let knew = self.danger(i).is_some();
+        if let Some(t) = self.task_mut(id) { (t.quit, t.knew) = (Some(quit), knew); }
+        let w = self.wish(name.1);
+        self.look(move || Looked::Make(id, made(&w, &p)));
+    }
+    /// What's asked for with one of the AUR's, with the recipes that were read already.
+    fn wish(&mut self, name: String) -> Wish {
+        self.seen.retain(|s| s.0.elapsed() < FRESH);
+        Wish { names: super::front::together(&name), from: self.prefs.aur, cache: self.cache.clone(), seen: self.seen.iter().map(|s| s.1.clone()).collect() }
+    }
+    /// Shows the files that would be built.
+    pub fn read(&mut self) {
+        let (id, now) = (self.next_id(), self.now());
+        self.ui.file.to(0.0);
+        self.ui.names.to(0.0);
+        let own = self.shown_task().filter(|t| matches!(t.at, At::Decide(_))).and_then(Task::make).map(|m| { let main = m.main().recipe.clone(); std::iter::once(main.clone()).chain(m.parts.iter().map(|p| p.recipe.clone()).filter(|r| r.base != main.base)).collect::<Vec<_>>() });
+        let name = now.map(|i| self.stock.name(i).to_owned()).unwrap_or_default();
+        self.seen.retain(|s| s.0.elapsed() < FRESH);
+        let own = own.or_else(|| self.seen.iter().find(|s| s.1.info.packages().any(|n| n == name)).map(|s| vec![s.1.clone()]));
+        if let Some(v) = own { self.reading = Some(Reading::new(id, Some(Ok(viewer::sheets(&v))), None)); }
+        else if now.is_some_and(|i| self.stock.kind(i) == Kind::Aur) {
+            let (quit, p) = Quit::new();
+            let (from, cache) = (self.prefs.aur, self.cache.clone());
+            self.reading = Some(Reading::new(id, None, Some(quit)));
+            self.look(move || Looked::Read(id, recipe::read(&name, from, &cache, &p)));
+        } else { return; }
+        self.dialog = Some(Dialog::Files);
+        self.menu = None;
     }
     fn anyway(&mut self, id: u64, on: bool) { self.anyway.retain(|i| *i != id); if on { self.anyway.push(id); } }
     fn get_file(&mut self, p: PathBuf) {
@@ -151,6 +209,7 @@ impl Manager {
     fn queue(&mut self, id: u64, w: Work, anyway: bool) {
         let Some(t) = self.task_mut(id) else { return };
         (t.at, t.ready) = (At::Wait, None);
+        if let Work::Make { make, gone } = &w { t.again = Again::Made(make.clone(), gone.clone()); }
         let title = t.title.clone();
         if let Some(l) = &self.lanes { l.add(id, title, w, anyway); }
     }
@@ -161,9 +220,9 @@ impl Manager {
         let name = self.name_of(i);
         let id = self.next_id();
         self.forget(&name);
-        let off = Arc::new(AtomicBool::new(false));
-        self.leaving = Some(Leaving { name: name.clone(), id, found: None, all: false, off: Off(off.clone()) });
-        self.look(move || Looked::Leave(id, found(&name, &off)));
+        let (quit, p) = Quit::new();
+        self.leaving = Some(Leaving { name: name.clone(), id, found: None, all: false, quit });
+        self.look(move || Looked::Leave(id, found(&name, &p.cancel)));
     }
     pub fn tick(&mut self, n: usize) { if let Some(l) = self.leaving.as_mut().and_then(|l| l.found.as_mut()?.left.get_mut(n)) { l.1 ^= true; } }
     /// The user has said that it's to go, with what's shown.
@@ -198,16 +257,16 @@ impl Manager {
 
     pub fn stop_task(&mut self, id: u64) {
         let Some(t) = self.task_mut(id) else { return };
-        match t.at { At::Look | At::Ask(_) | At::Failed(_) => self.drop_task(id), At::Done(_) => {} _ => if let Some(l) = &self.lanes { l.stop(id); } }
+        match t.at { At::Look | At::Choose(_) | At::Review(_) | At::Ask(_) | At::Decide(_) | At::Failed(_) => self.drop_task(id), At::Done(_) => {} _ => if let Some(l) = &self.lanes { l.stop(id); } }
     }
     fn drop_task(&mut self, id: u64) { self.tasks.retain(|t| t.id != id); if self.loose == Some(id) { self.loose = None; } }
     /// What the user has been asked is fine.
     pub fn agree_task(&mut self, id: u64) {
         let Some(t) = self.task_mut(id) else { return };
-        let At::Ask(go) = &t.at else { return };
+        let (At::Ask(go) | At::Decide(Decide { go, .. })) = &t.at else { return };
         let go = go.clone();
         let Some(mut w) = t.ready.take() else { return };
-        if let Work::Get { gone, .. } | Work::File { gone, .. } = &mut w { *gone = go; }
+        if let Work::Get { gone, .. } | Work::File { gone, .. } | Work::Make { gone, .. } = &mut w { *gone = go; }
         let anyway = self.anyway.contains(&id);
         self.queue(id, w, anyway);
     }
@@ -217,8 +276,10 @@ impl Manager {
         let t = self.tasks.remove(i);
         let anyway = matches!(t.at, At::Failed(Why::Pacman(Trouble::Left)));
         match (t.what, t.again) {
+            // What was built and decided about stays so. Only if it's not there any more, or the system has changed, all of that is looked at anew.
+            (What::Install, Again::Made(make, gone)) if matches!(&t.at, At::Failed(Why::Build | Why::NoAgent | Why::Pacman(Trouble::Offline | Trouble::Server | Trouble::Space | Trouble::Write | Trouble::Locked | Trouble::Left))) => if let Some(id) = self.note(t.name, t.title, What::Install, Again::Listed) { self.queue(id, Work::Make { make, gone }, anyway); },
             (What::Install, Again::File(p)) => { self.dropped(p); }
-            (What::Install, Again::Listed) => if let Some(i) = self.stock.find(t.name.0, &t.name.1) { self.get(i, anyway); },
+            (What::Install, _) => if let Some(i) = self.stock.find(t.name.0, &t.name.1) { self.get(i, anyway); },
             (What::Remove, _) => if let Some(i) = self.stock.find(t.name.0, &t.name.1) { self.leave(i); },
         }
     }
@@ -226,12 +287,72 @@ impl Manager {
     fn forget(&mut self, n: &Name) { self.tasks.retain(|t| t.name != *n || t.is_on()); }
     pub fn forget_shown(&mut self) { if let Some(i) = self.now() { let n = self.name_of(i); self.forget(&n); } if let Some(id) = self.loose.take() { self.tasks.retain(|t| t.id != id || t.is_on()); } }
 
+    /// Has the one the user has chosen look at the recipes of this one that nobody has looked at. If nobody is chosen it waits for that.
+    pub fn look_through(&mut self, id: u64) {
+        let who = setup::who(&self.prefs);
+        if self.prefs.ai.is_none() || who.as_ref().is_some_and(|w| !w.is_whole() || !ai::is_there(w.review)) { return; }
+        let Some(who) = who else { return self.decide(id, &[]) };
+        self.judged.retain(|j| j.0.elapsed() < FRESH);
+        let judged = &self.judged;
+        let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) else { return };
+        let Some(make) = t.make().cloned() else { return };
+        let (At::Choose(go) | At::Decide(Decide { go, .. })) = &t.at else { return };
+        let new: Vec<(Arc<Recipe>, String)> = make.parts.iter().filter(|p| p.recipe.known == Known::New && !judged.iter().any(|j| j.1.is(&p.recipe))).map(|p| (p.recipe.clone(), if p.names.contains(&make.name) { make.name.clone() } else { p.names[0].clone() })).collect();
+        t.at = At::Review(go.clone());
+        if new.is_empty() { return self.decide(id, &[]); }
+        let (quit, p) = Quit::new();
+        t.quit = Some(quit);
+        self.look(move || Looked::Judged(id, { let r = review::all(&new, &who, &p); new.into_iter().map(|n| n.0).zip(r).collect() }));
+    }
+    /// All that can be known about it is known, and the user has to say whether it's fine.
+    fn decide(&mut self, id: u64, now: &[(Arc<Recipe>, Result<Verdict, String>)]) {
+        let judged = &self.judged;
+        let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) else { return };
+        let (At::Choose(go) | At::Review(go)) = &t.at else { return };
+        let (go, Some(make)) = (go.clone(), t.make()) else { return };
+        let known: Vec<(Arc<Recipe>, Said)> = now.iter().map(|(r, v)| (r.clone(), match v { Ok(v) => Said::Judged(v.clone()), Err(e) => Said::Failed(e.clone()) })).chain(judged.iter().map(|j| (j.1.clone(), Said::Judged(j.2.clone())))).collect();
+        let said = doubts(make, t.knew, &known);
+        (t.at, t.quit) = (At::Decide(Decide { go, said }), None);
+    }
+    /// Somebody has been chosen for that, or nobody is to do it. All that have waited for it go on.
+    pub fn chosen_ai(&mut self) {
+        if !self.is_set() { return; }
+        if self.prefs.ai.is_none() { self.prefs.ai = Some(Review::Off); self.prefs.save(); }
+        self.dialog = None;
+        for id in self.tasks.iter().filter(|t| matches!(t.at, At::Choose(_))).map(|t| t.id).collect::<Vec<_>>() { self.look_through(id); }
+    }
+    /// What's chosen can do it, or nobody is to.
+    pub fn is_set(&self) -> bool { setup::who(&self.prefs).is_none_or(|w| w.is_whole()) }
+    /// Nobody was chosen, so none of them is installed.
+    pub fn none_chosen(&mut self) { for id in self.tasks.iter().filter(|t| matches!(t.at, At::Choose(_))).map(|t| t.id).collect::<Vec<_>>() { self.drop_task(id); } }
+    /// Asks who's to do it as soon as nothing else is being asked.
+    pub fn choose_ai(&mut self) { if self.dialog.is_none() && self.menu.is_none() && self.tasks.iter().any(|t| matches!(t.at, At::Choose(_))) { self.set(Dialog::Review); } }
     pub fn looked(&mut self, l: Looked) {
         match l {
             Looked::Get(id, r) => {
                 let anyway = self.anyway.contains(&id);
                 let Some(t) = self.tasks.iter_mut().find(|t| t.id == id && t.at == At::Look) else { return };
                 match r { Err(w) => t.at = At::Failed(w), Ok((w, go)) if go.is_empty() => self.queue(id, w, anyway), Ok((w, go)) => (t.ready, t.at) = (Some(w), At::Ask(go)) }
+            }
+            Looked::Make(id, r) => {
+                let anyway = self.anyway.contains(&id);
+                let Some(t) = self.tasks.iter_mut().find(|t| t.id == id && t.at == At::Look) else { return };
+                let (make, go) = match r { Ok(r) => r, Err(w) => return t.at = At::Failed(w) };
+                let said = doubts(&make, t.knew, &[]);
+                let new = said.iter().any(|s| s.2 == Said::Nobody);
+                let w = Work::Make { make, gone: vec![] };
+                if said.is_empty() && go.is_empty() { return self.queue(id, w, anyway); }
+                (t.ready, t.at) = (Some(w), if new { At::Choose(go) } else if said.is_empty() { At::Ask(go) } else { At::Decide(Decide { go, said }) });
+                if new { self.look_through(id); }
+            }
+            Looked::Judged(id, v) => {
+                let now = Instant::now();
+                for (r, v) in &v { if let Ok(v) = v { self.judged.push((now, r.clone(), v.clone())); } }
+                self.decide(id, &v);
+            }
+            Looked::Read(id, r) => {
+                if let Ok(r) = &r { self.seen.push((Instant::now(), r.clone())); }
+                if let Some(o) = self.reading.as_mut().filter(|o| o.id == id) { o.sheets = Some(r.map(|r| viewer::sheets(&[r]))); }
             }
             Looked::Leave(id, f) => if let Some(l) = self.leaving.as_mut().filter(|l| l.id == id) { l.found = Some(f); },
             Looked::Many(m, bad) => {
@@ -297,6 +418,26 @@ impl Manager {
     }
 }
 
+/// What installing one from the AUR takes, and what would have to go for it. None of its files has done anything by then.
+fn made(w: &Wish, p: &Progress) -> Result<(Arc<Make>, Vec<Item>), Why> {
+    let m = recipe::resolve(w, p)?;
+    let l = pacman::locals();
+    let new = m.as_locals();
+    let go = may_go(&pacman::Plan { conflicts: pacman::conflicts(&new, &l), new, ..Default::default() }, &[&m.name], &l)?;
+    if !m.near.is_empty() { let p = pacman::plan(&m.near, &l).map_err(Why::Pacman)?; if let Some(t) = crate::find::but(&p, &jobs::names(&m.near), &l) { return Err(Why::Pacman(t)); } }
+    Ok((Arc::new(m), go))
+}
+/// What there is to decide about these. `knew`: that the program itself is dangerous was said before. `judged`: what came of those that were looked at only now.
+fn doubts(m: &Make, knew: bool, judged: &[(Arc<Recipe>, Said)]) -> Vec<(String, bool, Said)> {
+    let main = &m.main().recipe.base;
+    let mut v: Vec<_> = m.parts.iter().filter_map(|p| {
+        let own = p.recipe.base == *main;
+        let said = match &p.recipe.known { Known::Fine => return None, Known::Unsafe(..) if own && knew => return None, Known::Unsafe(n, why) => Said::Unsafe(*n, why.clone()), Known::New => judged.iter().find(|j| j.0.is(&p.recipe)).map_or(Said::Nobody, |j| j.1.clone()) };
+        Some((if own { m.name.clone() } else { p.names[0].clone() }, own, said))
+    }).collect();
+    v.sort_by_key(|s| !s.1);
+    v
+}
 /// What installing one from a repository takes, and what would have to go for it.
 fn takes(targets: Vec<String>) -> Result<(Work, Vec<Item>), Why> {
     let l = pacman::locals();
@@ -389,6 +530,11 @@ mod tests {
     use super::super::work;
 
     fn over(s: &mut Manager, id: u64, r: Result<Option<String>, End>) { s.job_news(id, News::Over(r)); }
+    fn make(name: &str, parts: &[(&str, Known)]) -> Arc<Make> {
+        let of = |n: &str, k: &Known| recipe::Part { recipe: recipe::tests::recipe(&format!("pkgbase = {n}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = {n}\n"), k.clone()), names: vec![n.into()], stays: vec![n.into()] };
+        Arc::new(Make { name: name.into(), parts: parts.iter().map(|(n, k)| of(n, k)).collect(), near: vec![], keep: vec![], built: Default::default() })
+    }
+    fn verdict(level: Level) -> Verdict { Verdict { level, says: "x".into(), found: vec![] } }
     fn list(s: &mut Manager) { s.take(Msg::News(work::News::Stock(Box::new(stock()), true))); s.settle(); }
     fn item(n: &str) -> Item { Item { repo: "local".into(), name: n.into(), version: "1-1".into() } }
 
@@ -433,6 +579,78 @@ mod tests {
         s.panel(false, None);
         s.panel(true, None);
         assert!(!s.panel && s.over.is_empty());
+    }
+    #[test]
+    fn what_nobody_has_looked_at_waits_for_the_user() {
+        use Known::*;
+        let mut s = manager(View::List);
+        let i = s.stock.find(false, "delta-bin").unwrap();
+        s.pick(i, i);
+        let begin = |s: &mut Manager, parts: &[(&str, Known)], go: Vec<Item>| {
+            s.tasks.clear();
+            s.start(Job::Install(vec![i]));
+            let id = s.tasks[0].id;
+            s.looked(Looked::Make(id, Ok((make("delta-bin", parts), go))));
+            s.choose_ai();
+            id
+        };
+        let said = |s: &Manager| if let At::Decide(d) = &s.tasks[0].at { d.said.iter().map(|x| (x.1, x.2.clone())).collect::<Vec<_>>() } else { panic!("{:?}", s.tasks[0].at) };
+        begin(&mut s, &[("delta-bin", Fine), ("lib", Fine)], vec![]);
+        assert_eq!((&s.tasks[0].at, s.dialog), (&At::Wait, None));
+        // What it needs may be dangerous too.
+        let id = begin(&mut s, &[("lib", Unsafe(7, "y".into())), ("delta-bin", Fine)], vec![item("old")]);
+        assert_eq!((said(&s), matches!(&s.tasks[0].at, At::Decide(d) if !d.is_calm() && d.go.len() == 1)), (vec![(false, Said::Unsafe(7, "y".into()))], true));
+        s.agree_task(id);
+        assert_eq!(s.tasks[0].at, At::Wait);
+        // Nobody has been chosen yet. It doesn't ask while something else does.
+        s.set(Dialog::Settings);
+        begin(&mut s, &[("delta-bin", New)], vec![]);
+        assert_eq!(s.dialog, Some(Dialog::Settings));
+        s.close();
+        s.choose_ai();
+        assert_eq!((s.dialog, s.tasks[0].phase(true)), (Some(Dialog::Review), "等待确认".into()));
+        // No is no.
+        s.close();
+        assert!(s.tasks.is_empty() && s.dialog.is_none() && s.prefs.ai.is_none());
+        // Nobody is to look at it: that's said, and it's still up to the user.
+        begin(&mut s, &[("delta-bin", New)], vec![]);
+        s.chosen_ai();
+        assert_eq!((s.prefs.ai, said(&s), s.dialog), (Some(Review::Off), vec![(true, Said::Nobody)], None));
+        assert!(matches!(&s.tasks[0].at, At::Decide(d) if !d.is_calm() && !d.has_failed()));
+        // Something is missing, so it asks again, and doesn't go on without it.
+        (s.prefs.ai, s.prefs.model) = (Some(Review::Own), "m".into());
+        begin(&mut s, &[("delta-bin", New), ("lib", New)], vec![item("old")]);
+        s.chosen_ai();
+        assert_eq!(s.dialog, Some(Dialog::Review));
+        s.prefs.place = "http://127.0.0.1:1".into();
+        s.chosen_ai();
+        let id = s.tasks[0].id;
+        assert_eq!((&s.tasks[0].at, s.tasks[0].phase(true)), (&At::Review(vec![item("old")]), "正在审查".into()));
+        // One of them couldn't be looked at. It's tried once more, for that one only.
+        let of = |s: &Manager| s.tasks[0].make().unwrap().parts.iter().map(|p| p.recipe.clone()).collect::<Vec<_>>();
+        let v = of(&s);
+        s.looked(Looked::Judged(id, vec![(v[0].clone(), Ok(verdict(Level::Low))), (v[1].clone(), Err("no".into()))]));
+        assert_eq!(said(&s), [(true, Said::Judged(verdict(Level::Low))), (false, Said::Failed("no".into()))]);
+        assert!(matches!(&s.tasks[0].at, At::Decide(d) if !d.is_calm() && d.has_failed() && d.go.len() == 1));
+        s.look_through(id);
+        s.looked(Looked::Judged(id, vec![(v[1].clone(), Ok(verdict(Level::Low)))]));
+        assert!(matches!(&s.tasks[0].at, At::Decide(d) if d.is_calm() && d.said.len() == 2));
+        // Even then nothing begins by itself. An answer to what was stopped changes nothing.
+        s.stop_task(id);
+        s.looked(Looked::Judged(id, vec![(v[1].clone(), Ok(verdict(Level::Low)))]));
+        assert!(s.tasks.is_empty());
+        // The same files don't have to be looked at again, and others do.
+        s.judged.retain(|j| j.1.base != "lib");
+        begin(&mut s, &[("delta-bin", New)], vec![]);
+        assert_eq!(said(&s).len(), 1);
+        begin(&mut s, &[("delta-bin", New), ("lib", New)], vec![]);
+        let id = s.tasks[0].id;
+        let v = of(&s);
+        s.looked(Looked::Judged(id, vec![(v[1].clone(), Ok(verdict(Level::Medium)))]));
+        assert!(matches!(&s.tasks[0].at, At::Decide(d) if !d.is_calm()));
+        // Nobody else's word is taken for it.
+        let c = super::super::menu::Cmd::Review(Review::Off);
+        assert!(super::super::menu::reviews(&s).iter().any(|i| matches!(i, super::super::menu::Item::Do { cmd, .. } if *cmd == c)) && !s.judged.is_empty());
     }
     #[test]
     fn what_went_wrong_stays_until_it_was_seen() {

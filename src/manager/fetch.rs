@@ -11,8 +11,8 @@ use super::stock::Liked;
 use crate::check::is_name;
 use crate::web::{self, Json, Miss};
 
-const VAUR: &str = "https://vaur.butterfly.so";
-const AUR: &str = "https://aur.archlinux.org";
+pub const VAUR: &str = "https://vaur.butterfly.so";
+pub const AUR: &str = "https://aur.archlinux.org";
 const LIKED: &str = "https://flathub.org/api/v2/collection/popular?page=1&per_page=250";
 /// No list is larger than that, in bytes.
 const MOST: usize = 128 << 20;
@@ -87,6 +87,12 @@ fn others(safe: &Path, bad: &Path, names: &Path) -> Option<String> {
     let new: Vec<&str> = all.lines().filter(|n| is_name(n) && !known.contains(*n)).collect();
     // Nearly all of them would mean that VAUR's list isn't one, and nobody should be asked for that many.
     Some(if new.len() < known.len().min(NEW) { new.join("\n") } else { String::new() })
+}
+
+/// What VAUR has last said about one it takes for unsafe: how dangerous it is, and why.
+pub fn judged(cache: &Path, name: &str) -> Option<(u8, String)> {
+    let s = std::fs::read_to_string(cache.join(Aur::Vaur.lists()[1])).ok()?;
+    s.lines().filter(|l| l.contains(name)).filter_map(Json::read).flat_map(|j| j.list("rows").to_vec()).find(|r| r.text("Name") == Some(name)).as_ref().and_then(gather::judged)
 }
 
 fn official(cache: &Path) -> Result<bool, Miss> {

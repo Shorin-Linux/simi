@@ -4,11 +4,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use bowu_ui::edit::Did;
+use bowu_ui::edit::{Did, TextEdit};
 use bowu_ui::fade::Fade;
 use bowu_ui::font::Fonts;
 use bowu_ui::hint::{About, Hint};
 use bowu_ui::keys::Key;
+use bowu_ui::font::Style;
 use bowu_ui::paint::{Painter, Pixels};
 use bowu_ui::scroll::Scroll;
 use bowu_ui::way::Way;
@@ -17,9 +18,11 @@ use bowu_ui::window::{AROUND, Button, Cursor, Event, Popup, Program, Side, Windo
 use super::menu::{self, Cmd};
 use super::pics::Pics;
 use super::prefs::{Prefs, SIDE, SIDES};
+use super::setup::Line;
 use super::state::{Act, Dialog, Job, Manager, Strip};
 use super::stock::{Tab, View};
 use super::view::{self, El, Room};
+use super::viewer;
 use super::tasks::{At, Task};
 use crate::brush::{Ring, slope};
 use crate::install::Doing;
@@ -44,7 +47,7 @@ pub enum Held { #[default] None, /** Something that does what it does once it's 
 
 pub struct Ui {
     pub hot: String, pub held: Held, mouse: Option<(f32, f32)>, tree: El, /** The open menus with their numbers and places. */ menus: Vec<(u64, [f32; 4], El)>, /** The keys have moved the light, and the pointer has been here since. */ keyed: Option<(f32, f32)>,
-    pub list: Scroll, pub side: Scroll, pub chips: Scroll, pub tabs: Scroll, pub tasks: Scroll, hint: Hint,
+    pub list: Scroll, pub side: Scroll, pub chips: Scroll, pub tabs: Scroll, pub tasks: Scroll, /** The text of a recipe, and the names of its files. */ pub file: Scroll, pub names: Scroll, hint: Hint,
     /** How much of the sidebar and of the search is there. */ pub nav: Way, pub find: Way, /** The dialog, what's held over the window, and the list of jobs. */ pub fades: (Fade<Act>, Fade<Act>, Fade<Act>), /** The dialog that's fading in or was there last. */
     /** What's popular has been asked for since the page was opened. */ pub tried: bool, /** The chosen one is to be in sight. */ pub reveal: bool,
     /** Where cards were in the last frame, and of which list, in a window of which size. */ laid: Vec<(u32, [f32; 2])>, of: (u32, usize, (f32, f32), View, Tab, bool), slides: (HashMap<u32, [f32; 2]>, Way),
@@ -57,13 +60,13 @@ const RINGS: usize = 48;
 const STEP: f32 = 720.0;
 impl Ui {
     pub fn new(p: &Prefs, began: Instant) -> Self {
-        Ui { hot: String::new(), held: Held::None, mouse: None, tree: bowu_ui::el::el(), menus: vec![], keyed: None, list: Scroll::default(), side: Scroll::default(), chips: Scroll::default(), tabs: Scroll::default(), tasks: Scroll::default(), hint: Hint::default(), nav: Way::new(p.side as u8 as f32, SLIDE), find: Way::new(0.0, FIND), fades: Default::default(), tried: false, reveal: false,
+        Ui { hot: String::new(), held: Held::None, mouse: None, tree: bowu_ui::el::el(), menus: vec![], keyed: None, list: Scroll::default(), side: Scroll::default(), chips: Scroll::default(), tabs: Scroll::default(), tasks: Scroll::default(), file: Scroll::default(), names: Scroll::default(), hint: Hint::default(), nav: Way::new(p.side as u8 as f32, SLIDE), find: Way::new(0.0, FIND), fades: Default::default(), tried: false, reveal: false,
             laid: vec![], of: (0, 0, (0.0, 0.0), View::Cards, Tab::Get(0), false), slides: (HashMap::new(), Way::new(0.0, SLIDE)), room: Room::default(), ground: None, spin: (Instant::now(), Default::default(), Default::default()), family: String::new(), began, came: None, rings: Default::default(), secs: 0 }
     }
     pub fn is_hot(&self, key: &str) -> bool { self.hot == key }
     pub fn grips(&self) -> bool { matches!(self.held, Held::Grip(..)) }
-    pub fn strip(&self, s: Strip) -> &Scroll { match s { Strip::List => &self.list, Strip::Details => &self.side, Strip::Chips => &self.chips, Strip::Tasks => &self.tasks } }
-    fn strip_mut(&mut self, s: Strip) -> &mut Scroll { match s { Strip::List => &mut self.list, Strip::Details => &mut self.side, Strip::Chips => &mut self.chips, Strip::Tasks => &mut self.tasks } }
+    pub fn strip(&self, s: Strip) -> &Scroll { match s { Strip::List => &self.list, Strip::Details => &self.side, Strip::Chips => &self.chips, Strip::Tasks => &self.tasks, Strip::File => &self.file } }
+    fn strip_mut(&mut self, s: Strip) -> &mut Scroll { match s { Strip::List => &mut self.list, Strip::Details => &mut self.side, Strip::Chips => &mut self.chips, Strip::Tasks => &mut self.tasks, Strip::File => &mut self.file } }
     /// How far a card still is from its place.
     pub fn slid(&self, i: u32) -> (f32, f32) { if !self.slides.1.moving() { return (0.0, 0.0); } let left = self.slides.1.now(); self.slides.0.get(&i).map_or((0.0, 0.0), |d| (d[0] * left, d[1] * left)) }
     /// The ring that turns while something goes on, and the part of it that's lit. Seeing it keeps the frames coming.
@@ -135,10 +138,10 @@ impl Manager {
             Act::Mark(i) | Act::Unmark(i) => self.mark(i),
             Act::Clear => self.chosen.clear(), Act::Full => { self.full ^= true; self.ui.chips.to(0.0); } Act::Many => self.many(),
             Act::Source => { let v = menu::sources(self); self.menu_by("source", v, 152.0, true); }
-            Act::Read => self.read(), Act::Remove => self.remove(), Act::Start => if let Some(i) = self.now() { self.open(i); },
+            Act::Read => self.read(), Act::Sheet(n) => self.turn_sheet(n), Act::Remove => self.remove(), Act::Start => if let Some(i) = self.now() { self.open(i); },
             Act::Install => if let Some(i) = self.now() { self.work(Job::Install(vec![i])); },
             Act::Wider => { self.tab = Tab::Get(0); self.typed(); }
-            Act::Close => { self.dialog = None; self.none_gone(); }
+            Act::Close => self.close(),
             Act::Tasks => { let on = !self.panel; self.panel(on, None); }
             Act::Task(id) => self.show_task(id), Act::Over(n) => self.show_over(n),
             Act::Stop(id) => self.stop_task(id), Act::Agree(id) => self.agree_task(id), Act::Again(id) => self.again(id),
@@ -146,6 +149,8 @@ impl Manager {
             Act::Tick(n) => self.tick(n), Act::Stay => self.leaving = None, Act::Whole => if let Some(l) = &mut self.leaving { l.all ^= true; }, Act::Gone => self.gone(), Act::AllGone => self.all_gone(),
             Act::Take => self.take_file(),
             Act::Run => if let Some(f) = &mut self.file { match f.run() { Ok(()) => self.dialog = None, Err(e) => f.page = super::file::Page::Bad(e) } },
+            Act::Line(_) => {}
+            Act::Chosen => self.chosen_ai(), Act::Judge(id) => self.look_through(id),
             Act::Aurs => { let v = menu::aurs(self); self.menu_by("aurs", v, 152.0, true); }
             Act::Reviews => { let v = menu::reviews(self); self.menu_by("reviews", v, 152.0, true); }
             Act::Entry(top, i) => {
@@ -154,6 +159,50 @@ impl Manager {
             }
         }
         if self.chosen.is_empty() { self.full = false; }
+    }
+    /// The text that's being written, and what it's called in the window.
+    fn edit(&mut self) -> Option<(&mut TextEdit, &'static str)> {
+        if self.dialog.is_none() { return Some((&mut self.words, "words")); }
+        let s = self.setup.as_mut()?;
+        s.on.map(|l| (s.line_mut(l), l.key()))
+    }
+    /// It has changed.
+    fn wrote(&mut self) {
+        if self.dialog.is_none() { return self.typed(); }
+        if let Some((s, l)) = self.setup.as_ref().and_then(|s| Some((s, s.on?))) { s.keep(&mut self.prefs, l); }
+    }
+    /// Keys while a text is written that they don't mean anything else to.
+    fn write_key(&mut self, k: &Key, w: &mut Window) {
+        let Some((e, _)) = self.edit() else { return };
+        match e.press(k, w.mods()) {
+            Did::Typed => self.wrote(),
+            Did::Copy(t) if !t.is_empty() => w.copy_text(&t), Did::Cut(t) if !t.is_empty() => { w.copy_text(&t); self.wrote(); }
+            Did::Paste => { w.read("text/plain;charset=utf-8"); }
+            _ => {}
+        }
+    }
+    /// Where in it the pointer is.
+    fn byte_at(&self, x: f32) -> Option<usize> {
+        let (e, key) = if self.dialog.is_none() { (&self.words, "words") } else { let s = self.setup.as_ref()?; (s.line(s.on?), s.on?.key()) };
+        Some(self.ui.tree.find(&|e| e.key == key)?.byte_at(e, x))
+    }
+    /// Goes to another file of the recipe.
+    fn turn_sheet(&mut self, n: usize) {
+        if !self.reading.as_mut().is_some_and(|r| r.turn(n)) { return; }
+        self.ui.file.to(0.0);
+        self.ui.names.show(n as f32 * viewer::NAMES.1, viewer::NAMES.1, 0.0);
+    }
+    /// Keys while a recipe is read.
+    fn read_key(&mut self, k: &Key) {
+        let (at, page) = (self.reading.as_ref().map_or(0, |r| r.at), (self.ui.file.view - viewer::HIGH * 2.0).max(viewer::HIGH));
+        let by = match k {
+            Key::Left => return self.turn_sheet(at.wrapping_sub(1)), Key::Right | Key::Tab => return self.turn_sheet(at + 1),
+            Key::Down | Key::Command('j') => viewer::HIGH * 3.0, Key::Up | Key::Command('k') => viewer::HIGH * -3.0, Key::PageDown | Key::Command('d') => page, Key::PageUp | Key::Command('u') => -page,
+            Key::Home => -1e9, Key::End => 1e9, _ => return,
+        };
+        let f = &mut self.ui.file;
+        f.to((f.at + by).clamp(0.0, (f.total - f.view).max(0.0)));
+        f.bar.turn();
     }
     fn find(&mut self) { if self.dialog.is_none() { self.finding = true; let n = self.words.text.len(); self.words.set_selection(0, n); } }
     /// Opens the menu of a button below it, a little away. `end` has their right edges in one line.
@@ -175,10 +224,11 @@ impl Manager {
             Act::Grip if clicks == 2 => { self.prefs.wide = SIDE; self.prefs.save(); }
             Act::Grip => self.ui.held = Held::Grip(x, self.prefs.wide),
             Act::Bar(s) => { let sc = self.ui.strip_mut(s); let g = sc.grab(y - rect[1]); sc.drag(y - rect[1], g); self.ui.held = Held::Bar(s, g); }
-            Act::Field => {
-                let to = self.ui.tree.find(&|e| e.key == "words").map_or(0, |e| e.byte_at(&self.words, x));
-                self.finding = true;
-                if clicks == 2 { let n = self.words.text.len(); self.words.set_selection(0, n); } else { self.words.go(to, w.mods().shift); self.ui.held = Held::Text; }
+            Act::Field | Act::Line(_) => {
+                if let Act::Line(l) = act { if let Some(s) = &mut self.setup { s.on = Some(l); } } else { self.finding = true; }
+                let to = self.byte_at(x).unwrap_or(0);
+                let Some((e, _)) = self.edit() else { return };
+                if clicks == 2 { let n = e.text.len(); e.set_selection(0, n); } else { e.go(to, w.mods().shift); self.ui.held = Held::Text; }
             }
             // What's only shown doesn't have to wait for the button to be let go.
             Act::Item(_) | Act::More | Act::Tasks | Act::Source | Act::Aurs | Act::Reviews | Act::Blank => self.act(act, w),
@@ -213,7 +263,7 @@ impl Manager {
         self.ui.keyed = None;
         let e = self.ui.under(x, y, &|e| e.action.is_some());
         let (key, act) = e.map_or((String::new(), None), |e| (e.key.clone(), e.action.clone()));
-        w.set_cursor(match act { None | Some(Act::Nothing | Act::Side | Act::Blank | Act::Bar(_)) => Cursor::Default, Some(Act::Close) if key == "over" => Cursor::Default, Some(Act::Field) => Cursor::Text, Some(Act::Grip) => Cursor::ColResize, _ => Cursor::Pointer });
+        w.set_cursor(match act { None | Some(Act::Nothing | Act::Side | Act::Blank | Act::Bar(_)) => Cursor::Default, Some(Act::Close) if key == "over" => Cursor::Default, Some(Act::Field | Act::Line(_)) => Cursor::Text, Some(Act::Grip) => Cursor::ColResize, _ => Cursor::Pointer });
         // The one beside it opens under the pointer, and goes once that's on another entry.
         if let Some(Act::Entry(true, i)) = act && let Some(m) = &mut self.menu { m.sub = m.is_sub(i).then_some(i); }
         let about = self.ui.about(x, y);
@@ -227,7 +277,7 @@ impl Manager {
         match self.ui.held {
             Held::Grip(from, wide) => { self.prefs.wide = (wide + x - from).round().clamp(SIDES.0, SIDES.1); w.redraw(); }
             Held::Bar(s, grab) => { let top = self.ui.tree.find(&|e| e.key == s.key()).map_or(0.0, |e| e.rect[1]); self.ui.strip_mut(s).drag(y - top, grab); w.redraw(); }
-            Held::Text => { let to = self.ui.tree.find(&|e| e.key == "words").map_or(0, |e| e.byte_at(&self.words, x)); self.words.go(to, true); w.redraw(); }
+            Held::Text => { if let Some(to) = self.byte_at(x) && let Some((e, _)) = self.edit() { e.go(to, true); } w.redraw(); }
             Held::On(_) => {}
             Held::None => if self.point(w) { if self.menu.is_some() { w.redraw_popups(); } w.redraw(); },
         }
@@ -237,13 +287,18 @@ impl Manager {
     fn later(&self, w: &mut Window) {
         let u = &self.ui;
         if self.tasks.iter().any(Task::has_begun) { w.wake_after(super::tasks::LINES); }
-        for t in [u.hint.next(), u.list.bar.next(), u.side.bar.next(), u.chips.bar.next(), u.tasks.bar.next()].into_iter().flatten() { w.wake_after(t.saturating_duration_since(Instant::now())); }
+        for t in [u.hint.next(), u.list.bar.next(), u.side.bar.next(), u.chips.bar.next(), u.tasks.bar.next(), u.file.bar.next()].into_iter().flatten() { w.wake_after(t.saturating_duration_since(Instant::now())); }
     }
 
     fn wheel(&mut self, (dx, dy): (f32, f32), wheel: bool, end: bool, w: &mut Window) {
         let Some((x, y)) = self.ui.mouse.filter(|_| self.menu.is_none()) else { return };
         let on = |r: [f32; 4]| within(r, x, y);
         if self.panel && self.ui.tree.find(&|e| e.key == "tasks").is_some_and(|e| on(e.rect)) { self.ui.hint.enough(); self.ui.tasks.wheel(dy, wheel, end); return w.redraw(); }
+        if self.dialog == Some(Dialog::Files) {
+            let names = self.ui.tree.find(&|e| e.key == "sheets").is_some_and(|e| on(e.rect));
+            if names { self.ui.names.wheel(dy, wheel, end); } else { self.ui.file.wheel(dy, wheel, end); }
+            return w.redraw();
+        }
         if self.dialog.is_some() { return; }
         let r = self.ui.room;
         let chips = self.full && self.ui.tree.find(&|e| e.key == "chips").is_some_and(|e| on(e.rect));
@@ -270,11 +325,15 @@ impl Manager {
         };
         if let Some(c) = cmd.filter(|_| plain) { if !w.is_repeat() { self.run(c, w); } return; }
         if k == Key::Escape { if !w.is_repeat() { self.back(); } return; }
-        if let Some(d) = self.dialog { if k == Key::Enter && !w.is_repeat() { self.agree(d); } return; }
+        if self.dialog == Some(Dialog::Files) { return self.read_key(&k); }
+        if let Some(d) = self.dialog {
+            match k { Key::Enter => if !w.is_repeat() { self.agree(d); }, Key::Tab => { let r = self.prefs.ai; if let Some(s) = &mut self.setup { s.next(r, m.shift); } } _ => self.write_key(&k, w) }
+            return;
+        }
         // What's asked there comes first.
         if k == Key::Enter && !w.is_repeat() {
             if self.leaving.is_some() { return self.gone(); }
-            if let Some((id, ask)) = self.shown_task().and_then(|t| match t.at { At::Ask(_) => Some((t.id, true)), At::Failed(_) => Some((t.id, false)), _ => None }) { return if ask { self.agree_task(id) } else { self.again(id) }; }
+            if let Some((id, ask)) = self.shown_task().and_then(|t| match &t.at { At::Ask(_) => Some((t.id, true)), At::Decide(d) => d.is_calm().then_some((t.id, true)), At::Failed(_) => Some((t.id, false)), _ => None }) { return if ask { self.agree_task(id) } else { self.again(id) }; }
         }
         let vim = !m.shift && plain;
         let (list, empty) = (self.prefs.view == View::List, self.words.text.is_empty());
@@ -309,12 +368,7 @@ impl Manager {
             }
             // The first space of a search says nothing.
             Key::Text(ref t) if empty && t.trim().is_empty() => {}
-            _ => match self.words.press(&k, m) {
-                Did::Typed => self.typed(),
-                Did::Copy(t) if !t.is_empty() => w.copy_text(&t), Did::Cut(t) if !t.is_empty() => { w.copy_text(&t); self.typed(); }
-                Did::Paste => { w.read("text/plain;charset=utf-8"); }
-                _ => {}
-            },
+            _ => self.write_key(&k, w),
         }
         if self.chosen.is_empty() { self.full = false; }
     }
@@ -326,13 +380,13 @@ impl Manager {
         if (0..n).contains(&to) { self.aim(self.items[to as usize]); self.ui.reveal = true; }
     }
     /// The first line of what the clipboard has. False if there's nothing in it.
-    fn pasted(&mut self, t: &str) -> bool { let t = t.lines().next().unwrap_or("").trim(); if !t.is_empty() { self.words.insert(t); } !t.is_empty() }
+    fn pasted(&mut self, t: &str) -> bool { let t = t.lines().next().unwrap_or("").trim(); let Some((e, _)) = self.edit().filter(|_| !t.is_empty()) else { return false }; e.insert(t); true }
     /// One step back: out of the dialog, the search, what's chosen, and to all programs.
     fn back(&mut self) {
-        if self.panel { self.panel(false, None); } else if self.dialog.is_some() { self.dialog = None; self.none_gone(); } else if self.leaving.is_some() { self.leaving = None; } else if self.finding { self.stop_finding(); } else if !self.chosen.is_empty() { self.chosen.clear(); self.full = false; } else if self.tab != Tab::Get(0) { self.go(Tab::Get(0)); }
+        if self.panel { self.panel(false, None); } else if self.dialog.is_some() { self.close(); } else if self.leaving.is_some() { self.leaving = None; } else if let Some(id) = self.shown_task().filter(|t| matches!(t.at, At::Ask(_) | At::Decide(_) | At::Review(_))).map(|t| t.id) { self.stop_task(id); } else if self.finding { self.stop_finding(); } else if !self.chosen.is_empty() { self.chosen.clear(); self.full = false; } else if self.tab != Tab::Get(0) { self.go(Tab::Get(0)); }
     }
     /// Enter in a dialog.
-    fn agree(&mut self, d: Dialog) { match d { Dialog::Settings => {} Dialog::File => self.take_file(), Dialog::Many => self.all_gone() } }
+    fn agree(&mut self, d: Dialog) { match d { Dialog::Settings | Dialog::Files => {} Dialog::Review => self.chosen_ai(), Dialog::File => self.take_file(), Dialog::Many => self.all_gone() } }
 
     /// Arrows move the light in a menu, and Enter chooses. False if it means nothing there.
     fn menu_key(&mut self, k: &Key, w: &mut Window) -> bool {
@@ -389,7 +443,7 @@ impl Program for Manager {
                 let news = self.hear_tasks();
                 let u = &mut self.ui;
                 // Each says so only once.
-                let due = [u.hint.due(now), u.list.bar.due(now), u.side.bar.due(now), u.chips.bar.due(now), u.tasks.bar.due(now), news].contains(&true);
+                let due = [u.hint.due(now), u.list.bar.due(now), u.side.bar.due(now), u.chips.bar.due(now), u.tasks.bar.due(now), u.file.bar.due(now), news].contains(&true);
                 self.later(w);
                 if !due && !w.is_early() { return; }
             }
@@ -399,10 +453,16 @@ impl Program for Manager {
             Event::Down { button, x, y, clicks } => { self.ui.mouse = Some((x, y)); self.down(button, x, y, clicks, w); }
             Event::Up { button: Button::Left, x, y } => { self.ui.mouse = Some((x, y)); self.up(x, y, w); }
             Event::Key(k) => { if !matches!(self.ui.held, Held::None | Held::On(_)) { return; } self.key(k, w); }
-            Event::Preedit(t) => { if self.words.preedit == t || self.dialog.is_some() { return; } self.ui.hint.enough(); if !t.is_empty() { self.menu = None; self.finding = true; } self.words.preedit = t; }
-            Event::Commit(t) => { if self.dialog.is_some() || self.words.text.is_empty() && t.trim().is_empty() { return; } self.ui.hint.enough(); self.menu = None; self.words.insert(&t); self.typed(); }
-            Event::Erase(a, b) => { let c = self.words.sel.1; self.words.set_selection(c.saturating_sub(a), c + b); self.words.insert(""); self.typed(); }
-            Event::Data(_, Some(d)) => { if self.dialog.is_some() || !self.pasted(&String::from_utf8_lossy(&d)) { return; } self.typed(); }
+            Event::Preedit(t) => {
+                let Some((e, _)) = self.edit().filter(|(e, _)| e.preedit != t) else { return };
+                let any = !t.is_empty();
+                e.preedit = t;
+                self.ui.hint.enough();
+                if any { self.menu = None; if self.dialog.is_none() { self.finding = true; } }
+            }
+            Event::Commit(t) => { let Some((e, _)) = self.edit().filter(|(e, _)| !e.text.is_empty() || !t.trim().is_empty()) else { return }; e.insert(&t); self.ui.hint.enough(); self.menu = None; self.wrote(); }
+            Event::Erase(a, b) => { let Some((e, _)) = self.edit() else { return }; let c = e.sel.1; e.set_selection(c.saturating_sub(a), c + b); e.insert(""); self.wrote(); }
+            Event::Data(_, Some(d)) => { if !self.pasted(&String::from_utf8_lossy(&d)) { return; } self.wrote(); }
             Event::DragOver(..) => { if self.dropping { return; } self.menu = None; self.dropping = true; }
             Event::DragLeave => self.dropping = false,
             Event::Dropped { uris, .. } => { self.dropping = false; if let Some(p) = uris.lines().find_map(|l| bowu_core::from_uri(l.trim())) { self.dropped(p); } }
@@ -410,6 +470,7 @@ impl Program for Manager {
             Event::Close => return w.close(),
             Event::Up { .. } | Event::Mods(_) | Event::Released | Event::Focus(_) | Event::Data(..) | Event::DragEnd => return,
         }
+        self.choose_ai();
         self.ui.tidy(self.menu.is_some());
         self.later(w);
         w.redraw();
@@ -439,6 +500,9 @@ impl Program for Manager {
         let points = (size.0 / k, size.1 / k);
         self.settle();
         if self.dialog != Some(Dialog::File) { self.file = None; }
+        if self.dialog != Some(Dialog::Files) { self.reading = None; }
+        if !matches!(self.dialog, Some(Dialog::Settings | Dialog::Review)) { self.setup = None; }
+        if let Some(s) = &mut self.setup { let on = s.on; for l in [Line::Place, Line::Key, Line::Model] { s.line_mut(l).focused = on == Some(l); } }
         if let Some(m) = &mut self.menu && m.wide.is_none() {
             let v = view::measure(m, p, k);
             m.wide = Some(v);
@@ -460,10 +524,19 @@ impl Program for Manager {
         let (all, seen) = super::pages::panel_high(self, points.1);
         let u = &mut self.ui;
         u.tasks.fit(seen, if self.panel { all } else { 0.0 });
-        for s in [&mut u.list, &mut u.side, &mut u.chips, &mut u.tabs, &mut u.tasks] { again |= s.glide(); }
+        if let Some(r) = &mut self.reading {
+            // As wide as ten of them.
+            let one = p.line("0000000000", Style { size: (viewer::SIZE * k * 64.0) as i32, bold: false, mono: true }).width / k / 10.0;
+            let (n, room) = (r.count(), viewer::room(points, r.count()));
+            if r.fit((room.0 / one.max(1.0)) as usize) { u.file.bar.turn(); }
+            u.file.fit(room.1, r.rows.len() as f32 * viewer::HIGH);
+            let (seen, all) = viewer::names(points, n);
+            u.names.fit(seen, all);
+        }
+        for s in [&mut u.list, &mut u.side, &mut u.chips, &mut u.tabs, &mut u.tasks, &mut u.file, &mut u.names] { again |= s.glide(); }
         let on = |k: Strip| matches!(&u.held, Held::Bar(h, _) if *h == k) || u.held == Held::None && u.hot == k.key();
-        let held = [on(Strip::List), on(Strip::Details), on(Strip::Chips), on(Strip::Tasks)];
-        for (s, h) in [&mut u.list, &mut u.side, &mut u.chips, &mut u.tasks].into_iter().zip(held) { let at = s.at; s.bar.update(at, h); again |= s.bar.moving(); }
+        let held = [on(Strip::List), on(Strip::Details), on(Strip::Chips), on(Strip::Tasks), on(Strip::File)];
+        for (s, h) in [&mut u.list, &mut u.side, &mut u.chips, &mut u.tasks, &mut u.file].into_iter().zip(held) { let at = s.at; s.bar.update(at, h); again |= s.bar.moving(); }
         u.spin.2.set(false);
         self.slide(&room, size);
         self.ui.room = room;
@@ -513,8 +586,10 @@ impl Program for Manager {
         }
         self.pics.end();
         // Text is typed into the search even while that can't be seen.
-        let caret = tree.find(&|e| e.field.is_some()).and_then(|e| e.field.as_ref()).map(|f| f.caret).or_else(|| tree.find(&|e| e.key == "find").map(|e| e.rect));
-        w.set_ime(caret.filter(|_| self.dialog.is_none()));
+        let on = self.edit().map(|e| e.1);
+        let caret = tree.find(&|e| e.field.is_some() && Some(&*e.key) == on).and_then(|e| e.field.as_ref()).map(|f| f.caret).or_else(|| tree.find(&|e| e.key == "find").map(|e| e.rect));
+        // Nothing helps with writing a key.
+        w.set_ime(caret.filter(|_| on.is_some_and(|k| k != Line::Key.key())));
         self.ui.tree = tree;
         let u = &self.ui;
         if again || u.nav.moving() || u.find.moving() || u.slides.1.moving() { w.redraw(); } else if u.hint.moving() || u.spin.2.get() { w.redraw_briefly(); }
@@ -596,7 +671,7 @@ pub mod tests {
         s.typed();
         s.settle();
         assert_eq!((names(&s).as_str(), s.count().as_str(), s.title(), s.finding), ("beta", "1 / 5", "已安装", true));
-        s.dialog = Some(Dialog::Settings);
+        s.set(Dialog::Settings);
         let now = |s: &Manager| (s.dialog.is_some(), s.finding, s.chosen.len(), s.tab);
         for want in [(false, true, 1, Tab::Has), (false, false, 1, Tab::Has), (false, false, 0, Tab::Has), (false, false, 0, Tab::Get(0)), (false, false, 0, Tab::Get(0))] { s.back(); s.settle(); assert_eq!(now(&s), want); }
         // Everywhere else it searches everything, and says so.

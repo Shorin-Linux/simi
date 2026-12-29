@@ -183,14 +183,15 @@ fn aur(from: impl Read, source: u8, unseen: bool) -> Vec<Draft> {
     });
     v
 }
+/// How dangerous VAUR takes one for, and why.
+pub fn judged(j: &Json) -> Option<(u8, String)> { (j.text("Status") == Some("unsafe")).then(|| ((j.number("Score").unwrap_or(0.0) as u8).clamp(1, 10), j.list("Findings").iter().filter_map(|f| if let Json::Text(t) = f { Some(clean(t)) } else { None }).take(REASONS).collect::<Vec<_>>().join(" "))) }
 fn package(j: &Json, source: u8, unseen: bool) -> Option<Draft> {
     let t = |k: &str| clean(j.text(k).unwrap_or(""));
     // What can't be one is nobody's name, and it would be a dangerous word for pacman and for git.
     let name = j.text("Name").filter(|n| is_name(n))?.to_owned();
     let base = j.text("PackageBase").unwrap_or("").to_owned();
     if !base.is_empty() && !is_name(&base) { return None; }
-    let mark = if j.text("Status") == Some("unsafe") { (j.number("Score").unwrap_or(0.0) as u8).clamp(1, 10) } else if unseen { UNSEEN } else { 0 };
-    let why = if (1..UNSEEN).contains(&mark) { j.list("Findings").iter().filter_map(|f| if let Json::Text(t) = f { Some(clean(t)) } else { None }).take(REASONS).collect::<Vec<_>>().join(" ") } else { String::new() };
+    let (mark, why) = judged(j).unwrap_or((if unseen { UNSEEN } else { 0 }, String::new()));
     Some(Draft { why, base: if base == name { String::new() } else { base }, version: t("Version"), own: t("Description"), url: t("URL"), rec: Rec { source, mark, next: NONE, votes: j.number("NumVotes").unwrap_or(0.0) as u32, popular: j.number("Popularity").unwrap_or(0.0) as f32, flags: if j.number("OutOfDate").is_some() { OLD } else { 0 } | if j.text("Maintainer").is_none() { ALONE } else { 0 }, ..Default::default() }, name, ..Default::default() })
 }
 /// All of them, by name. The first one counts where there are several.

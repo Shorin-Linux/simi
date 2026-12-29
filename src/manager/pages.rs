@@ -5,11 +5,12 @@ use bowu_ui::paint::Painter;
 use bowu_ui::widgets;
 
 use super::pics::Icon;
+use super::review::{Kind, Level, Verdict};
 use super::signs::Sign;
 use super::state::{self, Act, Manager, Strip};
-use super::tasks::{At, Found, Task, What};
+use super::tasks::{At, Decide, Found, Said, Task, What};
 use super::tone::Tone;
-use super::view::{El, HEAD, Kindly, LINE, Rect, button, ends, face, facts, flat, said, scroll_bar, sign, small, t, turning};
+use super::view::{El, HEAD, Kindly, LINE, Rect, SAFE, button, alarm, danger, ends, face, facts, files, flat, said, scroll_bar, sign, small, t, title, turning};
 use crate::view::join;
 
 /// How wide the line around the icon is, and how much smaller that is meanwhile.
@@ -60,6 +61,8 @@ pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<E
                 let e = e.child(head(i.map_or_else(|| cube(s, l, 56.0, 1.1), |i| face(s, l, i, 56.0, 1.1)), l, format!("{}？", join("安装", &t.title)), String::new())).child(facts(l, vec![("替换", said(old, l.ink))]));
                 done(e, vec![one("no", "取消", Kindly::Plain, Act::Stop(t.id)), one("yes", "安装", Kindly::Main, Act::Agree(t.id))])
             }
+            At::Review(_) => done(e.child(name(s, l, t)).child(row().gap(8.0).center_y().child(turning(s, l)).child(self::t("正在审查", l.mute).line(LINE))), vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))]),
+            At::Decide(d) => done(decide(s, l, e, t, d), [d.has_failed().then(|| one("again", "重试", Kindly::Plain, Act::Judge(t.id))), Some(if d.is_calm() { one("yes", "安装", Kindly::Main, Act::Agree(t.id)) } else { one("yes", "仍然安装", Kindly::Red, Act::Agree(t.id)) })].into_iter().flatten().collect()),
             At::Failed(w) => done(middle(s, l, e, t, join(&t.title, t.what.failed()), crate::view::why(w)), [t.log_file().map(|_| one("log", "查看日志", Kindly::Plain, Act::Log(t.id))), Some(one("again", "重试", Kindly::Main, Act::Again(t.id)))].into_iter().flatten().collect()),
             _ => done(middle(s, l, e, t, if t.has_begun() { join(t.what.doing(), &t.title) } else { t.title.clone() }, t.phase(false)), if can_stop(t) { vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))] } else { vec![] }),
         });
@@ -95,6 +98,39 @@ pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<E
             done(e, vec![no("取消"), one("gone", "卸载", Kindly::Red, Act::Gone)])
         }
     })
+}
+/// What's said about the recipes a program takes, before one of them is built.
+fn decide(s: &Manager, l: &Tone, e: El, k: &Task, d: &Decide) -> El {
+    let e = e.child(name(s, l, k));
+    let mut v = vec![];
+    let words = match d.said.first() { Some((_, true, Said::Unsafe(n, why))) => Some(danger(l, *n, why)), Some((_, true, Said::Judged(j))) if !j.says.is_empty() => Some(t(&*j.says, l.ink).line(LINE).cut(Cut::Wrap(8)).w_full()), _ => None };
+    let level = |v: Level| match v { Level::Low => ("低风险", l.green), Level::Medium => ("中风险", l.amber), Level::High => ("高风险", l.red) };
+    for (name, own, x) in &d.said {
+        match (own, x) {
+            (true, Said::Unsafe(..)) => {}
+            (true, Said::Nobody) => v.push((SAFE, said("未审查", l.amber))),
+            (true, Said::Failed(why)) => v.push(("AI 审查", said(format!("审查失败\n{why}"), l.amber))),
+            (true, Said::Judged(j)) => { let (n, c) = level(j.level); v.push(("AI 审查", said(n, c))); v.extend(found(l, j)); }
+            (false, Said::Nobody) => v.push(("依赖", said(format!("{name}\n未审查"), l.amber))),
+            (false, Said::Failed(why)) => v.push(("依赖", said(format!("{name}\n审查失败\n{why}"), l.amber))),
+            (false, Said::Unsafe(n, why)) => v.push(("依赖", said(format!("{name}\n不安全，危险等级 {n}\n{why}"), l.red))),
+            // Only what an attack would have is worth a line there.
+            (false, Said::Judged(j)) => { let (n, c) = level(j.level); v.push(("依赖", said(std::iter::once(format!("{name}\n{n}")).chain(j.found.iter().filter(|f| f.0 <= Kind::Odd).map(|f| f.1.clone())).collect::<Vec<_>>().join("\n"), c))); }
+        }
+    }
+    if !d.go.is_empty() { v.push(("替换", said(d.go.iter().map(|g| format!("{} {}", g.name, g.version)).collect::<Vec<_>>().join("\n"), l.ink))); }
+    v.push(files(l));
+    let bad = match d.said.first() { Some((_, true, Said::Judged(j))) => [(Kind::Bad, "危险内容", l.red), (Kind::Odd, "可疑内容", l.amber)].into_iter().filter_map(|(k, n, c)| Some(alarm(l, n, &all(j, k)?, c))).collect(), _ => vec![] };
+    e.children(words).children(bad).child(facts(l, v))
+}
+/// What there's to say about everything of that kind that was found.
+fn all(v: &Verdict, k: Kind) -> Option<String> { let v: Vec<&str> = v.found.iter().filter(|f| f.0 == k).map(|f| &*f.1).collect(); (!v.is_empty()).then(|| v.join("\n")) }
+/// The program itself, or what's known of it if it's in no list.
+fn name(s: &Manager, l: &Tone, k: &Task) -> El { s.stock.find(k.name.0, &k.name.1).map_or_else(|| head(cube(s, l, 56.0, 1.1), l, k.title.clone(), String::new()), |i| title(s, l, i)) }
+/// What the AI has found that's no danger, but good to know.
+fn found(l: &Tone, v: &Verdict) -> Vec<(&'static str, El)> {
+    [(Kind::Built, "源代码", Some("预编译程序，无法审查")), (Kind::Loose, "下载的文件", Some("未校验")), (Kind::Fetches, "构建时下载", Some("未锁定版本")), (Kind::Changes, "系统改动", None), (Kind::Partly, "未完整审查", None)]
+        .into_iter().filter_map(|(k, name, say)| { let all = all(v, k)?; Some((name, said(say.map_or(all, str::to_owned), l.amber))) }).collect()
 }
 /// Names of packages beside each other. Lines end between them.
 fn names(v: &[String], most: usize, l: &Tone) -> El { t(v.join(" "), l.ink).line(LINE).cut(Cut::Wrap(most)).text_end().w_full() }

@@ -39,7 +39,10 @@ pub fn ends(c: &mut Child, limit: Duration) -> bool {
     c.wait().is_ok_and(|s| s.success())
 }
 /// All that it writes. None if it isn't through in time, fails, or has more to say than that.
-pub fn said(mut c: Command, most: usize, limit: Duration) -> Option<Vec<u8>> {
+pub fn said(c: Command, most: usize, limit: Duration) -> Option<Vec<u8>> { hear(c, most, limit).filter(|(v, well)| *well && v.len() <= most).map(|(v, _)| v) }
+/// As much as that of what it writes, even if it has more to say.
+pub fn begins(c: Command, most: usize, limit: Duration) -> Option<Vec<u8>> { hear(c, most, limit).filter(|(v, well)| *well || v.len() > most).map(|(mut v, _)| { v.truncate(most); v }) }
+fn hear(mut c: Command, most: usize, limit: Duration) -> Option<(Vec<u8>, bool)> {
     let end = Instant::now() + limit;
     let mut c = c.stdout(Stdio::piped()).spawn().ok()?;
     let mut from = crate::pictures::Timed::new(c.stdout.take()?);
@@ -47,7 +50,7 @@ pub fn said(mut c: Command, most: usize, limit: Duration) -> Option<Vec<u8>> {
     let mut v = vec![];
     let fine = from.take(most as u64 + 1).read_to_end(&mut v).is_ok() && v.len() <= most;
     let well = ends(&mut c, if fine { end.saturating_duration_since(Instant::now()) } else { Duration::ZERO });
-    (fine && well).then_some(v)
+    Some((v, fine && well))
 }
 
 #[cfg(test)]
@@ -62,6 +65,7 @@ mod tests {
             let t = Instant::now();
             assert_eq!((said(sh(what), most, few), t.elapsed() < Duration::from_secs(5)), (None, true), "{what}");
         }
+        for (what, all) in [("printf abc", Some("abc")), ("printf abcdef", Some("abcd")), ("exec yes a", Some("a\na\n")), ("printf a; exit 1", None), ("printf a; exec sleep 30", None)] { assert_eq!(begins(sh(what), 4, few), all.map(|s| s.as_bytes().to_vec()), "{what}"); }
         assert!(ends(&mut sh("exit 0").spawn().unwrap(), LONGEST) && !ends(&mut sh("exec sleep 30").spawn().unwrap(), few));
     }
 }

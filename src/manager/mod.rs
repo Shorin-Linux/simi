@@ -1,5 +1,6 @@
 //! 软件管理: finding, installing, removing and updating software.
 
+mod ai;
 pub mod choose;
 pub mod fetch;
 mod file;
@@ -12,16 +13,21 @@ mod left;
 mod menu;
 pub mod own;
 mod pics;
+mod build;
 mod pages;
+mod recipe;
+mod review;
 mod prefs;
 pub mod seek;
 pub mod shelf;
+mod setup;
 mod signs;
 mod state;
 pub mod stock;
 mod tasks;
 mod tone;
 mod view;
+mod viewer;
 mod work;
 
 use std::sync::{Arc, Mutex};

@@ -105,6 +105,23 @@ impl Json {
     pub fn number(&self, k: &str) -> Option<f64> { if let Some(Json::Number(t)) = self.get(k) { Some(*t) } else { None } }
     pub fn list(&self, k: &str) -> &[Json] { if let Some(Json::List(l)) = self.get(k) { l } else { &[] } }
 }
+impl Json {
+    /// As text again.
+    pub fn write(&self) -> String {
+        let list = |v: Vec<String>| v.join(",");
+        match self {
+            Json::Null => "null".into(), Json::Bool(b) => b.to_string(), Json::Number(n) => n.to_string(), Json::Text(t) => quoted(t),
+            Json::List(v) => format!("[{}]", list(v.iter().map(Json::write).collect())), Json::Map(v) => format!("{{{}}}", list(v.iter().map(|(k, v)| format!("{}:{}", quoted(k), v.write())).collect())),
+        }
+    }
+}
+fn quoted(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() { match c { '"' => o += "\\\"", '\\' => o += "\\\\", '\n' => o += "\\n", c if c < ' ' || c == '\u{7f}' => o += &format!("\\u{:04x}", c as u32), c => o.push(c) } }
+    o.push('"');
+    o
+}
 fn value(s: &mut &str, deep: u8) -> Option<Json> {
     fn eat(s: &mut &str, c: char) -> bool { *s = s.trim_start(); s.strip_prefix(c).map(|r| *s = r).is_some() }
     if deep > 32 { return None; }

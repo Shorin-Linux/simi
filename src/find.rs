@@ -341,7 +341,7 @@ mod tests {
         println!("{} {} | {} | {:?} | {:?} | {:?} | {:.1} s", o.name, o.version, o.from, o.but, o.targets, o.brings(), t.elapsed().as_secs_f32());
         if std::env::var_os("SIMI_KEPT").is_some() {
             let mut b: Vec<aur::Room> = vec![];
-            for r in &o.recipes { let n = aur::build(r, &r.allowed(&o.makers), &o.recipes.iter().zip(&b).collect::<Vec<_>>(), &Default::default(), &|_| {}, &|_| {}).unwrap(); b.push(n); }
+            for r in &o.recipes { let n = aur::build(r, &r.allowed(&o.makers), &aur::before(&o.recipes, &b), &Default::default(), &|_| {}, &|_| {}).unwrap(); b.push(n); }
             *o.built.lock().unwrap() = b;
         }
         // How many seconds after it has begun it's cancelled.
@@ -418,7 +418,7 @@ mod tests {
             for x in &o.recipes {
                 let log = std::sync::Mutex::new(String::new());
                 let (t, load) = (std::time::Instant::now(), std::sync::Mutex::new(0.0));
-                let before: Vec<_> = o.recipes.iter().zip(&done).collect();
+                let before = aur::before(&o.recipes, &done);
                 let b = aur::build(x, &x.allowed(&o.makers), &before, &Default::default(), &|s| if matches!(s, aur::Step::Build) { *load.lock().unwrap() = t.elapsed().as_secs_f32(); }, &|l| { let mut s = log.lock().unwrap(); s.push_str(l); s.push('\n'); });
                 match b {
                     Ok(b) => {

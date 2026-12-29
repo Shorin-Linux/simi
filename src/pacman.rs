@@ -214,6 +214,25 @@ pub fn plan(targets: &[String], locals: &[Local]) -> Result<Plan, Trouble> {
     a.extend(targets.iter().map(String::as_str));
     planned(pacman(&a, None), locals)
 }
+/// Which packages of the repositories serve these needs, each as `repo/name`, and what none of them does.
+pub fn serve(needs: &[String]) -> Result<(Vec<String>, Vec<String>), Trouble> {
+    let (mut v, mut rest) = (needs.to_vec(), vec![]);
+    while !v.is_empty() {
+        let mut a = vec!["-Sddp", "--print-format", "%r/%n", "--"];
+        a.extend(v.iter().map(String::as_str));
+        match pacman(&a, None) {
+            Ok(s) => return Ok((s.lines().filter(|l| l.split_once('/').is_some_and(|(r, n)| check::is_name(r) && check::is_name(n))).map(str::to_owned).collect(), rest)),
+            // It names all of those at once.
+            Err(e) => {
+                let gone: Vec<&str> = e.lines().filter_map(|l| l.split_once("target not found: ")).map(|x| x.1.trim()).collect();
+                let before = v.len();
+                v.retain(|d| if gone.contains(&d.as_str()) { rest.push(d.clone()); false } else { true });
+                if v.len() == before { return Err(trouble(&e)); }
+            }
+        }
+    }
+    Ok((vec![], rest))
+}
 /// What `pacman -U` would install for this file. pacman reads it itself, so this also says whether it takes it.
 pub fn plan_file(f: &File, locals: &[Local]) -> Result<Plan, Trouble> { planned(pacman(&["-Up", "--print-format", PLAN, "--", "/proc/self/fd/0"], Some(f)), locals) }
 /// The same for several, which are ours.

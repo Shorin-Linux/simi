@@ -29,7 +29,6 @@ fn told(s: &str) -> impl Iterator<Item = (&str, (&str, Option<&str>))> {
     })
 }
 /// What has to be installed with a package, itself included.
-#[allow(dead_code)] // Installing asks for it.
 pub fn together(name: &str) -> Vec<String> { all().into_iter().flat_map(|r| r.from).find(|a| a[0] == name).unwrap_or_else(|| vec![name.into()]) }
 
 #[cfg(test)]

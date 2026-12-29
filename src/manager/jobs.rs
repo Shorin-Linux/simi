@@ -6,8 +6,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use super::file::Program;
+use super::build;
 use super::left;
+use super::recipe::Make;
 use crate::check::{self, Item, Lock};
+use crate::aur::{self, Before, Built, Room, Step};
 use crate::find;
 use crate::flat;
 use crate::home::{self, New};
@@ -22,6 +25,7 @@ const AGAIN: Duration = Duration::from_millis(500);
 pub enum Work {
     /** From a repository: what, each as `repo/name`, and those that go for it, as the user has agreed to. */ Get { targets: Vec<String>, gone: Vec<Item> },
     /** From Flathub. */ Flat(String),
+    /** From the AUR, as it was decided: builds all of it. */ Make { make: Arc<Make>, gone: Vec<Item> },
     /** A package file, as it was shown. */ File { shown: Shown, gone: Vec<Item> },
     /** An AppImage, which only this user has then, and what has to be installed for it to start. */ Image(Box<Program>, Vec<String>),
     /** Removes a package. What may go with it is what was shown, and these are put into the trash then. */ Drop { name: String, may: Vec<Item>, left: Vec<PathBuf> },
@@ -142,6 +146,7 @@ impl Lanes {
                 if let Work::Image(i, _) = &o.work { return image(i, &way, to); }
                 Ok(bad.then(script))
             }
+            Work::Make { make, gone } => { session(root)?; made(root.as_mut().unwrap(), make, gone, &way).map(|bad| bad.then(script)) }
             Work::File { shown, gone } => {
                 if install::stamp(&shown.file) != Some(shown.stamp) { return Err(End::Why(Why::Say("安装包已有变化".into()))); }
                 let l = pacman::locals();
@@ -176,6 +181,57 @@ impl Lanes {
         }
     }
     fn away(&self, v: &[PathBuf], log: &Log) -> Option<String> { (!v.is_empty() && left::away(&bowu_core::home(), v, &|l| log.note(l)) > 0).then(|| "已卸载，部分残留文件无法移入回收站".into()) }
+}
+/// How much of all of it is done once what's needed for building is there, and once it's built. Of what one recipe takes, how much that is once its sources are there.
+const NEEDS: (f32, f32) = (0.02, 0.2);
+const BUILT: f32 = 0.85;
+const SOURCES: f32 = 0.7;
+/// Builds what the user has decided about, and installs it. What was only needed for building goes once nothing is left to do.
+fn made(root: &mut Root, m: &Make, gone: &[Item], w: &Way) -> R<bool> {
+    let Way { stop, log, tell } = *w;
+    let mut built = m.built.lock().unwrap();
+    let mut at = NEEDS.0;
+    if built.len() < m.parts.len() || !m.keep.is_empty() {
+        let l = pacman::locals();
+        let near: Vec<String> = m.near.iter().filter(|t| !l.iter().any(|l| l.name == t.rsplit('/').next().unwrap_or(""))).cloned().collect();
+        if !near.is_empty() {
+            let p = pacman::plan(&near, &l)?;
+            agreed(&p, &names(&near), &[], &l)?;
+            let want: Vec<Item> = p.items.iter().filter(|i| near.contains(&format!("{}/{}", i.repo, i.name))).cloned().collect();
+            root.get(w, &want, &p.items, &[], true, [(NEEDS.0, (NEEDS.0 * 2.0 + NEEDS.1) / 3.0), ((NEEDS.0 * 2.0 + NEEDS.1) / 3.0, NEEDS.1)])?;
+            at = NEEDS.1;
+        }
+    }
+    let each = (BUILT - at) / m.parts.len() as f32;
+    for (n, p) in m.parts.iter().enumerate().skip(built.len()) {
+        let at = at + each * n as f32;
+        let part = Mutex::new(at);
+        tell(install::News::Now(Doing::Prepare, at, true));
+        let before: Vec<Before> = m.parts.iter().zip(built.iter()).map(|(p, room)| Before { info: &p.recipe.info, names: &p.names, room }).collect();
+        let say = |s: Step| {
+            let mut p = part.lock().unwrap();
+            let d = match s {
+                Step::From(name, url) => { log.note(&format!("==> {}", crate::formats::clean(&url))); return log.add(&format!("  -> Downloading {name}...")); }
+                Step::Load(n, all, v) => { *p = p.max(all.map_or(at, |a| install::along((at, at + each * SOURCES), n as f32 / a.max(1) as f32))); Doing::Load(n, all, v) }
+                Step::Build => { *p = at + each * SOURCES; Doing::Build }
+            };
+            tell(install::News::Now(d, *p, true));
+        };
+        let line = |l: &str| log.add(l);
+        let r: Result<Room, Why> = match &p.recipe.strict {
+            Some(r) => aur::build(r, &r.allowed(&[]), &before, &stop.now, &say, &line).map_err(|t| match t { Trouble::Other(_) => Why::Build, t => Why::Pacman(t) }),
+            None => build::build(&p.recipe, &p.names, &before, &stop.now, &say, &line),
+        };
+        built.push(r.map_err(|e| if stop.is_on() { End::Back } else { End::Why(e) })?);
+    }
+    let stays: Vec<&Built> = m.parts.iter().zip(built.iter()).flat_map(|(p, b)| b.1.iter().filter(|b| p.stays.contains(&b.name))).collect();
+    let l = pacman::locals();
+    let p = pacman::plan_files(&stays.iter().map(|b| &b.file).collect::<Vec<_>>(), &l)?;
+    agreed(&p, &stays.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), gone, &l)?;
+    let far = p.items.iter().any(|i| i.repo != "local");
+    let bad = root.put(w, &stays.iter().map(|b| Sent::of(b)).collect::<Vec<_>>(), &Put { plan: &p.items, keep: &m.keep, gone: &going(gone, &p.conflicts, &l), deps: &m.deps() }, if far { [(BUILT, 0.87), (0.87, 0.93), (0.93, 1.0)] } else { [(BUILT, 0.9), (0.9, 0.9), (0.9, 1.0)] })?;
+    built.clear();
+    Ok(bad)
 }
 /// How much of all of it is done once an AppImage has what it needs.
 const TOOL: f32 = 0.6;

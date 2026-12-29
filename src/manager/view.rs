@@ -1,5 +1,6 @@
 //! How it looks. The numbers are the design's, in points.
 
+use bowu_ui::edit::TextEdit;
 use bowu_ui::el::{self, Color, Cut, col, el, field, picture, row, text};
 use bowu_ui::font::Style;
 use bowu_ui::paint::Painter;
@@ -11,6 +12,7 @@ use super::front::CATS;
 use super::menu::{Item, Menu};
 use super::pics::Icon;
 use super::seek;
+use super::setup::Line;
 use super::shelf::Kind;
 use super::signs::{KINDS, Sign};
 use super::state::{Act, Dialog, Manager, Strip};
@@ -116,13 +118,14 @@ pub fn face(s: &Manager, l: &Tone, i: u32, size: f32, line: f32) -> El {
 
 /// How a button looks: 安装 and the like, 卸载, everything else, and those on cards.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Kindly { Main, Red, Plain, /** On a card, in the accent's colour. */ Card, /** On a card, and quiet. */ Quiet }
+pub enum Kindly { Main, Red, Plain, /** On a card, in the accent's colour. */ Card, /** On a card, and quiet. */ Quiet, /** Something is missing first. */ Off }
 pub fn button(s: &Manager, l: &Tone, key: &str, label: &str, how: Kindly, act: Act) -> El {
     let hot = s.ui.is_hot(key);
     let on = matches!(how, Kindly::Card | Kindly::Quiet);
     let (back, ink) = match how {
         Kindly::Main => (l.accent, l.on),
         Kindly::Quiet => (if hot { l.hover } else { [0; 4] }, if hot { l.ink } else { l.mute }),
+        Kindly::Off => (l.fill, l.mute),
         _ => (if hot { l.full } else { l.fill }, match how { Kindly::Red => l.red, Kindly::Card => l.accent, _ => l.ink }),
     };
     let label_ = if matches!(how, Kindly::Main | Kindly::Card) { t(label, ink).bold() } else { t(label, ink) };
@@ -356,18 +359,26 @@ pub fn said(x: impl Into<String>, c: Color) -> El { t(x, c).line(LINE).cut(Cut::
 /// A button there, which doesn't make the line any higher, and is this far out so that what's on it ends where texts do.
 fn inline(e: El, high: f32, out: f32) -> El { el().grow(1.0).h(LINE).child(e.pin(None, Some((LINE - high) / 2.0), Some(-out), None)) }
 
+/// What it's called, with its icon and version.
+pub fn title(s: &Manager, l: &Tone, i: u32) -> El {
+    let (k, title) = (&s.stock, s.stock.title(i));
+    let sub = [Some(k.name(i)).filter(|n| *n != title), Some(k.version(i)).filter(|v| !v.is_empty())].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    row().w_full().gap(14.0).center_y().child(face(s, l, i, 56.0, 1.1)).child(col().grow(1.0).child(text(title, HEAD, l.ink).bold().line(21.6).cut(Cut::Wrap(4)).w_full()).child(small(sub, l.mute).line(LINE).cut(Cut::Wrap(4)).w_full()))
+}
+/// How dangerous something is, and why.
+pub fn danger(l: &Tone, n: u8, why: &str) -> El { alarm(l, format!("不安全，危险等级 {n}"), why, l.red) }
+pub fn alarm(l: &Tone, what: impl Into<String>, why: &str, c: Color) -> El { col().w_full().child(t(what, c).bold().line(LINE)).child(t(why, l.ink).line(LINE).cut(Cut::Wrap(40)).w_full()) }
+/// Whether somebody has looked through its recipe, and the line that shows that.
+pub const SAFE: &str = "安全审查";
+pub fn files(l: &Tone) -> (&'static str, El) { ("构建文件", inline(row().key("read").label("查看构建文件").h(26.0).px(8.0).radius(7.0).center_y().hover(l.hover).on_press(Act::Read).child(t("查看", l.ink)), 26.0, 8.0)) }
+
 fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
     if let Some(e) = super::pages::page(s, p, k, l, r) { return e; }
     let e = col().key("side").label("介绍").padding(16.0).gap(14.0).radius(14.0).fill(l.card).scroll(s.ui.side.at).on_press(Act::Nothing);
     let (Some(at), Some(i)) = (s.at, s.now()) else { return el().key("side") };
     let (k_, list) = (&s.stock, s.prefs.view == View::List);
     let (has, bad, kind) = (k_.has(i), s.danger(i), k_.kind(i));
-    let title = k_.title(i);
-    let sub = [Some(k_.name(i)).filter(|n| *n != title), Some(k_.version(i)).filter(|v| !v.is_empty())].into_iter().flatten().collect::<Vec<_>>().join(" ");
-    let head = row().w_full().gap(14.0).center_y().child(face(s, l, i, 56.0, 1.1)).child(col().grow(1.0).child(text(title, HEAD, l.ink).bold().line(21.6).cut(Cut::Wrap(4)).w_full()).child(small(sub, l.mute).line(LINE).cut(Cut::Wrap(4)).w_full()));
-    let words = if let Some(n) = bad {
-        col().w_full().child(t(format!("不安全，危险等级 {n}"), l.red).bold().line(LINE)).child(t(k_.why(i), l.ink).line(LINE).cut(Cut::Wrap(40)).w_full())
-    } else {
+    let words = if let Some(n) = bad { danger(l, n, k_.why(i)) } else {
         let (about, own) = (k_.about(i), k_.own_words(i));
         col().w_full().child(t(about, l.ink).line(LINE).cut(Cut::Wrap(40)).w_full()).children((list && !own.is_empty() && own != about).then(|| t(own, l.mute).line(LINE).cut(Cut::Wrap(40)).w_full()))
     };
@@ -381,8 +392,8 @@ fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
     if k_.size(i) > 0 { add("占用空间", super::state::size(k_.size(i))); }
     if has.is_none() && k_.rec(i).load > 0 { add("下载", super::state::size(k_.rec(i).load)); }
     if kind == Kind::Aur && has.is_none() {
-        if bad.is_none() { v.push(("安全审查", if s.is_unseen(i) { said("未审查", l.amber) } else { said("VAUR 已审查", l.ink) })); }
-        v.push(("构建文件", inline(row().key("read").label("查看构建文件").h(26.0).px(8.0).radius(7.0).center_y().hover(l.hover).on_press(Act::Read).child(t("查看", l.ink)), 26.0, 8.0)));
+        if bad.is_none() { v.push((SAFE, if s.is_unseen(i) { said("未审查", l.amber) } else { said("VAUR 已审查", l.ink) })); }
+        v.push(files(l));
     }
     if list {
         let mut add = |n: &'static str, x: String| if !x.is_empty() { v.push((n, said(x, l.ink))); };
@@ -397,7 +408,7 @@ fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
         (None, Some(_)) => vec![Some(one("install", "仍然安装", Kindly::Red, Act::Install))],
         _ => vec![Some(one("install", "安装", Kindly::Main, Act::Install))],
     }.into_iter().flatten());
-    let e = e.child(head).child(words).child(facts(l, v));
+    let e = e.child(title(s, l, i)).child(words).child(facts(l, v));
     // The buttons are at the bottom, or below everything if there's more than fits.
     let room = r[3] - e.high(p, k, r[2]) - 14.0 - 38.0;
     e.child(col().w_full().child(el().h(room.max(4.0))).child(act))
@@ -409,20 +420,30 @@ fn over((w, h): (f32, f32), key: &str, e: El) -> El { row().key(key).pin(Some(0.
 fn dialog(s: &Manager, l: &Tone, d: Dialog, size: (f32, f32)) -> El {
     let c = col().key("dialog").w(420f32.min(size.0 - 32.0)).padding(22.0).gap(16.0).radius(16.0).fill(l.top).border(l.edge).shadow(40.0).on_press(Act::Nothing);
     let c = match d {
-        Dialog::Settings => {
-            let choice = |key: &str, now: &'static str, act: Act| {
-                let hot = s.ui.is_hot(key);
-                row().key(key).label(now).h(32.0).pl(10.0).pr(8.0).gap(4.0).radius(10.0).center_y().fill(if hot { l.full } else { l.fill }).on_press(act).child(t(now, l.ink)).child(sign(s, Sign::Below, 14.0, l.ink))
-            };
-            c.child(text("设置", HEAD, l.ink).bold().line(21.6)).child(facts(l, vec![]).children([("AUR 来源", choice("aurs", s.prefs.aur.title(), Act::Aurs)), ("AI 审查", choice("reviews", s.prefs.review.title(), Act::Reviews))].into_iter().enumerate().map(|(n, (name, e))| {
-                let one = row().w_full().h(46.0).gap(14.0).center_y().child(t(name, l.ink).grow(1.0)).child(e);
-                if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) }
-            }))).child(ends(s, l, vec![("close", "关闭", Kindly::Plain, Act::Close)]))
-        }
+        Dialog::Settings => c.child(text("设置", HEAD, l.ink).bold().line(21.6)).child(sets(s, l, true)).child(ends(s, l, vec![("close", "关闭", Kindly::Plain, Act::Close)])),
+        Dialog::Review => c.child(text("软件包未经审查", HEAD, l.ink).bold().line(21.6)).child(t("请选择用于审查构建文件的 AI。", l.ink).line(LINE).cut(Cut::Wrap(4)).w_full()).child(sets(s, l, false))
+            .child(ends(s, l, vec![("close", "取消", Kindly::Plain, Act::Close), ("go", "继续", if s.is_set() { Kindly::Main } else { Kindly::Off }, Act::Chosen)])),
         Dialog::File => file(s, l, c),
         Dialog::Many => super::pages::many(s, l, size.1, c),
+        Dialog::Files => super::viewer::page(s, l, size, c),
     };
     over(size, "over", c)
+}
+/// How wide what's filled in is.
+const FILL: f32 = 220.0;
+/// What can be set: all of it, or only who's to look at recipes.
+fn sets(s: &Manager, l: &Tone, all: bool) -> El {
+    let choice = |key: &str, now: &'static str, act: Act| {
+        let hot = s.ui.is_hot(key);
+        row().key(key).label(now).h(32.0).pl(10.0).pr(8.0).gap(4.0).radius(10.0).center_y().fill(if hot { l.full } else { l.fill }).on_press(act).child(t(now, l.ink)).child(sign(s, Sign::Below, 14.0, l.ink))
+    };
+    let write = |n: Line, e: &TextEdit| row().w(FILL).h(32.0).px(10.0).radius(10.0).center_y().fill(l.full).child(field(e, "", TEXT, l.ink, l.mute, l.select).key(n.key()).label(n.title()).grow(1.0).on_press(Act::Line(n)));
+    let first = all.then(|| ("AUR 来源", choice("aurs", s.prefs.aur.title(), Act::Aurs)));
+    let lines = Line::of(s.prefs.ai).iter().filter_map(|n| Some((n.title(), write(*n, s.setup.as_ref()?.line(*n)))));
+    facts(l, vec![]).children(first.into_iter().chain([("AI 审查", choice("reviews", s.prefs.ai.unwrap_or_default().title(), Act::Reviews))]).chain(lines).enumerate().map(|(n, (name, e))| {
+        let one = row().w_full().h(46.0).gap(14.0).center_y().child(t(name, l.ink).grow(1.0)).child(e);
+        if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) }
+    }))
 }
 /// What the file is that somebody has chosen, and what there is to do with it.
 fn file(s: &Manager, l: &Tone, c: El) -> El {

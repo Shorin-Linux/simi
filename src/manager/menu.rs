@@ -69,7 +69,7 @@ pub fn sources(s: &Manager) -> Vec<Item> {
     s.stock.same(at).into_iter().map(|i| Item::Do { label: s.source(i).into(), sign: (Some(i) == now).then_some(Sign::Tick), key: "", about: s.about_source(i), cmd: Cmd::Source(i) }).collect()
 }
 pub fn aurs(s: &Manager) -> Vec<Item> { Aur::ALL.iter().map(|(a, n)| tick(n, s.prefs.aur == *a, "", Cmd::Aur(*a))).collect() }
-pub fn reviews(s: &Manager) -> Vec<Item> { Review::ALL.iter().map(|(r, _, n)| tick(n, s.prefs.review == *r, "", Cmd::Review(*r))).collect() }
+pub fn reviews(s: &Manager) -> Vec<Item> { let now = s.prefs.ai.unwrap_or_default(); Review::ALL.iter().filter(|(r, ..)| *r == now || super::ai::is_there(*r)).map(|(r, _, n)| tick(n, now == *r, "", Cmd::Review(*r))).collect() }
 
 #[cfg(test)]
 mod tests {

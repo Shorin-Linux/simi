@@ -15,6 +15,7 @@ use super::file::{self, File};
 use super::gather::{self, Aur};
 use super::jobs::{self, Lanes};
 use super::menu::{Cmd, Item, Menu};
+use super::setup::{Line, Setup};
 use super::pics::Pics;
 use super::prefs::{Prefs, Review};
 use super::shelf::Kind;
@@ -35,23 +36,23 @@ const OFFICIAL: [&str; 3] = ["core", "extra", "multilib"];
 pub enum Act {
     /** It's in the way of what's below. */ Nothing, More, /** The button that opens the search, or closes it. */ Find, Field, View, Ups, /** Updates everything. */ All, Tab(Tab), /** Around things, where only the right button does something. */ Side, Blank, Grip, Bar(Strip),
     Item(u32), /** What the button on its card does. */ Get(u32), Open(u32), Renew(u32), /** Its box in the list. */ Mark(u32),
-    /** Those in the details. */ Source, Read, Remove, Install, Start,
+    /** Those in the details. */ Source, /** Shows the files that would be built, and one of them. */ Read, Sheet(usize), Remove, Install, Start,
     /** The list of jobs: opens it, and goes to one, or to one that's over. */ Tasks, Task(u64), Over(usize), Stop(u64), /** What has to go for it may go. */ Agree(u64), Again(u64), Log(u64),
     /** Before something is removed. */ Tick(usize), Stay, Gone, /** Names all that goes along, or only a few. */ Whole, AllGone,
     /** Below the list. */ Unmark(u32), Clear, Full, Many, /** Searches everything instead of what's installed. */ Wider,
-    /** In a dialog. */ Close, Aurs, Reviews, /** Installs the file, or what fits in its place. */ Take, /** Starts it where it is. */ Run, /** An entry of the menu, or of the one beside it. */ Entry(bool, usize),
+    /** In a dialog. */ Close, Aurs, Reviews, /** Something that's filled in there. */ Line(Line), /** The one that was chosen is to look at recipes, and once more at one it couldn't. */ Chosen, Judge(u64), /** Installs the file, or what fits in its place. */ Take, /** Starts it where it is. */ Run, /** An entry of the menu, or of the one beside it. */ Entry(bool, usize),
 }
 /// What scrolls.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Strip { List, Details, Chips, Tasks }
-impl Strip { pub fn key(self) -> &'static str { match self { Strip::List => "bar-list", Strip::Details => "bar-side", Strip::Chips => "bar-chips", Strip::Tasks => "bar-tasks" } } }
+pub enum Strip { List, Details, Chips, Tasks, File }
+impl Strip { pub fn key(self) -> &'static str { match self { Strip::List => "bar-list", Strip::Details => "bar-side", Strip::Chips => "bar-chips", Strip::Tasks => "bar-tasks", Strip::File => "bar-file" } } }
 
 /// What's to be done to the system. Everything that asks for it ends in `Manager::work`.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Job { Install(Vec<u32>), Remove(Vec<u32>), Renew(Vec<u32>), /** A file, or what it stands for if that isn't in any list. */ File(PathBuf) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Dialog { Settings, File, /** Whether several go, with what goes along. */ Many }
+pub enum Dialog { Settings, /** Who's to look at recipes, once there's one that needs it. */ Review, File, /** Whether several go, with what goes along. */ Many, /** What would be built. */ Files }
 
 pub enum Msg { News(News), Popular(Result<Vec<Liked>, Miss>), Picture(Got), /** The file somebody has chosen, or that nobody could be asked. */ Chosen(Result<Option<PathBuf>, String>), Interface, /** Something may have been installed or removed. */ Changed, /** How far a job is. */ Job(u64, jobs::News), /** What was looked at before one begins. */ Looked(Looked) }
 
@@ -63,12 +64,12 @@ pub struct Manager {
     /** The one that's shown at the right, as it is in the list. */ pub at: Option<u32>, /** Sources that were chosen instead of the first. */ picked: HashMap<u32, u32>,
     /** What's ticked, in that order. */ pub chosen: Vec<u32>, /** All of them are shown. */ pub full: bool,
     liked: Vec<Liked>, pub hot: Vec<u32>, /** Flathub is being asked. */ pub asking: bool,
-    pub dialog: Option<Dialog>, /** What the dialog about a file is about. */ pub file: Option<File>, /** Somebody is choosing one. */ choosing: bool, pub menu: Option<Menu>, /** Something is held over the window. */ pub dropping: bool,
+    pub dialog: Option<Dialog>, /** What the dialog about a file is about. */ pub file: Option<File>, /** Somebody is choosing one. */ choosing: bool, pub menu: Option<Menu>, /** Something is held over the window. */ pub dropping: bool, /** What's filled in in the settings. */ pub setup: Option<Setup>,
     pub ui: super::input::Ui,
     /** What was asked for last. */ #[cfg(test)] pub jobs: Vec<Job>,
     /** Who does it. */ pub lanes: Option<Arc<Lanes>>, pub tasks: Vec<Task>, /** Those that are over, the last one first, until somebody has looked at them. */ pub over: Vec<Over>, pub count: u64, /** Those that go on although the last time was cut off. */ pub anyway: Vec<u64>,
-    /** The list of them is open. */ pub panel: bool, /** One that's shown although nothing in the lists is what it's for. */ pub loose: Option<u64>, /** What's asked before something is removed. */ pub leaving: Option<Leaving>, pub many: Option<Many>,
-    cache: PathBuf, pub to: mpsc::Sender<Msg>, pub from: mpsc::Receiver<Msg>, pub waker: Waker, work: Option<mpsc::Sender<Ask>>, menus: Cell<u64>,
+    /** The list of them is open. */ pub panel: bool, /** One that's shown although nothing in the lists is what it's for. */ pub loose: Option<u64>, /** What's asked before something is removed. */ pub leaving: Option<Leaving>, pub many: Option<Many>, /** The recipe somebody reads, and those that were read, with when that was. */ pub reading: Option<super::viewer::Reading>, pub seen: Vec<(std::time::Instant, Arc<super::recipe::Recipe>)>, /** And those that the AI has looked at, with what came of it. */ pub judged: Vec<(std::time::Instant, Arc<super::recipe::Recipe>, super::review::Verdict)>,
+    pub cache: PathBuf, pub to: mpsc::Sender<Msg>, pub from: mpsc::Receiver<Msg>, pub waker: Waker, work: Option<mpsc::Sender<Ask>>, menus: Cell<u64>,
 }
 
 impl Manager {
@@ -76,7 +77,7 @@ impl Manager {
         let ui = super::input::Ui::new(&prefs, began);
         Manager {
             tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helpers), theme, prefs, stock: Stock::new(nothing(), vec![]), blank: true, bare: true, busy: true, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false,
-            at: None, picked: HashMap::new(), chosen: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: None, cache, to, from, waker, work, menus: Cell::new(0),
+            at: None, picked: HashMap::new(), chosen: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, setup: None, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: None, reading: None, seen: vec![], judged: vec![], cache, to, from, waker, work, menus: Cell::new(0),
         }
     }
     /// Once the window is there: looks whether the list is still what it should be, and goes on noticing what changes.
@@ -278,7 +279,7 @@ impl Manager {
             Cmd::Side => { self.prefs.side ^= true; self.ui.nav.go(self.prefs.side as u8 as f32); self.prefs.save(); }
             Cmd::Sort(s) => { *self.prefs.sort_mut(self.tab) = (s, matches!(s, Sort::Size | Sort::Time)); self.sorted(); }
             Cmd::Down => { self.prefs.sort_mut(self.tab).1 ^= true; self.sorted(); }
-            Cmd::Settings => self.dialog = Some(Dialog::Settings),
+            Cmd::Settings => self.set(Dialog::Settings),
             Cmd::Open => if let Some(i) = self.now() { self.open(i); },
             Cmd::Renew => if let Some(i) = self.now() { self.work(Job::Renew(vec![i])); },
             Cmd::Get => if let Some(i) = self.now() { self.install(i); },
@@ -296,7 +297,8 @@ impl Manager {
     fn sorted(&mut self) { (self.at, self.stale, self.top) = (None, true, true); self.prefs.save(); }
     pub fn remove(&mut self) { if let Some(i) = self.now() { self.leave(i); } }
     /// Closes whatever is asking something.
-    pub fn shut(&mut self) { self.dialog = None; self.leaving = None; self.none_gone(); }
+    pub fn shut(&mut self) { self.leaving = None; self.close(); }
+    pub fn close(&mut self) { if self.dialog.take() == Some(Dialog::Review) { self.none_chosen(); } self.none_gone(); }
     fn set_aur(&mut self, a: Aur) {
         if self.prefs.aur == a { return; }
         self.prefs.aur = a;
@@ -305,7 +307,9 @@ impl Manager {
         self.ask(Ask::Aur(a));
         self.ask(Ask::Renew(self.prefs.age));
     }
-    fn set_review(&mut self, r: Review) { self.prefs.review = r; self.prefs.save(); }
+    fn set_review(&mut self, r: Review) { if self.prefs.ai != Some(r) { self.judged.clear(); } self.prefs.ai = Some(r); self.prefs.save(); self.setup = Some(Setup::new(&self.prefs)); }
+    /// Opens one where there's something to set.
+    pub fn set(&mut self, d: Dialog) { (self.dialog, self.setup, self.menu) = (Some(d), Some(Setup::new(&self.prefs)), None); }
     fn pick_file(&mut self) {
         if std::mem::replace(&mut self.choosing, true) { return; }
         let (t, w) = (self.to.clone(), self.waker.clone());
@@ -352,8 +356,6 @@ impl Manager {
         // A package file is the one that was chosen, whatever else is called like it.
         match (found, f) { (Some(i), Some((_, false))) => self.work(Job::Install(vec![i])), (_, Some((p, _))) => self.work(Job::File(p)), _ => {} }
     }
-    /// Where the recipe of a package can be read.
-    pub fn read(&self) { if let Some(i) = self.now() { work::show(&format!("https://aur.archlinux.org/cgit/aur.git/tree/PKGBUILD?h={}", self.stock.base(i))); } }
 }
 
 /// What people call a repository.

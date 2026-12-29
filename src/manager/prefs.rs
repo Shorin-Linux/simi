@@ -13,10 +13,15 @@ const AGE: u32 = 24;
 
 /// Who looks at recipes from the AUR that nobody has looked at yet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Review { Claude, Codex, Miyu, DeepSeek, Own, #[default] Off }
+pub enum Review { Claude, Codex, Miyu, DeepSeek, /** A server of the user's own. */ Own, #[default] Off }
 impl Review {
     pub const ALL: [(Review, &'static str, &'static str); 6] = [(Review::Claude, "claude", "Claude Code"), (Review::Codex, "codex", "Codex"), (Review::Miyu, "litemiyu", "LiteMiyu"), (Review::DeepSeek, "deepseek", "DeepSeek"), (Review::Own, "custom", "自定义"), (Review::Off, "off", "关闭")];
     pub fn title(self) -> &'static str { Self::ALL.iter().find(|a| a.0 == self).map_or("", |a| a.2) }
+    pub fn key(self) -> &'static str { Self::ALL.iter().find(|a| a.0 == self).map_or("", |a| a.1) }
+    /// The model that's asked if none is set by hand. Without one it's what the tool has chosen itself.
+    fn model(self) -> &'static str { match self { Review::Claude => "sonnet", Review::DeepSeek => "deepseek-flash", _ => "" } }
+    /// Those that need a key.
+    pub fn is_server(self) -> bool { matches!(self, Review::DeepSeek | Review::Own) }
 }
 impl Aur {
     pub const ALL: [(Aur, &'static str); 2] = [(Aur::Vaur, "VAUR"), (Aur::Official, "官方 AUR")];
@@ -29,8 +34,8 @@ impl Sort {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-pub struct Prefs { pub view: View, /** Whether there's a sidebar, and how wide. */ pub side: bool, pub wide: f32, /** The order of all programs, and the other way round. */ pub get: (Sort, bool), /** The same of the installed ones. */ pub has: (Sort, bool), pub aur: Aur, pub review: Review, /** How old lists may be. Only set by hand. */ pub age: Duration }
-impl Default for Prefs { fn default() -> Self { Prefs { view: View::Cards, side: true, wide: SIDE, get: (Sort::Common, false), has: (Sort::Name, false), aur: Aur::Vaur, review: Review::Off, age: Duration::from_secs(u64::from(AGE) * 3600) } } }
+pub struct Prefs { pub view: View, /** Whether there's a sidebar, and how wide. */ pub side: bool, pub wide: f32, /** The order of all programs, and the other way round. */ pub get: (Sort, bool), /** The same of the installed ones. */ pub has: (Sort, bool), pub aur: Aur, /** Who looks at recipes. None until the user has chosen. */ pub ai: Option<Review>, /** Where a server of the user's own is, and what it's asked for. */ pub place: String, pub model: String, /** What the others are asked for. Only set by hand. */ pub models: Vec<(Review, String)>, /** How old lists may be. Only set by hand. */ pub age: Duration }
+impl Default for Prefs { fn default() -> Self { Prefs { view: View::Cards, side: true, wide: SIDE, get: (Sort::Common, false), has: (Sort::Name, false), aur: Aur::Vaur, ai: None, place: String::new(), model: String::new(), models: vec![], age: Duration::from_secs(u64::from(AGE) * 3600) } } }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { bowu_core::config_dir().join("simi/config") }
@@ -46,7 +51,9 @@ impl Prefs {
                 "sort" => p.get.0 = sort(Tab::Get(0), p.get.0), "sort-down" => p.get.1 = v == "1",
                 "installed-sort" => p.has.0 = sort(Tab::Has, p.has.0), "installed-sort-down" => p.has.1 = v == "1",
                 "aur" => p.aur = Aur::of(v),
-                "review" => p.review = Review::ALL.iter().find(|r| r.1 == v).map_or(Review::Off, |r| r.0),
+                "ai" => p.ai = Review::ALL.iter().find(|r| r.1 == v).map(|r| r.0),
+                "own-address" => p.place = v.into(), "own-model" => p.model = v.into(),
+                k if k.ends_with("-model") => if let Some(r) = Review::ALL.iter().find(|r| k.strip_suffix("-model") == Some(r.1)) && !v.is_empty() { p.models.push((r.0, v.into())); },
                 "list-hours" => if let Ok(n @ 1..=8760) = v.parse::<u64>() { p.age = Duration::from_secs(n * 3600); },
                 _ => {}
             }
@@ -54,8 +61,8 @@ impl Prefs {
         p
     }
     fn text(&self) -> String {
-        let review = Review::ALL.iter().find(|r| r.0 == self.review).map_or("off", |r| r.1);
-        format!("view={}\nsidebar={}\nsidebar-width={}\nsort={}\nsort-down={}\ninstalled-sort={}\ninstalled-sort-down={}\naur={}\nreview={review}\n", if self.view == View::List { "list" } else { "cards" }, self.side as u8, self.wide.round(), self.get.0.key(), self.get.1 as u8, self.has.0.key(), self.has.1 as u8, self.aur.key())
+        let ai = self.ai.map_or(String::new(), |r| format!("ai={}\n", r.key()));
+        format!("view={}\nsidebar={}\nsidebar-width={}\nsort={}\nsort-down={}\ninstalled-sort={}\ninstalled-sort-down={}\naur={}\n{ai}own-address={}\nown-model={}\n", if self.view == View::List { "list" } else { "cards" }, self.side as u8, self.wide.round(), self.get.0.key(), self.get.1 as u8, self.has.0.key(), self.has.1 as u8, self.aur.key(), self.place, self.model)
     }
     /// What we don't write ourselves stays as it was set by hand.
     pub fn save(&self) {
@@ -68,6 +75,8 @@ impl Prefs {
         let part = f.with_extension(format!("{}.part", std::process::id()));
         if let Err(e) = std::fs::create_dir_all(f.parent().unwrap()).and_then(|()| std::fs::write(&part, own + &rest)).and_then(|()| std::fs::rename(&part, &f)) { std::fs::remove_file(&part).ok(); eprintln!("simi: {}: {e}", f.display()); }
     }
+    /// What that one is asked for.
+    pub fn model(&self, r: Review) -> &str { self.models.iter().rfind(|m| m.0 == r).map_or(r.model(), |m| &m.1) }
     /// The order where that's shown.
     pub fn sort(&self, tab: Tab) -> (Sort, bool) { match tab { Tab::Get(_) => self.get, Tab::Has => self.has, _ => (Sort::Name, false) } }
     pub fn sort_mut(&mut self, tab: Tab) -> &mut (Sort, bool) { if tab == Tab::Has { &mut self.has } else { &mut self.get } }
@@ -78,13 +87,15 @@ mod tests {
     use super::*;
     #[test]
     fn what_is_saved_is_read_back() {
-        let p = Prefs { view: View::List, side: false, wide: 240.0, get: (Sort::Size, true), has: (Sort::Time, true), aur: Aur::Official, review: Review::DeepSeek, ..Default::default() };
+        let p = Prefs { view: View::List, side: false, wide: 240.0, get: (Sort::Size, true), has: (Sort::Time, true), aur: Aur::Official, ai: Some(Review::Own), place: "https://a.org/v1".into(), model: "b/c:d=e".into(), ..Default::default() };
         assert_eq!((Prefs::read(&p.text()), Prefs::read(&Prefs::default().text()), Prefs::read("")), (p, Prefs::default(), Prefs::default()));
     }
     #[test]
     fn what_makes_no_sense_changes_nothing() {
-        let p = Prefs::read("view=\nsidebar-width=9000\nsort=time\ninstalled-sort=common\naur=x\nreview=x\nlist-hours=0\nno line\n= =\nsort-down=yes");
+        let p = Prefs::read("view=\nsidebar-width=9000\nsort=time\ninstalled-sort=common\naur=x\nai=x\nx-model=y\nclaude-model=\nlist-hours=0\nno line\n= =\nsort-down=yes");
         assert_eq!(p, Prefs { wide: 320.0, ..Default::default() });
+        let p = Prefs::read("claude-model=opus\nown-model=b");
+        assert_eq!((p.model(Review::Claude), p.model(Review::Codex), p.model(Review::DeepSeek), &*p.model), ("opus", "", "deepseek-flash", "b"));
         assert_eq!((Prefs::read("sidebar-width=NaN").wide, Prefs::read("list-hours=6").age, Prefs::read(" view = list ").view), (188.0, Duration::from_secs(6 * 3600), View::List));
     }
 }
