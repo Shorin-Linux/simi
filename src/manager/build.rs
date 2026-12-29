@@ -28,6 +28,10 @@ const SHORT: u32 = 20;
 const LOOK: Duration = Duration::from_millis(400);
 /// What programs say when they'd have needed the network. The first is makepkg's own, about recipes that ask for their checksums there.
 const ALONE: [&str; 13] = ["does not allow empty values", "Could not resolve host", "Could not resolve proxy", "Temporary failure in name resolution", "Name or service not known", "getaddrinfo", "EAI_AGAIN", "etwork is unreachable", "dial tcp", "failed to lookup address", "nodename nor servname", "UnknownHostException", "NameResolutionError"];
+/// What tries for minutes before it says so. meson does, for each project it wants.
+const SILENT: [&str; 1] = ["subprojects download"];
+/// Whether it's known beforehand that it wants something from there.
+fn wants(r: &Recipe) -> bool { r.info.tools().iter().any(|t| aur::FETCHERS.contains(&wish(t).0)) || { let s = r.text("PKGBUILD"); SILENT.iter().any(|c| s.contains(c)) } }
 
 fn is_signed(s: &str) -> bool {
     // makepkg goes by what it's called here, not there.
@@ -121,7 +125,7 @@ pub fn build(r: &Recipe, names: &[String], before: &[Before], p: &Progress, tell
     let mut own = vec!["--nocheck"];
     // It has what it needs of a project, and what was built is what was fetched.
     if rest { own.push("--holdver"); }
-    let mut net = r.info.tools().iter().any(|t| aur::FETCHERS.contains(&wish(t).0));
+    let mut net = wants(r);
     loop {
         let c = aur::jail_with(d, with);
         // Some try again and again before they give up, so that's seen as soon as it's said.
@@ -131,7 +135,7 @@ pub fn build(r: &Recipe, names: &[String], before: &[Before], p: &Progress, tell
         stop()?;
         if ok { break; }
         if !asks.load(Relaxed) { return Err(failed(&out)); }
-        // Nothing says beforehand that it wants something from there while it's built.
+        // Most don't say so beforehand.
         net = true;
         fs::rename(d.join("work"), d.join("work-1")).and_then(|()| fs::create_dir(d.join("work"))).map_err(|e| bad(&e))?;
         for e in fs::read_dir(d.join("to")).into_iter().flatten().flatten() { fs::remove_file(e.path()).ok(); }
@@ -167,6 +171,11 @@ mod tests {
         assert_eq!(["a.tar.gz.sig", "https://a/b.asc?raw=1", "Release.sig::http://a/Release.gpg", "p::git+https://x/p#tag=1?signed", "a.tar", "signed.tar", "x::https://a/b.asc"].map(is_signed), [true, true, true, true, false, false, false]);
         assert_eq!(failed("curl: (6) Could not resolve host: x\n==> ERROR: Failure while downloading https://x"), Why::Pacman(Trouble::Offline));
         assert_eq!(failed("==> ERROR: A failure occurred in build()."), Why::Build);
+    }
+    #[test]
+    fn what_has_a_network_at_once() {
+        let of = |tool: &str, build: &str| { let mut r = std::sync::Arc::into_inner(recipe(&format!("pkgbase = a\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\tmakedepends = {tool}\n\npkgname = a\n"), Known::Fine)).unwrap(); r.files = vec![File { path: "PKGBUILD".into(), bytes: build.into(), runs: false }]; wants(&r) };
+        assert_eq!([of("cargo", ""), of("meson", "meson subprojects download"), of("meson", "arch-meson . build"), of("git", "")], [true, true, false, false]);
     }
     /// Builds for real, with the network of this computer, but nothing is installed: a recipe that looks for what it shouldn't see, and makes two packages.
     #[test]
