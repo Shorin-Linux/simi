@@ -96,7 +96,12 @@ impl Stock {
     /// All sources of the same program, the best first.
     pub fn same(&self, i: u32) -> Vec<u32> { if i >= MORE { vec![i] } else { self.shelf.same(i).collect() } }
     /// The one of a program's sources that counts: what's installed, and otherwise the first.
-    pub fn main(&self, i: u32) -> u32 { let v = self.same(i); v.iter().copied().find(|i| self.have.contains_key(i)).or(v.first().copied()).unwrap_or(i) }
+    pub fn main(&self, i: u32) -> u32 {
+        // Nearly all of them have only one.
+        if i >= MORE || matches!(self.shelf.rec(i), r if r.lead == i && r.next == NONE) { return i; }
+        let v = self.same(i);
+        v.iter().copied().find(|i| self.have.contains_key(i)).or(v.first().copied()).unwrap_or(i)
+    }
     /// The same package in this list, after another one was made.
     pub fn again(&self, old: &Stock, i: u32) -> Option<u32> {
         let (kind, from, name) = (old.kind(i), old.from(i), old.name(i));
@@ -188,7 +193,8 @@ impl Stock {
         let more = seek::find(&self.more, words, false, |_| true);
         let at = v.partition_point(|i| seek::is_like(self.title(*i), self.name(*i), words));
         v.splice(at..at, more.into_iter().map(|i| MORE + i));
-        if cards { v = self.gathered(v); for i in &mut v { *i = self.main(*i); } }
+        // Each program is there once already.
+        if cards { for i in &mut v { *i = self.main(*i); } }
         v
     }
 
@@ -330,7 +336,7 @@ pub mod tests {
             let l = s.list(v, t, o, o == Sort::Size, &[]);
             now(&format!("{n} {} {:?}", l.len(), l.iter().take(5).map(|i| s.title(*i)).collect::<Vec<_>>()));
         }
-        for w in ["f", "fi", "fire"] { let l = s.search(View::Cards, Tab::Get(0), &seek::words(w)); now(&format!("{w} {} of {}", l.len(), s.pool(View::Cards, Tab::Get(0)))); }
+        for v in [View::Cards, View::List] { for w in ["a", "a", "f", "fi", "fire"] { let l = s.search(v, Tab::Get(0), &seek::words(w)); now(&format!("{w} {} of {}", l.len(), s.pool(v, Tab::Get(0)))); } }
         if let Ok(p) = std::env::var("SIMI_LIKED") {
             let l: Vec<Liked> = std::fs::read_to_string(p).unwrap().lines().filter_map(|l| l.split_once('\t')).map(|(i, n)| Liked { id: i.into(), name: n.into() }).collect();
             for f in [true, false] { let v = s.popular(&l, f); now("popular"); for (n, i) in v.iter().enumerate() { println!("{:2} {:28} {:34} {}", n + 1, s.title(*i), s.name(*i), s.from(*i)); } }
