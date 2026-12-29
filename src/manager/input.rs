@@ -99,9 +99,10 @@ impl Ui {
     /// Nothing in the window while a menu is open.
     fn under(&self, x: f32, y: f32, want: &impl Fn(&El) -> bool) -> Option<&El> { if self.menus.is_empty() { self.tree.hit(x, y, want) } else { let (_, e, x, y) = self.menu_at(x, y)?; e.hit(x, y, want) } }
     /// What there is to say about what's there.
-    fn about(&self, x: f32, y: f32) -> Option<About> {
+    fn about(&self, x: f32, y: f32) -> Option<About> { self.about_in(&self.tree, x, y) }
+    fn about_in(&self, tree: &El, x: f32, y: f32) -> Option<About> {
         let want = |e: &El| e.hint.is_some() || e.action.is_some();
-        if self.menus.is_empty() { return About::of(self.tree.hit(x, y, &want)?); }
+        if self.menus.is_empty() { return About::of(tree.hit(x, y, &want)?); }
         let (r, e, mx, my) = self.menu_at(x, y)?;
         Self::on_menu(r, e.hit(mx, my, &want)?)
     }
@@ -573,6 +574,8 @@ impl Program for Manager {
         let ground = self.ui.ground.as_ref().unwrap().0.clone();
         crate::app::put(p, &ground, [0.0, 0.0, size.0, size.1], 1.0);
         tree.paint(p, k, if self.menu.is_some() { "" } else { &self.ui.hot }, false);
+        // What was chosen with the keys isn't under the pointer.
+        if self.ui.keyed.is_none() && let Some((x, y)) = self.ui.mouse { let mut h = std::mem::take(&mut self.ui.hint); h.still(|| self.ui.about_in(&tree, x, y)); self.ui.hint = h; }
         let t = &self.tone;
         if let Some(e) = self.ui.hint.view::<Act>(p, k, points, t.top, t.ink, t.edge) { e.paint(p, k, "", false); }
         // What's dropped on lies over everything, with the window's own background.
