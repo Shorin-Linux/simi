@@ -18,6 +18,7 @@ use super::state::{Dialog, Job, Manager, Msg};
 use super::stock::{By, View};
 use super::viewer::{self, Reading};
 use super::work::Ask;
+use crate::aur::Odd;
 use crate::check::Item;
 use crate::install::{Doing, End, Log, Shown, Why};
 use crate::pacman::{self, Trouble};
@@ -49,10 +50,10 @@ pub enum At {
 }
 /// What's to be decided before a recipe from the AUR may do anything.
 #[derive(Clone, PartialEq, Debug)]
-pub struct Decide { /** What has to go for it. */ pub go: Vec<Item>, /** What's known about each package it takes: what it's called, whether that's the program itself, and what's said about it. */ pub said: Vec<(String, bool, Said)> }
+pub struct Decide { /** What has to go for it. */ pub go: Vec<Item>, /** What's known about each package it takes: what it's called, whether that's the program itself, and what's said about it. */ pub said: Vec<(String, bool, Said)>, /** What only showed once it was built. */ pub odd: Vec<Odd> }
 impl Decide {
     /// Nothing about it needs a second thought.
-    pub fn is_calm(&self) -> bool { self.said.iter().all(|s| matches!(&s.2, Said::Judged(v) if v.level == Level::Low)) }
+    pub fn is_calm(&self) -> bool { self.odd.is_empty() && self.said.iter().all(|s| matches!(&s.2, Said::Judged(v) if v.level == Level::Low)) }
     /// One that should have looked couldn't.
     pub fn has_failed(&self) -> bool { self.said.iter().any(|s| matches!(s.2, Said::Failed(_))) }
 }
@@ -63,7 +64,7 @@ pub struct Task {
     log: Option<Arc<Log>>, seen: u64, /** What to begin with once the user agrees. */ ready: Option<Work>, /** How it's tried once more. */ again: Again, /** Whoever finds something out for it stops once it's gone. */ quit: Option<Quit>, /** The user was told that it's dangerous. */ knew: bool, /** It only begins once this one went well. */ after: Option<u64>,
 }
 #[derive(Clone, Debug)]
-enum Again { /** The one of that name in the list. */ Listed, File(PathBuf), /** What was decided about already, with what may go for it. */ Made(Arc<Make>, Vec<Item>) }
+enum Again { /** The one of that name in the list. */ Listed, File(PathBuf), /** What was decided about already, with what may go for it, and what the recipe hadn't said. */ Made(Arc<Make>, Vec<Item>, Vec<Odd>) }
 impl Task {
     pub fn is_on(&self) -> bool { !matches!(self.at, At::Failed(_)) }
     /// It's its turn.
@@ -230,7 +231,9 @@ impl Manager {
         let name = now.map(|i| self.stock.name(i).to_owned()).unwrap_or_default();
         self.seen.retain(|s| s.0.elapsed() < FRESH);
         let own = own.or_else(|| self.seen.iter().find(|s| s.1.info.packages().any(|n| n == name)).map(|s| vec![s.1.clone()]));
-        if let Some(v) = own { self.reading = Some(Reading::new(id, Some(Ok(viewer::sheets(&v))), None)); }
+        // What a recipe has made itself is the news.
+        let new = self.shown_task().and_then(|t| if let At::Decide(d) = &t.at { Some(viewer::scripts(&d.odd)) } else { None }).unwrap_or_default();
+        if let Some(v) = own { self.reading = Some(Reading::new(id, Some(Ok(new.into_iter().chain(viewer::sheets(&v)).collect())), None)); }
         else if now.is_some_and(|i| self.stock.kind(i) == Kind::Aur) {
             let (quit, p) = Quit::new();
             let (from, cache) = (self.prefs.aur, self.cache.clone());
@@ -264,7 +267,7 @@ impl Manager {
     fn queue(&mut self, id: u64, w: Work, anyway: bool) {
         let Some(t) = self.task_mut(id) else { return };
         (t.at, t.ready) = (At::Wait, None);
-        if let Work::Make { make, gone } = &w { t.again = Again::Made(make.clone(), gone.clone()); }
+        if let Work::Make { make, gone, odd } = &w { t.again = Again::Made(make.clone(), gone.clone(), odd.clone()); }
         let (title, what) = (t.title.clone(), t.what);
         if let Some(l) = &self.lanes { l.add(id, title, what, w, anyway); }
     }
@@ -335,7 +338,7 @@ impl Manager {
         let anyway = matches!(t.at, At::Failed(Why::Pacman(Trouble::Left)));
         match (t.what, t.again) {
             // What was built and decided about stays so. Only if it's not there any more, or the system has changed, all of that is looked at anew.
-            (What::Install | What::Renew, Again::Made(make, gone)) if matches!(&t.at, At::Failed(Why::Build | Why::NoAgent | Why::Pacman(Trouble::Offline | Trouble::Server | Trouble::Space | Trouble::Write | Trouble::Locked | Trouble::Left))) => if let Some(id) = self.note(t.name, t.title, t.what, Again::Listed) { if let Some(n) = self.task_mut(id) { n.more = t.more; } self.queue(id, Work::Make { make, gone }, anyway); },
+            (What::Install | What::Renew, Again::Made(make, gone, odd)) if matches!(&t.at, At::Failed(Why::Build | Why::NoAgent | Why::Pacman(Trouble::Offline | Trouble::Server | Trouble::Space | Trouble::Write | Trouble::Locked | Trouble::Left))) => if let Some(id) = self.note(t.name, t.title, t.what, Again::Listed) { if let Some(n) = self.task_mut(id) { n.more = t.more; } self.queue(id, Work::Make { make, gone, odd }, anyway); },
             (What::Install, Again::File(p)) => { self.dropped(p); }
             (What::Renew, _) if t.name.1 == WHOLE => { let id = self.renew_whole(anyway); if self.loose.is_some() { self.loose = id; } }
             (What::Renew, _) => if let Some(i) = self.stock.find(t.name.0, &t.name.1) { self.renew_one(i, None); },
@@ -372,7 +375,7 @@ impl Manager {
         let (go, Some(make)) = (go.clone(), t.make()) else { return };
         let known: Vec<(Arc<Recipe>, Said)> = now.iter().map(|(r, v)| (r.clone(), match v { Ok(v) => Said::Judged(v.clone()), Err(e) => Said::Failed(e.clone()) })).chain(judged.iter().map(|j| (j.1.clone(), Said::Judged(j.2.clone())))).collect();
         let said = doubts(make, t.knew, &known);
-        (t.at, t.quit) = (At::Decide(Decide { go, said }), None);
+        (t.at, t.quit) = (At::Decide(Decide { go, said, odd: vec![] }), None);
     }
     /// Somebody has been chosen for that, or nobody is to do it. All that have waited for it go on.
     pub fn chosen_ai(&mut self) {
@@ -409,9 +412,9 @@ impl Manager {
                 let (make, go) = match r { Ok(r) => r, Err(w) => return t.at = At::Failed(w) };
                 let said = doubts(&make, t.knew, &[]);
                 let new = said.iter().any(|s| s.2 == Said::Nobody);
-                let w = Work::Make { make, gone: vec![] };
+                let w = Work::Make { make, gone: vec![], odd: vec![] };
                 if said.is_empty() && go.is_empty() { return self.queue(id, w, anyway); }
-                (t.ready, t.at) = (Some(w), if new { At::Choose(go) } else if said.is_empty() { At::Ask(go) } else { At::Decide(Decide { go, said }) });
+                (t.ready, t.at) = (Some(w), if new { At::Choose(go) } else if said.is_empty() { At::Ask(go) } else { At::Decide(Decide { go, said, odd: vec![] }) });
                 if new { self.look_through(id); }
             }
             Looked::Judged(id, v) => {
@@ -449,6 +452,11 @@ impl Manager {
             // The list has to know as well before it's over. Otherwise it would be installed and not installed for a moment.
             News::Over(Ok(say)) => { (t.at, t.part, t.free) = (At::Done(say), 1.0, false); self.ask(Ask::Over); }
             News::Over(Err(End::Back)) => self.drop_task(id),
+            // It's built, and waits for the user to say whether it's fine like that.
+            News::Over(Err(End::Why(Why::Odd(odd, go)))) if let Again::Made(make, ..) = &t.again => {
+                (t.ready, t.free, t.part) = (Some(Work::Make { make: make.clone(), gone: vec![], odd: odd.clone() }), true, 0.0);
+                t.at = At::Decide(Decide { go, said: vec![], odd });
+            }
             News::Over(Err(End::Why(w))) => { t.hear(); t.free = false; self.fail(id, w); }
         }
     }
@@ -549,7 +557,7 @@ fn takes_file(shown: Shown) -> Result<(Work, Vec<Item>), Why> {
     Ok((Work::File { shown, gone: vec![] }, go))
 }
 /// Installed ones may go for a new one if nothing else is in the way, and nothing that stays needs them.
-fn may_go(p: &pacman::Plan, names: &[&str], l: &[pacman::Local]) -> Result<Vec<Item>, Why> {
+pub fn may_go(p: &pacman::Plan, names: &[&str], l: &[pacman::Local]) -> Result<Vec<Item>, Why> {
     let go = jobs::conflicts(p, l);
     let rest = pacman::Plan { conflicts: vec![], ..p.clone() };
     if let Some(t) = crate::find::but(&rest, names, l) { return Err(Why::Pacman(t)); }
@@ -676,6 +684,26 @@ mod tests {
         assert_eq!(of(&s), "2 个软件 准备中, Gamma 等待中, Base 等待中");
         s.work(Job::Renew(vec![3]));
         assert!(s.task(3).is_some_and(|t| t.knew && t.what == What::Renew));
+    }
+    #[test]
+    fn what_shows_once_it_is_built_is_asked_about() {
+        let mut s = manager(View::List);
+        let i = s.stock.find(false, "delta-bin").unwrap();
+        s.pick(i, i);
+        for odd in [vec![Odd::Provides("sudo".into()), Odd::Script("delta-bin".into(), b"id\n".to_vec())], vec![]] {
+            s.tasks.clear();
+            s.start(Job::Install(vec![i]));
+            let id = s.tasks[0].id;
+            s.looked(Looked::Make(id, Ok((make("delta-bin", &[("delta-bin", Known::Fine)]), vec![]))));
+            s.job_news(id, News::Now(Doing::Install, 0.8, true));
+            over(&mut s, id, Err(End::Why(Why::Odd(odd.clone(), vec![item("old")]))));
+            // Something that goes for it is a plain question, the rest isn't.
+            assert!(matches!(&s.tasks[0].at, At::Decide(d) if d.is_calm() == odd.is_empty() && d.go == [item("old")] && d.odd == odd), "{:?}", s.tasks[0].at);
+            s.read();
+            assert_eq!(s.reading.take().unwrap().sheets.unwrap().unwrap()[0].name, if odd.is_empty() { "PKGBUILD" } else { "delta-bin/.INSTALL" });
+            s.agree_task(id);
+            assert!(s.tasks[0].at == At::Wait && matches!(&s.tasks[0].again, Again::Made(_, g, o) if *g == [item("old")] && *o == odd));
+        }
     }
     #[test]
     fn from_the_press_to_the_list() {

@@ -10,7 +10,7 @@ use bowu_core::ops::Progress;
 use bowu_core::process;
 
 use super::recipe::Recipe;
-use crate::aur::{self, Before, Built, Far, Info, Room, Step};
+use crate::aur::{self, Before, Built, Far, Info, Odd, Room, Step};
 use crate::check::{is_name, is_version};
 use crate::formats::{bare, lines};
 use crate::install::Why;
@@ -91,17 +91,20 @@ fn failed(out: &str, lost: bool) -> Why {
     Why::Build
 }
 
-/// What of a package isn't as the recipe says, of all that pacman goes by besides what it needs: whose place it takes, and what root runs. That has to be one of the files that were looked at.
-fn differs(l: &List, r: &Recipe) -> Option<String> {
+/// What of a package isn't as the recipe says, of all that pacman goes by. The recipe's list is made without its functions being run, so an honest one may add something there. What it can't be together with isn't compared: that's asked about before it's installed. None if it can't be told.
+fn odd(l: &List, r: &Recipe) -> Option<Vec<Odd>> {
     let own = |n: &str| l.parts.iter().filter(|p| p.path.trim_start_matches("./") == n).collect::<Vec<_>>();
-    let [about] = own(".PKGINFO")[..] else { return Some(".PKGINFO".into()) };
-    if about.cut || about.kind != Sort::File { return Some(".PKGINFO".into()); }
-    if own(".INSTALL").iter().any(|p| p.cut || p.kind != Sort::File || !r.files.iter().any(|f| f.bytes == p.text)) { return Some(".INSTALL".into()); }
+    let [about] = own(".PKGINFO")[..] else { return None };
+    if about.cut || about.kind != Sort::File || own(".INSTALL").iter().any(|p| p.cut || p.kind != Sort::File) { return None; }
+    let mut v: Vec<Odd> = own(".INSTALL").iter().filter(|p| !r.files.iter().any(|f| f.bytes == p.text)).map(|p| Odd::Script(l.name.clone(), p.text.clone())).collect();
+    // A library of python's has the version of the one there is in its name.
+    let plain = |s: &str| { let n = wish(s).0; n.split_once(".so").map_or_else(|| n.to_owned(), |(a, b)| format!("{}.so{b}", a.replace(|c: char| c.is_ascii_digit(), ""))) };
     let text = String::from_utf8_lossy(&about.text);
-    lines(&text).filter_map(|l| l.split_once('=')).map(|(k, v)| (bare(k), bare(v))).find(|(k, v)| {
-        let key = match *k { "replaces" => "replaces", "conflict" => "conflicts", "provides" => "provides", _ => return false };
-        !r.info.of(&l.name, key).iter().any(|s| wish(s).0 == wish(v).0)
-    }).map(|(k, v)| format!("{k} {v}"))
+    for (k, w) in lines(&text).filter_map(|l| l.split_once('=')).map(|(k, v)| (bare(k), bare(v))) {
+        let (key, new) = match k { "replaces" => ("replaces", Odd::Replaces(crate::formats::clean(w))), "provides" => ("provides", Odd::Provides(crate::formats::clean(w))), _ => continue };
+        if !r.info.of(&l.name, key).iter().any(|s| plain(s) == plain(w)) && !v.contains(&new) { v.push(new); }
+    }
+    Some(v)
 }
 
 /// Builds these packages of it. `before` are those built already that it may need. The folder with the packages goes away with what's returned first.
@@ -159,8 +162,9 @@ pub fn build(r: &Recipe, names: &[String], before: &[Before], p: &Progress, tell
     for file in run.made(names).map_err(|e| bad(&e))? {
         let Some(l) = crate::read::about(&file, &|| p.cancel.load(Relaxed)) else { continue };
         if !names.contains(&l.name) || !is_name(&l.name) || !is_version(&l.version) || made.iter().any(|m| m.name == l.name) { continue; }
-        if let Some(w) = differs(&l, r) { log(&format!("==> {}: {}", l.name, crate::formats::clean(&w))); return Err(Why::Say("构建出的软件包与构建文件不符".into())); }
-        made.push(Built { size: file.metadata().map_err(|e| bad(&e))?.len(), file, sum: l.sum, name: l.name, version: l.version });
+        let Some(odd) = odd(&l, r) else { return Err(Why::Pacman(Trouble::Broken)) };
+        for o in &odd { log(&format!("==> {}: {}", l.name, match o { Odd::Replaces(n) => format!("replaces {n}"), Odd::Provides(n) => format!("provides {n}"), Odd::Script(..) => ".INSTALL".into() })); }
+        made.push(Built { size: file.metadata().map_err(|e| bad(&e))?.len(), file, sum: l.sum, name: l.name, version: l.version, odd });
     }
     stop()?;
     if let Some(n) = names.iter().find(|n| !made.iter().any(|m| m.name == **n)) { return Err(Why::Say(format!("没有构建出 {n}"))); }
@@ -318,11 +322,30 @@ package_two-more() { install -Dm644 /dev/null "$pkgdir/usr/share/two-more"; }
         // With so many in the way it isn't looked for for ever.
         let (b, _) = tried(&hostile("for i in {2..20000}; do : > /build/to/a-$i-1-any.pkg.tar.zst; done", ""), &[]);
         assert!(b.map_or_else(|e| matches!(e, Why::Say(_)), |b| b.1[0].version == "1-1"));
-        // In its place: all of it has to be what the recipe says.
-        for (body, more) in [("", "pkgname=other"), ("", "replaces=(linux)"), ("", "conflicts=(linux)"), ("", "provides=(sudo)"), ("echo 'post_install() { id; }' > \"$startdir/x.install\"; install=x.install", "install=x.install"), ("rm -f /build/to/*; mkfifo /build/to/a-1-1-any.pkg.tar.zst", "PKGEXT=.pkg.tar")] {
+        // What the recipe didn't say is told, but for what it can't be together with.
+        for (body, more, want) in [("", "replaces=(linux)", vec![Odd::Replaces("linux".into())]), ("", "conflicts=(linux)", vec![]), ("", "provides=(sudo sudo)", vec![Odd::Provides("sudo".into())]), ("echo 'post_install() { id; }' > \"$startdir/x.install\"", "install=x.install", vec![Odd::Script("a".into(), b"post_install() { id; }\n".to_vec())])] {
+            let mut r = hostile(body, more);
+            // makepkg wants to see it before it begins.
+            if more.starts_with("install") { r.files.push(File { path: "x.install".into(), bytes: b"# later\n".to_vec(), runs: false }); }
+            let (b, log) = tried(&r, &[]);
+            assert_eq!(b.unwrap_or_else(|e| panic!("{body} {more} {e:?}\n{log}")).1[0].odd, want, "{body} {more}");
+        }
+        // In its place: it has to be what was asked for.
+        for (body, more) in [("", "pkgname=other"), ("rm -f /build/to/*; mkfifo /build/to/a-1-1-any.pkg.tar.zst", "PKGEXT=.pkg.tar")] {
             let (b, log) = tried(&hostile(body, more), &[]);
             assert!(b.is_err(), "{body} {more}\n{log}");
         }
+    }
+    #[test]
+    fn what_a_recipe_has_not_said() {
+        use crate::unpack::Part;
+        let r = recipe("pkgbase = a\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\tprovides = libboost_mpi_python.so\n\tprovides = b=1\n\npkgname = a\n", Known::Fine);
+        let file = |path: &str, text: &str| Part { path: path.into(), kind: Sort::File, mode: 0o644, root: true, more: false, to: String::new(), sum: String::new(), text: text.into(), cut: false };
+        let of = |info: &str, more: Vec<Part>| odd(&List { sum: String::new(), script: String::new(), name: "a".into(), version: "1-1".into(), parts: [vec![file(".PKGINFO", info)], more].concat() }, &r);
+        assert_eq!(of("provides = libboost_mpi_python314.so=1.90.0-64\nprovides = b=2\nconflict = whatever\nreplaces = c<2\nprovides = libboost_mpi.so\nprovides = b1\n", vec![]), Some(vec![Odd::Replaces("c<2".into()), Odd::Provides("libboost_mpi.so".into()), Odd::Provides("b1".into())]));
+        // One of the files that were looked at, or another one.
+        assert_eq!((of("", vec![file(".INSTALL", "package() { :; }")]), of("", vec![file(".INSTALL", "id")])), (Some(vec![]), Some(vec![Odd::Script("a".into(), b"id".to_vec())])));
+        assert_eq!((of("", vec![Part { cut: true, ..file(".INSTALL", "id") }]), of("", vec![file("./.PKGINFO", "")])), (None, None));
     }
     /// With a network it gets to the internet, and to nobody on this computer or beside it.
     #[test]

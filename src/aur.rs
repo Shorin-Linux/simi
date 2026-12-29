@@ -332,7 +332,10 @@ write_srcinfo_content 2>/dev/null
 pub enum Step { /** A file, and where it's from. */ From(String, String), /** Bytes, all of them if known, and bytes a second. */ Load(u64, Option<u64>, u64), Build }
 /// A package that was built: the open file itself, so that nobody can put another one in its place, and what was in it when it was looked at.
 #[derive(Debug)]
-pub struct Built { pub file: fs::File, pub size: u64, pub sum: String, pub name: String, pub version: String }
+pub struct Built { pub file: fs::File, pub size: u64, pub sum: String, pub name: String, pub version: String, /** What the recipe hadn't said, as far as somebody has to know. */ pub odd: Vec<Odd> }
+/// Something about a package that only shows once it's built: that it takes something's place or passes for it, or a script that root runs and that none of the recipe's files is, with the package it's in.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Odd { Replaces(String), Provides(String), Script(String, Vec<u8>) }
 /// Opens something a stranger could have made, which may be no file at all.
 pub fn open(p: &Path) -> Option<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -422,7 +425,7 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[Before], p: &Progress, tel
         // It could have come out differently from what the recipe says.
         let Some(others) = (if let Allowed::Makers(m) = allowed { others(&l, &r.names, m) } else { Some(HashSet::new()) }) else { return odd("?") };
         if let Some(w) = audit::wrong(&audit::Made { parts: &l.parts, name: &l.name, info: &r.info, known: &known, makers: theirs.as_ref(), others: &|s| others.contains(s) }) { return odd(&w); }
-        made.push(Built { size: file.metadata().map_err(|e| other(&e))?.len(), file, sum: l.sum, name: l.name, version: l.version });
+        made.push(Built { size: file.metadata().map_err(|e| other(&e))?.len(), file, sum: l.sum, name: l.name, version: l.version, odd: vec![] });
     }
     if stopped() { return Err(other(&"")); }
     if made.len() != r.names.len() { return Err(Trouble::Other(String::new())); }

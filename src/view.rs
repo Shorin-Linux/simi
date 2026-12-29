@@ -88,9 +88,10 @@ pub fn words(t: &Trouble) -> String {
         Trouble::Offline => "网络连接失败".into(), Trouble::Server => "无法连接软件包服务器".into(), Trouble::Gone => "下载失败，软件包可能已过期".into(), Trouble::Locked => "正在进行另一项安装，请稍后再试".into(), Trouble::Left => "上次安装意外中断".into(), Trouble::Space => "磁盘空间不足".into(), Trouble::Files(None) => "与其他软件的文件冲突".into(), Trouble::Files(Some(p)) => format!("文件已存在：{p}"), Trouble::Write => "写入文件失败".into(), Trouble::Other(s) => format!("pacman：{s}"),
     }
 }
+pub const ODD: &str = "构建出的软件包与构建文件不符";
 pub fn why(w: &Why) -> String {
     match w {
-        Why::Late => "下载失败，请先更新系统".into(), Why::NoAgent => "无法显示密码窗口".into(), Why::Changed => "软件包已有变化，请重新打开".into(), Why::Build => "构建失败".into(), Why::Flat => "Flatpak 出错".into(), Why::Say(s) | Why::Never(s) => s.clone(),
+        Why::Late => "下载失败，请先更新系统".into(), Why::NoAgent => "无法显示密码窗口".into(), Why::Changed => "软件包已有变化，请重新打开".into(), Why::Build => "构建失败".into(), Why::Flat => "Flatpak 出错".into(), Why::Say(s) | Why::Never(s) => s.clone(), Why::Odd(..) => ODD.into(),
         // The log says it all.
         Why::Pacman(Trouble::Other(_)) => "pacman 出错".into(), Why::Pacman(t) => words(t),
     }

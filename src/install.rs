@@ -35,7 +35,7 @@ pub struct Shown { pub file: File, pub stamp: Stamp, pub sum: String, pub name: 
 pub enum Job { File(Shown, Plan), Offer(Box<Offer>) }
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Why { Pacman(Trouble), /** While downloading: the servers have newer versions by now. */ Late, /** Nobody asks for the password. */ NoAgent, /** The file isn't what was shown any more, or the repositories aren't. */ Changed, Build, /** Something flatpak says. */ Flat, /** What there is to say about it, as it's shown. */ Say(String), /** The same, and trying once more wouldn't help. */ Never(String) }
+pub enum Why { Pacman(Trouble), /** While downloading: the servers have newer versions by now. */ Late, /** Nobody asks for the password. */ NoAgent, /** The file isn't what was shown any more, or the repositories aren't. */ Changed, Build, /** Something flatpak says. */ Flat, /** What there is to say about it, as it's shown. */ Say(String), /** The same, and trying once more wouldn't help. */ Never(String), /** What was built isn't quite as its recipe says, and the user has to know: how, and what would have to go for it. */ Odd(Vec<aur::Odd>, Vec<Item>) }
 #[derive(Clone, PartialEq, Debug)]
 pub enum Doing { Prepare, /** Somebody else is installing something. */ Wait, /** Done, of all if known, and bytes a second. */ Load(u64, Option<u64>, u64), Build, Install, /** Removes what was only needed for building. */ Clean }
 #[derive(Clone, PartialEq, Debug)]

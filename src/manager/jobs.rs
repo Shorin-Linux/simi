@@ -10,9 +10,9 @@ use super::build;
 use super::fresh;
 use super::left;
 use super::recipe::{Make, needs};
-use super::tasks::What;
+use super::tasks::{What, may_go};
 use crate::check::{self, Item, Lock};
-use crate::aur::{self, Before, Built, Room, Step};
+use crate::aur::{self, Before, Built, Odd, Room, Step};
 use crate::find;
 use crate::flat;
 use crate::home::{self, New};
@@ -32,7 +32,7 @@ pub enum Work {
     /** From a repository: what, each as `repo/name`, and those that go for it, as the user has agreed to. */ Get { targets: Vec<String>, gone: Vec<Item> },
     /** Updates all that the repositories have, by the lists in our own folder. These may go for something new, as the user has agreed to. */ Renew { cache: PathBuf, gone: Vec<Item> },
     /** From Flathub. */ Flat(String), /** Updates these of flatpak's, each by its full name and whether it's only this user's. */ Flats(Vec<(String, bool)>),
-    /** From the AUR, as it was decided: builds all of it. */ Make { make: Arc<Make>, gone: Vec<Item> },
+    /** From the AUR, as it was decided: builds all of it. What only shows then and is fine as well. */ Make { make: Arc<Make>, gone: Vec<Item>, odd: Vec<Odd> },
     /** A package file, as it was shown. */ File { shown: Shown, gone: Vec<Item> },
     /** An AppImage, which only this user has then, and what has to be installed for it to start. */ Image(Box<Program>, Vec<String>),
     /** Removes a package. What may go with it is what was shown, and these are put into the trash then. */ Drop { name: String, may: Vec<Item>, left: Vec<PathBuf> },
@@ -182,7 +182,7 @@ impl Lanes {
                 }
                 Ok(None)
             }
-            Work::Make { make, gone } => { if make.is_there(&pacman::locals()) { return Ok(None); } session(root)?; made(root.as_mut().unwrap(), make, gone, &way).map(|bad| bad.then(|| script(o.what))) }
+            Work::Make { make, gone, odd } => { if make.is_there(&pacman::locals()) { return Ok(None); } session(root)?; made(root.as_mut().unwrap(), make, gone, odd, &way).map(|bad| bad.then(|| script(o.what))) }
             Work::File { shown, gone } => {
                 if install::stamp(&shown.file) != Some(shown.stamp) { return Err(End::Why(Why::Say("安装包已有变化".into()))); }
                 let l = pacman::locals();
@@ -223,7 +223,7 @@ const NEEDS: (f32, f32) = (0.02, 0.2);
 const BUILT: f32 = 0.85;
 const SOURCES: f32 = 0.7;
 /// Builds what the user has decided about, and installs it. What was only needed for building goes once nothing is left to do.
-fn made(root: &mut Root, m: &Make, gone: &[Item], w: &Way) -> R<bool> {
+fn made(root: &mut Root, m: &Make, gone: &[Item], odd: &[Odd], w: &Way) -> R<bool> {
     let Way { stop, log, tell } = *w;
     let _on = Builds::new();
     let mut built = m.built.lock().unwrap();
@@ -264,9 +264,14 @@ fn made(root: &mut Root, m: &Make, gone: &[Item], w: &Way) -> R<bool> {
         built.push(r.map_err(|e| if stop.is_on() { End::Back } else { End::Why(e) })?);
     }
     let stays: Vec<&Built> = m.parts.iter().zip(built.iter()).flat_map(|(p, b)| b.1.iter().filter(|b| p.stays.contains(&b.name))).collect();
+    let new: Vec<Odd> = stays.iter().flat_map(|b| b.odd.iter().cloned()).collect();
     let l = pacman::locals();
     let p = pacman::plan_files(&stays.iter().map(|b| &b.file).collect::<Vec<_>>(), &l)?;
-    agreed(&p, &stays.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), gone, &l)?;
+    let names: Vec<&str> = stays.iter().map(|b| b.name.as_str()).collect();
+    // What it can't be together with may only show now as well.
+    let go = may_go(&p, &names, &l)?;
+    if !(new.iter().all(|o| odd.contains(o)) && go.iter().all(|g| gone.contains(g))) { return Err(End::Why(Why::Odd(new, go))); }
+    agreed(&p, &names, gone, &l)?;
     let far = p.items.iter().any(|i| i.repo != "local");
     let bad = root.put(w, &stays.iter().map(|b| Sent::of(b)).collect::<Vec<_>>(), &Put { plan: &p.items, keep: &m.keep, gone: &going(gone, &p.conflicts, &l), deps: &m.deps().into_iter().filter(|d| !l.iter().any(|l| l.name == *d)).collect::<Vec<_>>() }, if far { [(BUILT, 0.87), (0.87, 0.93), (0.93, 1.0)] } else { [(BUILT, 0.9), (0.9, 0.9), (0.9, 1.0)] })?;
     built.clear();
@@ -345,7 +350,7 @@ mod tests {
             let mut r = Arc::into_inner(r).unwrap();
             r.files[1].bytes = format!("pkgname={name}\npkgver=1\npkgrel=1\narch=(any)\nmakedepends=({TOOL})\npackage() {{\n  {body}\n  {TOOL} x\n}}\n").into();
             let names = vec![name.to_owned()];
-            Work::Make { make: Arc::new(Make { name: name.into(), own: vec![name.into()], skip: false, parts: vec![super::super::recipe::Part { recipe: Arc::new(r), names: names.clone(), stays: names }], near: near.iter().map(|n| (*n).to_owned()).collect(), keep: vec![], built: Mutex::default() }), gone: vec![] }
+            Work::Make { make: Arc::new(Make { name: name.into(), own: vec![name.into()], skip: false, parts: vec![super::super::recipe::Part { recipe: Arc::new(r), names: names.clone(), stays: names }], near: near.iter().map(|n| (*n).to_owned()).collect(), keep: vec![], built: Mutex::default() }), gone: vec![], odd: vec![] }
         };
         let over = Arc::new((Mutex::new(vec![]), Condvar::new()));
         let window = |name: &str, w: Work| { let (o, n) = (over.clone(), name.to_owned()); let l = Lanes::new(move |_, x| if let News::Over(r) = x { o.0.lock().unwrap().push((n.clone(), format!("{r:?}"))); o.1.notify_all(); }); l.add(1, name.into(), What::Install, w, false); l };
@@ -367,6 +372,38 @@ mod tests {
         assert_eq!(until(3)[2].1, "Ok(None)");
         third.finish();
         assert!(there("c") && !there(TOOL));
+    }
+    /// What its recipe hadn't said, as makepkg makes no list of what's only in a function: nothing goes for it before the user has said so, and nothing is built twice.
+    #[test]
+    #[ignore = "builds and installs packages: only in a system made for that"]
+    fn it_asks_about_what_only_shows_then() {
+        assert!(std::env::var_os("SIMI_BOX").is_some(), "only in a system made for that");
+        let there = |n: &str| pacman::locals().iter().any(|l| l.name == n);
+        let make = |name: &str, more: &str| {
+            let mut r = Arc::into_inner(super::super::recipe::tests::recipe(&format!("pkgbase = {name}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = {name}\n"), super::super::recipe::Known::Fine)).unwrap();
+            r.files[1].bytes = format!("pkgname={name}\npkgver=1\npkgrel=1\narch=(any)\npackage() {{\n  {more}\n  install -Dm644 /dev/null \"$pkgdir/usr/share/{name}\"\n}}\n").into();
+            let names = vec![name.to_owned()];
+            Arc::new(Make { name: name.into(), own: names.clone(), skip: false, parts: vec![super::super::recipe::Part { recipe: Arc::new(r), names: names.clone(), stays: names }], near: vec![], keep: vec![], built: Mutex::default() })
+        };
+        let run = |make: &Arc<Make>, gone: Vec<Item>, odd: Vec<Odd>| {
+            let (to, from) = std::sync::mpsc::channel();
+            let to = Mutex::new(to);
+            let l = Lanes::new(move |_, x| if let News::Over(r) = x { to.lock().unwrap().send(r).unwrap(); });
+            l.add(1, "x".into(), What::Install, Work::Make { make: make.clone(), gone, odd }, false);
+            let r = from.recv().unwrap();
+            l.finish();
+            r
+        };
+        assert!(run(&make("old", ""), vec![], vec![]).is_ok());
+        let m = make("new", "conflicts=(old); replaces=(old); provides=(sudo)");
+        let (odd, go) = (vec![Odd::Replaces("old".into()), Odd::Provides("sudo".into())], vec![item("old")]);
+        for (gone, some) in [(vec![], vec![]), (go.clone(), vec![]), (vec![], odd.clone()), (go.clone(), odd[..1].to_vec()), (vec![Item { version: "2-1".into(), ..item("old") }], odd.clone())] {
+            let r = run(&m, gone, some);
+            assert!(matches!(&r, Err(End::Why(Why::Odd(o, g))) if o.iter().all(|x| odd.contains(x)) && o.len() == 2 && *g == go), "{r:?}");
+            assert!(there("old") && !there("new") && m.built.lock().unwrap().len() == 1);
+        }
+        assert!(run(&m, go, odd).is_ok());
+        assert!(!there("old") && there("new"));
     }
     #[test]
     fn who_goes_first() {

@@ -9,6 +9,7 @@ use super::state::{Act, Manager, Strip};
 use super::tasks::Quit;
 use super::tone::Tone;
 use super::view::{El, HEAD, Kindly, LINE, ends, scroll_bar, t, turning};
+use crate::aur::Odd;
 use crate::formats::is_unseen;
 use crate::install::Why;
 
@@ -54,6 +55,8 @@ pub fn sheets(v: &[Arc<Recipe>]) -> Vec<Sheet> {
         f.into_iter().map(|f| Sheet { name: if v.len() > 1 { format!("{}/{}", r.base, f.path) } else { f.path.clone() }, lines: lines(f) })
     }).collect()
 }
+/// The scripts among what only showed once it was built.
+pub fn scripts(v: &[Odd]) -> Vec<Sheet> { v.iter().filter_map(|o| if let Odd::Script(n, b) = o { Some(Sheet { name: format!("{n}/.INSTALL"), lines: lines(&File { path: String::new(), bytes: b.clone(), runs: false }) }) } else { None }).collect() }
 fn lines(f: &File) -> Vec<String> {
     let Some(s) = f.text() else { return vec![format!("二进制文件，{}", bowu_core::human_size(f.bytes.len() as u64))] };
     let mut v: Vec<String> = s.split('\n').take(MOST).map(seen).collect();

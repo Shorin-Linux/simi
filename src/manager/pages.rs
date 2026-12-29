@@ -11,6 +11,7 @@ use super::state::{self, Act, Manager, Strip};
 use super::tasks::{At, Decide, Found, Said, Task, What};
 use super::tone::Tone;
 use super::view::{El, HEAD, Kindly, LINE, Rect, SAFE, button, alarm, danger, ends, face, facts, files, flat, said, scroll_bar, sign, small, t, title, turning};
+use crate::aur::Odd;
 use crate::install::Why;
 use crate::view::join;
 
@@ -124,11 +125,14 @@ fn decide(s: &Manager, l: &Tone, e: El, k: &Task, d: &Decide) -> El {
             (false, Said::Judged(j)) => { let (n, c) = level(j.level); v.push(("依赖", said(std::iter::once(format!("{name}\n{n}")).chain(j.found.iter().filter(|f| f.0 <= Kind::Odd).map(|f| f.1.clone())).collect::<Vec<_>>().join("\n"), c))); }
         }
     }
+    for (n, w) in [("额外替换", pick(&d.odd, |o| if let Odd::Replaces(n) = o { Some(n) } else { None })), ("额外提供", pick(&d.odd, |o| if let Odd::Provides(n) = o { Some(n) } else { None })), ("额外脚本", pick(&d.odd, |o| if let Odd::Script(n, _) = o { Some(n) } else { None }))] { if !w.is_empty() { v.push((n, said(w, l.amber))); } }
     if !d.go.is_empty() { v.push(("替换", said(d.go.iter().map(|g| format!("{} {}", g.name, g.version)).collect::<Vec<_>>().join("\n"), l.ink))); }
     v.push(files(l));
     let bad = match d.said.first() { Some((_, true, Said::Judged(j))) => [(Kind::Bad, "危险内容", l.red), (Kind::Odd, "可疑内容", l.amber)].into_iter().filter_map(|(k, n, c)| Some(alarm(l, n, &all(j, k)?, c))).collect(), _ => vec![] };
+    let bad = bad.into_iter().chain((!d.odd.is_empty()).then(|| t(crate::view::ODD, l.amber).bold().line(LINE).cut(Cut::Wrap(4)).w_full()));
     e.children(words).children(bad).child(facts(l, v))
 }
+fn pick(v: &[Odd], f: fn(&Odd) -> Option<&String>) -> String { v.iter().filter_map(f).map(String::as_str).collect::<Vec<_>>().join("\n") }
 /// What there's to say about everything of that kind that was found.
 fn all(v: &Verdict, k: Kind) -> Option<String> { let v: Vec<&str> = v.found.iter().filter(|f| f.0 == k).map(|f| &*f.1).collect(); (!v.is_empty()).then(|| v.join("\n")) }
 /// The program itself, or what's known of it if it's in no list.
