@@ -66,6 +66,8 @@ fn main() {
         _ => {}
     }
     let link = flat::link(&a.to_string_lossy());
+    // Kept to the end, whatever is still going on without a window.
+    let _place = if link.is_some() { let Some(p) = flat::place_for(&a.to_string_lossy()) else { return }; p } else { None };
     let path = a.to_str().and_then(bowu_core::from_uri).unwrap_or_else(|| PathBuf::from(&a));
     let path = if link.is_some() { path } else { std::path::absolute(&path).unwrap_or(path) };
     // Nobody else of this user's may look over our shoulder, or into the pipe that leads to root.

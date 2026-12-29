@@ -320,13 +320,34 @@ fn step(l: &str) -> Option<(usize, usize, Option<f32>, u64)> {
 
 /// Everything that's installed in one of the two places.
 fn refs(user: bool) -> Option<Vec<String>> { let s = ask(&["list", side(user), "--all", "--columns=ref"]); s.fine.then(|| s.out.lines().map(|l| bare(l).to_owned()).filter(|l| !l.is_empty()).collect()) }
-/// Only one at a time, or one that's cancelled could take away what another has just installed. As long as the file is there.
-fn alone() -> Option<File> {
+/// Where several of these windows know of each other.
+fn desk() -> PathBuf {
     let d = stand().or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)).filter(|p| p.is_dir()).unwrap_or_else(crate::install::logs);
     fs::create_dir_all(&d).ok();
-    let f = File::options().append(true).create(true).open(d.join("simi-flatpak.lock")).ok()?;
+    d
+}
+/// Only one at a time, or one that's cancelled could take away what another has just installed. As long as the file is there.
+fn alone() -> Option<File> {
+    let f = File::options().append(true).create(true).open(desk().join("simi-flatpak.lock")).ok()?;
     f.try_lock().ok()?;
     Some(f)
+}
+/// A page can open as many links as it likes, but only so many have a window at once.
+const LINKS: usize = 5;
+/// The same link again so soon is the same press.
+const AGAIN: Duration = Duration::from_secs(2);
+/// A link's place among them, as long as the file is there. None if it gets no window. Within it none if that can't be told.
+pub fn place_for(link: &str) -> Option<Option<File>> {
+    let (d, mut free) = (desk(), None);
+    for i in 0..LINKS {
+        let Ok(mut f) = File::options().read(true).append(true).create(true).open(d.join(format!("simi-link-{i}.lock"))) else { return Some(None) };
+        if f.try_lock().is_ok() { free = free.or(Some(f)); continue; }
+        let mut s = String::new();
+        if f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t < AGAIN)) && f.read_to_string(&mut s).is_ok() && s == link { return None; }
+    }
+    let mut f = free?;
+    f.set_len(0).and_then(|()| f.write_all(link.as_bytes())).ok();
+    Some(Some(f))
 }
 
 /// What it may ask, with yes for an answer. Everything else is about something nobody has seen here, such as another program in this one's place.
@@ -520,6 +541,29 @@ pub mod tests {
         for s in [&whole[..whole.len() - 1], "flatpak+https://dl.flathub.org/repo/flathub.flatpakrepo", &format!("flatpak+https://dl.flathub.org/repo/{id}.flatpakref"), &format!("flatpak+https://dl.flathub.org/repo/appstream/./{id}.flatpakref"), &format!("flatpak+https://dl.flathub.org/repo/../repo/appstream/{id}.flatpakref"), &format!("flatpak+https://dl.flathub.org/beta-repo/appstream/{id}.flatpakref"), &whole.replace("flatpakref", "FlatpakRef"), &whole.replace("appstream", "Appstream")] { assert_eq!(link(s), Some(None), "{s}"); }
         // Those are for files, whatever they're called.
         for s in ["", "x", "/a/flatpak+https:/x", "./flatpak+x:y", &format!(" {whole}"), &whole["flatpak+".len()..], &format!("file:///{whole}"), "flatpak:x", "appstream://a.b.c", "/a/b.flatpakref"] { assert_eq!(link(s), None, "{s}"); }
+    }
+    #[test]
+    fn many_links() {
+        let d = stand_in(&[]);
+        let a = place_for("a").unwrap().unwrap();
+        // The same press, and later on another one.
+        assert!(place_for("a").is_none());
+        let old = std::time::SystemTime::now() - AGAIN;
+        a.set_modified(old).unwrap();
+        let mut all = vec![a, place_for("a").unwrap().unwrap()];
+        for l in ["", "b", "ab"] { all.push(place_for(l).unwrap().unwrap()); }
+        assert!(all.len() == LINKS && place_for("c").is_none());
+        // One that's closed makes room, and what it had doesn't count any more.
+        all.remove(3);
+        assert!(place_for("ab").is_none());
+        let b = place_for("b").unwrap().unwrap();
+        assert!(place_for("c").is_none() && place_for("b").is_none());
+        drop((all, b));
+        assert!((0..LINKS).all(|i| place_for(&i.to_string()).unwrap().is_some()));
+        // Where nothing can be kept, it goes on without.
+        for i in 0..LINKS { fs::remove_file(d.path().join(format!("simi-link-{i}.lock"))).unwrap(); }
+        fs::create_dir(d.path().join("simi-link-0.lock")).unwrap();
+        assert!(place_for("a").unwrap().is_none());
     }
     /// Links have an entry of their own, so files stay with one that never gets an address.
     #[test]
