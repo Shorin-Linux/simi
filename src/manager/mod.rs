@@ -13,6 +13,7 @@ mod left;
 mod menu;
 pub mod own;
 mod pics;
+mod picture;
 mod build;
 mod pages;
 mod recipe;
