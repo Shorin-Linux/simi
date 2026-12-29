@@ -166,13 +166,14 @@ fn sum(b: &[u8]) -> Option<String> {
 }
 
 /// Fetches a recipe and looks it over. None if it isn't one to be offered.
-pub fn fetch(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed) -> Result<Option<Recipe>, Miss> {
+pub fn fetch(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed) -> Result<Option<Recipe>, Miss> { fetch_by(place, l, names, allowed, &|n| web::get(&format!("{}/cgit/aur.git/plain/{}?h={}", place.url(), bowu_core::escape(n.as_bytes()), l.base), SMALL, 20)) }
+/// `file` gets one of its files.
+fn fetch_by(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed, file: &(dyn Fn(&str) -> Result<Vec<u8>, Miss> + Sync)) -> Result<Option<Recipe>, Miss> {
     let no = |why: &str| { if cfg!(test) { println!("  {} {}: {why}", place.name(), l.base); } Ok(None) };
     // One it hasn't looked at yet is no better than the AUR's.
     if place == Place::Vaur && l.score.is_none_or(|s| s > ODD) { return no("没有评分或评分太高"); }
     // Whoever takes over a package can put anything in it.
     if match allowed { Allowed::Row(r) => !r.keepers.iter().any(|k| *k == l.keeper), Allowed::Makers(_) => place == Place::Aur } { return no(&format!("维护者现在是 {}", l.keeper)); }
-    let file = |n: &str| web::get(&format!("{}/cgit/aur.git/plain/{}?h={}", place.url(), bowu_core::escape(n.as_bytes()), l.base), SMALL, 20);
     let some = |r: Result<Vec<u8>, Miss>| match r { Ok(b) => Ok(Some(b)), Err(Miss::Gone) => Ok(None), Err(e) => Err(e) };
     // Both at once: each takes a second.
     let (build, said) = std::thread::scope(|s| { let a = s.spawn(|| file(".SRCINFO")); (file("PKGBUILD"), a.join().unwrap_or(Err(Miss::Down))) });
@@ -216,7 +217,7 @@ impl Recipe {
             l.strip_prefix("build").is_some_and(|r| r.trim_start().starts_with(['(', '{'])) || l.split(|c: char| !c.is_ascii_alphanumeric() && !"_+-".contains(c)).any(|w| TOOLS.contains(&w.trim_start_matches(['-', '+'])))
         })
     }
-    pub fn makes(&self) -> bool { self.files.iter().filter(|f| f.0 == "PKGBUILD").any(|f| Self::has_tools(&String::from_utf8_lossy(&f.1))) }
+    fn makes(&self) -> bool { self.files.iter().filter(|f| f.0 == "PKGBUILD").any(|f| Self::has_tools(&String::from_utf8_lossy(&f.1))) }
     /// The sums of what pacman is to run as root.
     fn scripts(&self) -> Vec<String> { let n = self.info.scripts(); self.files.iter().filter(|f| n.contains(&f.0)).filter_map(|f| sum(&f.1)).collect() }
     fn write(&self, d: &Path) -> std::io::Result<()> {
@@ -240,6 +241,12 @@ fn room() -> std::io::Result<TempDir> {
     TempDir::new(&d)
 }
 
+/// All that's needed for building these.
+pub fn wants(v: &[Recipe]) -> Vec<String> {
+    let mut needs: Vec<String> = v.iter().flat_map(|r| r.info.needs(&r.names)).collect();
+    if v.iter().any(Recipe::makes) { needs.push("base-devel".into()); }
+    needs
+}
 /// What others need, each before those that need it. None if that can't be.
 pub fn in_order(mut v: Vec<Recipe>) -> Option<Vec<Recipe>> {
     let mut out = vec![];
@@ -527,6 +534,51 @@ mod tests {
         assert_eq!(order(vec![r("a", &["x", "liby.so"]), r("x", &["liby.so"]), r("y", &[])]).unwrap(), ["y", "x", "a"]);
         assert_eq!(order(vec![r("a", &["b"]), r("b", &["a"])]), None);
         assert_eq!(order(vec![r("b", &["a>=3"]), r("a", &["a"])]).unwrap(), ["b", "a"]);
+        // What's in base-devel only if one of them does more than packing.
+        let with = |r: Recipe, s: &str| Recipe { files: vec![("PKGBUILD".into(), s.into()), ("a.txt".into(), "build() {".into())], ..r };
+        assert_eq!(wants(&[with(r("a", &["x"]), "package() {\n  :\n}\n"), r("b", &["y"])]), ["x", "y"]);
+        assert_eq!(wants(&[r("a", &["x"]), with(r("b", &["y"]), "build() {\n  make\n}\n")]), ["x", "y", "base-devel"]);
+    }
+    /// Really built, each with those before it: what it needs itself, and what those need.
+    #[test]
+    fn with_what_was_built_before() {
+        if !can_shut_in() || Command::new("fakeroot").arg("true").status().is_err() { return; }
+        let row = Row::default();
+        let r = |name: &str, needs: &str, does: &str| {
+            let info = Info::read(&format!("pkgbase = {name}\npkgver = 1\npkgrel = 1\narch = any\n{}\npkgname = {name}\n", needs.split_whitespace().map(|n| format!("\tdepends = {n}\n")).collect::<String>())).unwrap();
+            let pk = format!("pkgname={name}\npkgver=1\npkgrel=1\narch=(any)\ndepends=({needs})\npackage() {{\n  install -d \"$pkgdir/usr/share/simi-test\"\n  cd \"$pkgdir/usr/share/simi-test\"\n  {does}\n}}\n");
+            Recipe { place: Place::Aur, names: vec![name.into()], info, files: vec![("PKGBUILD".into(), pk.into_bytes())], row: Some(row.clone()) }
+        };
+        let there = "/usr/share/simi-test";
+        // The last one needs the first as well, without saying so. The other one isn't needed by any.
+        let v = in_order(vec![r("simi-c", "simi-b", &format!("cat {there}/a {there}/b > c; ls {there} | grep -c other >> c || :")), r("simi-b", "simi-a", &format!("sed s/a/b/ {there}/a > b")), r("simi-a", "", "echo a > a"), r("simi-other", "", "echo x > other")]).unwrap();
+        let mut built: Vec<Room> = vec![];
+        for r in &v {
+            let before: Vec<_> = v.iter().zip(&built).collect();
+            let log = Mutex::new(String::new());
+            let b = build(r, &Allowed::Row(&row), &before, &Progress::default(), &|_| {}, &|l| { let mut s = log.lock().unwrap(); s.push_str(l); s.push('\n'); });
+            built.push(b.unwrap_or_else(|e| panic!("{} {e:?} {}", r.names[0], log.lock().unwrap())));
+        }
+        let i = v.iter().position(|r| r.names[0] == "simi-c").unwrap();
+        let l = crate::read::list(&built[i].1[0].file, &|| false).unwrap();
+        assert_eq!(String::from_utf8_lossy(&l.parts.iter().find(|p| p.path.ends_with("/c")).unwrap().text), "a\nb\n0\n");
+    }
+    /// Whoever takes over a package, and what it has root run, on VAUR as well as in the AUR.
+    #[test]
+    fn who_keeps_it_and_what_root_runs() {
+        if !can_shut_in() { return; }
+        let ask = |place: Place, keeper: &str, script: &str, makers: bool| {
+            let pk = "pkgname=a\npkgver=1\npkgrel=1\narch=(any)\ninstall=a.install\npackage() {\n  :\n}\n";
+            let row = Row { keepers: vec!["me".into()], sums: vec![sum(b"post_install() {\n  known\n}\n").unwrap()[..32].into()], ..row("a.com") };
+            let l = Listed { name: "a".into(), base: "a".into(), url: String::new(), keeper: keeper.into(), score: Some(1.0) };
+            let file = |n: &str| Ok(match n { "PKGBUILD" => pk.into(), ".SRCINFO" => b"pkgbase = a\npkgver = 1\npkgrel = 1\narch = any\ninstall = a.install\n\npkgname = a\n".to_vec(), "a.install" => format!("post_install() {{\n  {script}\n}}\n").into_bytes(), _ => return Err(Miss::Gone) });
+            fetch_by(place, &l, vec!["a".into()], &if makers { Allowed::Makers(&[]) } else { Allowed::Row(&row) }, &file).unwrap().is_some()
+        };
+        for p in [Place::Vaur, Place::Aur] {
+            assert!(ask(p, "me", ":", false) && ask(p, "me", "known", false), "{}", p.name());
+            assert!(!ask(p, "other", ":", false) && !ask(p, "", "known", false) && !ask(p, "me", "evil", false), "{}", p.name());
+        }
+        assert!(ask(Place::Vaur, "other", ":", true) && !ask(Place::Vaur, "me", "known", true) && !ask(Place::Aur, "me", ":", true));
     }
     #[test]
     fn as_a_browser() {

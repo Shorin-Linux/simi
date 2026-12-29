@@ -200,9 +200,7 @@ fn need(d: &str, have: &[Recipe]) -> Result<Option<Recipe>, Miss> {
 fn to_build(r: Option<&Row>, main: &str, mut recipes: Vec<Recipe>, near: Vec<String>, makers: &[String], locals: &[Local]) -> Result<Option<Answer>, Miss> {
     let (new, needs, plan) = loop {
         let new: Vec<Local> = recipes.iter().flat_map(|r| r.names.iter().map(|n| r.info.as_local(n))).collect();
-        let mut needs: Vec<String> = recipes.iter().flat_map(|r| r.info.needs(&r.names)).collect();
-        if recipes.iter().any(Recipe::makes) { needs.push("base-devel".into()); }
-        let mut needs = pacman::missing(&needs, locals);
+        let mut needs = pacman::missing(&aur::wants(&recipes), locals);
         needs.retain(|d| !new.iter().any(|n| crate::versions::fits(&n.name, &n.version, &n.provides, d)));
         needs.extend(near.iter().cloned());
         let plan = if needs.is_empty() { Ok(Plan::default()) } else { pacman::plan(&needs, locals) };
