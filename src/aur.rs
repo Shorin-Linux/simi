@@ -259,7 +259,11 @@ fn jail_with(d: &Path, with: bool) -> Command {
     let mut c = Command::new("/usr/bin/nice");
     c.args(["-n", "10", "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv"]);
     // As if it were installed already.
-    if with { c.args(["--overlay-src", "/usr", "--overlay-src"]).arg(d.join(WITH).join("usr")).args(["--ro-overlay", "/usr"]); } else { c.args(["--ro-bind", "/usr", "/usr"]); }
+    let more: Vec<_> = with.then(|| fs::read_dir(d.join(WITH).join("usr")).ok()).flatten().into_iter().flatten().flatten().map(|f| (Path::new("/usr").join(f.file_name()), f.path())).collect();
+    // Each folder on its own, if they're all there: another disk at /usr/local would keep all of it from being laid over.
+    let each = more.iter().all(|(to, _)| to.symlink_metadata().is_ok_and(|m| m.is_dir()));
+    if each { c.args(["--ro-bind", "/usr", "/usr"]); for (to, f) in &more { c.arg("--overlay-src").arg(to).arg("--overlay-src").arg(f).arg("--ro-overlay").arg(to); } }
+    else { c.args(["--overlay-src", "/usr", "--overlay-src"]).arg(d.join(WITH).join("usr")).args(["--ro-overlay", "/usr"]); }
     c.args(["--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64"]);
     for f in ["/opt", "/etc/makepkg.conf", "/etc/makepkg.conf.d", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/etc/ssl/certs", "/etc/ca-certificates", "/etc/fonts", "/etc/alternatives", "/etc/java-openjdk", "/var/lib/pacman/local"] { c.args(["--ro-bind-try", f, f]); }
     c.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind"]).arg(d).args(["/build", "--ro-bind"]).arg(d.join("pacman.conf")).args(["/etc/pacman.conf", "--chdir", "/build/recipe"]);

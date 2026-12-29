@@ -278,6 +278,22 @@ mod tests {
         assert_eq!(alike("-bin")[0], "-bin");
     }
 
+    /// Really installs a row's program, for a system that's only there for that. With `SIMI_KEPT` it was built before, as if it couldn't be installed then.
+    #[test]
+    #[ignore = "installs something"]
+    fn installs() {
+        assert!(std::env::var_os("SIMI_BOX").is_some(), "not here");
+        let (row, locals) = (std::env::var("SIMI_ROWS").unwrap(), pacman::locals());
+        let Answer::Offer(o) = by_table(table::all().into_iter().find(|r| r.title == row).unwrap(), &locals) else { panic!() };
+        println!("{} | {:?} | {:?}", o.name, o.but, o.targets);
+        if std::env::var_os("SIMI_KEPT").is_some() {
+            let mut b: Vec<aur::Room> = vec![];
+            for r in &o.recipes { let n = aur::build(r, &r.allowed(&o.makers), &o.recipes.iter().zip(&b).collect::<Vec<_>>(), &Default::default(), &|_| {}, &|_| {}).unwrap(); b.push(n); }
+            *o.built.lock().unwrap() = b;
+        }
+        let n = crate::install::start(crate::install::Job::Offer(o), false, Arc::default(), |n| println!("{n:?}")).join().unwrap();
+        assert!(matches!(n, crate::install::News::Done(..)), "{}", std::fs::read_to_string(crate::install::log_file()).unwrap_or_default());
+    }
     /// Every row as it is right now, `SIMI_ROWS` for only those with this in them, on a system that has nothing but Arch's own repositories. Says what doesn't work any more, which is no mistake of the program.
     #[test]
     #[ignore = "asks the servers and pacman"]
