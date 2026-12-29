@@ -442,9 +442,10 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
     let first = |d: &Draft| !is_aur(d) || d.rec.mark == 0 && d.rec.votes >= KNOWN;
     let same = |i: u32, d: &Draft| !is_aur(d) || listed.contains(&i) || d.rec.mark == 0 || d.rec.mark == UNSEEN && d.rec.votes >= KNOWN;
     let mut groups: HashMap<u32, Vec<u32>> = HashMap::new();
-    for i in 0..v.len() as u32 { let r = g.of(i); if r != i || place.contains_key(&i) || i >= flat { let l = groups.entry(r).or_insert_with(|| vec![r]); if r != i { l.push(i); } } }
+    let intro: HashMap<&str, (&str, Option<&str>)> = front::intro().collect();
+    for i in 0..v.len() as u32 { let r = g.of(i); if r != i || place.contains_key(&i) || i >= flat || intro.contains_key(v[i as usize].name.as_str()) { let l = groups.entry(r).or_insert_with(|| vec![r]); if r != i { l.push(i); } } }
     for (i, d) in v.iter_mut().enumerate() { d.rec.lead = i as u32; }
-    let (mut common, intro): (Vec<_>, HashMap<&str, (&str, Option<&str>)>) = (vec![], front::intro().collect());
+    let mut common = vec![];
     for l in groups.values_mut() {
         // What isn't safe comes last. The others are as our list has them, and what isn't in it only comes before Flathub if somebody has looked at it and many know it.
         l.sort_by_key(|i| { let d = &v[*i as usize]; let k = match sources[d.rec.source as usize].kind { Kind::Repo => 0, Kind::Aur if first(d) => 1, Kind::Flat => 2, Kind::Aur => 3 }; (!matches!(d.rec.mark, 0 | UNSEEN), place.get(i).map_or(usize::MAX, |p| p.1), k, d.rec.mark == UNSEEN, if k % 2 == 1 { u32::MAX - d.rec.votes } else { 0 }, *i) });
@@ -466,8 +467,8 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
             if d.rec.cat == 0 { d.rec.cat = cat; }
             if d.title.is_empty() { (d.title, d.alias) = (known.title.clone(), known.alias.clone()); }
             if d.about.is_empty() { d.about = about.clone(); }
-            // The whole name still finds it.
-            if let Some(short) = told.and_then(|t| t.1) { let long = std::mem::replace(&mut d.title, short.into()); if d.alias.is_empty() { d.alias = long; } }
+            // The whole name still finds it, and so does its translation.
+            if let Some(short) = told.and_then(|t| t.1) { let long = std::mem::replace(&mut d.title, short.into()); if d.alias.is_empty() { d.alias = long; } else if d.alias != long { d.alias = format!("{} {long}", d.alias); } }
             if let Some(r) = row.map(|n| &front[n]) { if d.alias.is_empty() { d.alias = known.alias.clone(); } d.title = r.title.clone(); d.about = r.about.clone(); d.rec.cat = r.cat; d.rec.flags |= PROGRAM | COMMON; }
         }
     }
@@ -603,6 +604,15 @@ mod tests {
     }
     /// By name: all sources of the program, as a card offers them.
     fn sources<'a>(v: &'a [Draft], n: &str) -> Vec<&'a str> { let mut i = v.iter().find(|d| d.name == n).unwrap().rec.lead; let mut l = vec![]; while i != NONE { l.push(v[i as usize].name.as_str()); i = v[i as usize].rec.next; } l }
+    /// What it's called in another language can still be searched for.
+    #[test]
+    fn it_has_the_name_everybody_uses() {
+        let from = [(Kind::Repo, "extra"), (Kind::Flat, "Flathub")].map(|(kind, n)| Source { kind, name: n.into() });
+        let d = |name: &str, title: &str, alias: &str, source: u8| Draft { name: name.into(), title: title.into(), alias: alias.into(), rec: Rec { source, next: NONE, flags: PROGRAM, ..Default::default() }, ..Default::default() };
+        let mut v = vec![d("gimp", "GNU 图像处理程序", "GNU Image Manipulation Program", 0), d("konsole", "Konsole 命令行终端", "Konsole", 0), d("org.onlyoffice.desktopeditors", "ONLYOFFICE Desktop Editors", "ONLYOFFICE Desktop Editors", 1)];
+        arrange(&from, &mut v, 2, &[vec![]]);
+        assert_eq!(v.iter().map(|d| (d.title.as_str(), d.alias.as_str())).collect::<Vec<_>>(), [("GIMP", "GNU Image Manipulation Program GNU 图像处理程序"), ("Konsole", "Konsole Konsole 命令行终端"), ("ONLYOFFICE", "ONLYOFFICE Desktop Editors")]);
+    }
     #[test]
     fn nobody_pushes_in_before_flathub() {
         let from = [(Kind::Aur, "AUR"), (Kind::Flat, "Flathub")].map(|(kind, n)| Source { kind, name: n.into() });

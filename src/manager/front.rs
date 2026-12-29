@@ -20,7 +20,7 @@ fn rows(s: &str) -> Vec<Row> {
         (!title.is_empty() && !from.is_empty()).then(|| Row { cat, title: title.into(), about: about.into(), from })
     }).collect()
 }
-/// What programs from Flathub are, for those that don't say it in Chinese themselves, and what they're called for short if their own name is long.
+/// What programs are, for those that don't say it in Chinese themselves, and what they're called if their own name is long, or a translation that nobody uses.
 pub fn intro() -> impl Iterator<Item = (&'static str, (&'static str, Option<&'static str>))> { told(INTRO) }
 fn told(s: &str) -> impl Iterator<Item = (&str, (&str, Option<&str>))> {
     s.lines().filter(|l| !l.starts_with('#')).filter_map(|l| {

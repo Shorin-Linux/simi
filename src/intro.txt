@@ -1,4 +1,4 @@
-# 软件的中文介绍（草稿）：Flathub 名称 | 介绍 | 短名称。不在常用名单里、自己又没有中文介绍的软件用。短名称可以不写，名称太长、卡片上放不下时才用。
+# 软件的中文介绍（草稿）：Flathub 名称或软件包名称 | 介绍 | 短名称。介绍给不在常用名单里、自己又没有中文介绍的软件用。短名称可以不写，名称太长、卡片上放不下，或者没有人用译名时才写，原来的名称仍然能搜到。
 com.brave.Browser | 自带广告拦截的浏览器
 app.zen_browser.zen | 基于 Firefox 的浏览器
 io.github.Faugus.faugus-launcher | 运行 Windows 游戏
@@ -29,9 +29,28 @@ com.rtosta.zapzap | WhatsApp 客户端
 com.mojang.Minecraft | 我的世界官方启动器
 it.mijorus.gearlever | 管理 AppImage
 net.cozic.joplin_desktop | 开源笔记
-org.gnome.NetworkDisplays | 无线投屏
+org.gnome.NetworkDisplays | 无线投屏 | GNOME Network Displays
 me.proton.Pass | 密码管理
 org.onlyoffice.desktopeditors | 开源办公套件 | ONLYOFFICE
 org.jellyfin.JellyfinDesktop | 影音库客户端
 com.anydesk.Anydesk | 远程桌面
 com.mattjakeman.ExtensionManager | 管理 GNOME 扩展
+gimp | 图像编辑 | GIMP
+librewolf | 注重隐私的浏览器 | LibreWolf
+konsole | 终端 | Konsole
+dolphin | 文件管理器 | Dolphin
+kate | 文本编辑器 | Kate
+okular | 文档查看器 | Okular
+gwenview | 图像查看器 | Gwenview
+haruna | 视频播放器 | Haruna
+filelight | 查看磁盘占用 | Filelight
+kcalc | 计算器 | KCalc
+kolourpaint | 画图 | KolourPaint
+nextcloud-client | 同步 Nextcloud 文件 | Nextcloud
+pika-backup | 备份文件 | Pika Backup
+deja-dup | 备份文件 | Déjà Dup
+resources | 查看系统资源 | Resources
+shortwave | 网络收音机 | Shortwave
+railway | 查询火车时刻 | Railway
+de.schmidhuberj.DieBahn | 查询火车时刻 | Railway
+org.gnome.DejaDup | 备份文件 | Déjà Dup
