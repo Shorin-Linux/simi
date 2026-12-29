@@ -105,8 +105,11 @@ fn by_name(names: &[String], makers: &[String], locals: &[Local]) -> Answer {
     Answer::None
 }
 
-/// Those that no repository has a package for.
-fn nobodys(names: &[String], there: &[There]) -> Vec<String> { names.iter().filter(|n| !there.iter().any(|t| t.name == **n)).cloned().collect() }
+/// Those that no repository has a package for. One called `-bin` is the same program with the same files, and couldn't be beside it.
+fn nobodys(names: &[String], there: &[There]) -> Vec<String> {
+    fn root(n: &str) -> &str { n.strip_suffix("-bin").unwrap_or(n) }
+    names.iter().filter(|n| !there.iter().any(|t| root(&t.name) == root(n))).cloned().collect()
+}
 
 /// Whose it is, by all it says about itself.
 pub fn makers(f: &Facts) -> Vec<String> {
@@ -267,7 +270,8 @@ mod tests {
         assert_eq!(matched(["foo", "", "a <a@qq.com>"], &[["foo", "https://im.qq.com/foo"]]), None);
         assert_eq!(matched(["foo", "", ""], &[["foo", ""]]), None);
         // Then one from elsewhere may not take its place.
-        assert_eq!(nobodys(&alike("sudo")[..2], &[There { name: "sudo".into(), url: "https://www.sudo.ws".into(), ..Default::default() }]), ["sudo-bin"]);
+        let left = |name: &str, has: &str| nobodys(&alike(name), &[There { name: has.into(), url: "https://www.sudo.ws".into(), ..Default::default() }]);
+        assert!(!left("sudo", "sudo").iter().any(|n| ["sudo", "sudo-bin"].contains(&n.as_str())) && left("upscayl", "upscayl-bin") == left("upscayl", "upscayl") && left("sudo", "sudo-rs") == alike("sudo"));
         // The vendor alone isn't enough either.
         assert_eq!(matched(["obsidian-server", "https://obsidian.md", ""], &[["obsidian", "https://obsidian.md"]]), None);
     }
