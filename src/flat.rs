@@ -309,9 +309,9 @@ fn step(l: &str) -> Option<(usize, usize, Option<f32>, u64)> {
     (i >= 1 && i <= all).then(|| (i, all, of, done.and_then(|d| bytes(d.1.trim().split_once("/s")?.0)).unwrap_or(0)))
 }
 
-/// Everything that's installed, only in one of the two places if that's asked for.
-fn refs(user: Option<bool>) -> Option<Vec<String>> { let s = ask(&[&["list", "--all", "--columns=ref"][..], &user.map(side).into_iter().collect::<Vec<_>>()].concat()); s.fine.then(|| s.out.lines().map(|l| bare(l).to_owned()).filter(|l| !l.is_empty()).collect()) }
-/// Only one at a time, or one that's cancelled could take away what another has just begun to use. As long as the file is there.
+/// Everything that's installed in one of the two places.
+fn refs(user: bool) -> Option<Vec<String>> { let s = ask(&["list", side(user), "--all", "--columns=ref"]); s.fine.then(|| s.out.lines().map(|l| bare(l).to_owned()).filter(|l| !l.is_empty()).collect()) }
+/// Only one at a time, or one that's cancelled could take away what another has just installed. As long as the file is there.
 fn alone() -> Option<File> {
     let d = stand().or_else(|| std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)).filter(|p| p.is_dir()).unwrap_or_else(crate::install::logs);
     fs::create_dir_all(&d).ok();
@@ -325,7 +325,7 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
     let _one = alone().ok_or(Some(Why::Pacman(Trouble::Locked)))?;
     tell(News::Begun);
     tell(News::Now(Doing::Prepare, 0.0, true));
-    let before = refs(None).ok_or(Some(Why::Flat))?;
+    let before = refs(t.remote.user).ok_or(Some(Why::Flat))?;
     // It waits until it may, and it's this one that may then.
     let mut c = Command::new("/bin/sh");
     c.args(["-c", "read -r _ && exec \"$@\"", "sh"]).arg(program("flatpak")).args(["install", side(t.remote.user), "-y", &t.remote.name, &t.what]).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -375,9 +375,9 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
     if parts.is_empty() { parts = t.parts.clone(); }
     // The part that does it for all users finishes what it's at.
     let late = full.filter(|_| !refused && !t.remote.user).and_then(|_| parts.get(at.max(1) - 1)).map(Part::full);
-    parts.truncate(at);
-    tell(News::Now(Doing::Clean, part, false));
-    clean(t.remote.user, id, &parts, &before, late.as_deref());
+    // The program itself comes last.
+    let own = |r: &str| matches!(r.split('/').next().and_then(|n| n.strip_prefix(id)), Some("" | ".Locale"));
+    if parts.iter().take(at).any(|p| own(&p.full())) { tell(News::Now(Doing::Clean, part, false)); clean(t.remote.user, &own, &before, late.filter(|l| own(l))); }
     if stop.is_on() { return Err(None); }
     Err(Some(trouble(&err).map_or(Why::Flat, Why::Pacman)))
 }
@@ -394,20 +394,14 @@ fn allow(id: u32, stop: &Stop, log: &dyn Fn(&str, bool)) -> Result<(), Option<Wh
     if stop.is_on() || s.code() == Some(3) || e.contains("Not authorized") { return Err(None); }
     Err(Some(if s.code() == Some(2) { Why::NoAgent } else { Why::Flat }))
 }
-/// Takes away what came for it. What something else may need by now stays, and so does what would take a password. `parts` are those that it got to.
-fn clean(user: bool, id: &str, parts: &[Part], before: &[String], late: Option<&str>) {
-    let mut late = late.filter(|l| !before.iter().any(|b| b == l));
+/// Takes away the program itself, as far as it came, unless that would take a password. What it runs on stays: something else may need it by now, and nobody has to fetch it again.
+fn clean(user: bool, own: &dyn Fn(&str) -> bool, before: &[String], late: Option<String>) {
+    let mut late = late.filter(|l| !before.contains(l));
     for n in 0..50 {
         if n > 0 { std::thread::sleep(Duration::from_millis(400)); }
-        let new = |user| refs(user).map(|v| v.into_iter().filter(|r| !before.contains(r)).collect::<Vec<_>>());
-        let (Some(all), Some(here)) = (new(None), new(Some(user))) else { return };
-        let came = |r: &str| parts.iter().any(|p| r == p.full());
-        let own = |r: &str| r.split('/').next() == Some(id) || came(r) && r.strip_prefix(id).is_some_and(|n| n.starts_with('.'));
-        let ours = |r: &str| own(r) || came(r);
-        // Somebody else is installing something as well.
-        let alone = all.iter().all(|r| ours(r));
-        let new: Vec<&str> = here.iter().map(String::as_str).filter(|r| own(r) || alone && ours(r)).collect();
-        late = late.filter(|l| !new.contains(l));
+        let Some(here) = refs(user) else { return };
+        let new: Vec<&str> = here.iter().filter(|r| own(r) && !before.contains(r)).map(String::as_str).collect();
+        late = late.filter(|l| !new.contains(&l.as_str()));
         // Something may have been on its way still.
         if new.is_empty() { if n > 1 && late.is_none() { return; } continue; }
         if !ask(&[&["uninstall", side(user), "-y", "--noninteractive"][..], &new].concat()).fine && n > 2 { return; }
@@ -548,32 +542,29 @@ pub mod tests {
         let run = |does: &str, had: &str, more: &[(&str, &str)], stops: bool| {
             let d = stand_in(&[&[("does", does), ("user/refs", had)][..], more].concat());
             let (stop, seen) = (Stop::default(), std::sync::Mutex::new(false));
-            let r = install(&take(), "org.example.App", &stop, &|l, _| if stops && l.contains("GL.default") { stop.stop(); }, &|n| if matches!(n, News::Now(Doing::Clean, ..)) { *seen.lock().unwrap() = true; });
+            let r = install(&take(), "org.example.App", &stop, &|l, _| if stops && l == "stop" { stop.stop(); }, &|n| if matches!(n, News::Now(Doing::Clean, ..)) { *seen.lock().unwrap() = true; });
             let mut left: Vec<String> = fs::read_to_string(d.path().join("user/refs")).unwrap().lines().map(str::to_owned).collect();
             left.sort();
             (r, left, seen.into_inner().unwrap())
         };
         let comes = |r: &str, n: usize| format!("grep -qxF '{r}' user/refs || echo '{r}' >> user/refs; echo 'Installing {n}/6…'; ");
         let none: Vec<String> = vec![];
-        // In the middle of it, which takes a while.
-        let slow = format!("{}exec sleep 20", comes(&gl, 1));
+        let slow = "echo stop; exec sleep 20";
         let t = Instant::now();
-        assert_eq!(run(&slow, "", &[], true), (Err(None), none.clone(), true));
+        assert_eq!(run(&format!("{}{}{slow}", comes(&own, 5), comes(&app, 6)), "", &[], true), (Err(None), none.clone(), true));
         assert!(t.elapsed() < Duration::from_secs(10));
-        // What was there before stays, and so does what something that has come meanwhile may need.
-        assert_eq!(run(&slow, &format!("{gl}\n"), &[], true).1, [gl.clone()]);
-        assert_eq!(run(&format!("echo '{other}' >> user/refs; {slow}"), "", &[], true).1, [other.clone(), gl.clone()]);
-        assert_eq!(run(&format!("echo '{other}' >> system/refs; {}{}exec sleep 20", comes(&app, 6), comes(&gl, 1)), "", &[], true).1, [gl.clone()]);
-        // It's something else that brought this one, as it didn't get there.
-        assert_eq!(run(&format!("echo '{base}' >> user/refs; {slow}"), "", &[], true).1, [gl.clone(), base.clone()]);
+        // Only what's its own goes, and only if it wasn't there before. All the rest may be of use to somebody.
+        assert_eq!(run(&format!("{}{slow}", comes(&gl, 1)), "", &[], true), (Err(None), vec![gl.clone()], false));
+        assert_eq!(run(&format!("{}{}{}{slow}", comes(&gl, 1), comes(&own, 5), comes(&app, 6)), "", &[], true).1, [gl.clone()]);
+        assert_eq!(run(&format!("echo '{other}' >> user/refs; {}{}{slow}", comes(&gl, 1), comes(&app, 6)), &format!("{own}\n"), &[], true).1, [own.clone(), other.clone(), gl.clone()]);
         // It goes on with each part, though it may not.
         let t = Instant::now();
-        assert_eq!(run("echo 'Warning: Flatpak system operation Deploy not allowed for user' >&2; exec sleep 20", "", &[], false), (Err(Some(Why::Flat)), none.clone(), true));
+        assert_eq!(run("echo 'Warning: Flatpak system operation Deploy not allowed for user' >&2; exec sleep 20", "", &[], false), (Err(Some(Why::Flat)), none.clone(), false));
         assert!(t.elapsed() < Duration::from_secs(10));
         for (says, why) in [("Could not resolve hostname", Why::Pacman(Trouble::Offline)), ("min-free-space-size 500MB would be exceeded", Why::Pacman(Trouble::Space)), ("something", Why::Flat)] {
             let plan: String = [&gl, &base, &own, &app].iter().enumerate().map(|(i, r)| { let v: Vec<&str> = r.split('/').collect(); format!(" {}.\t   \t{}\t{}\ti\tflathub\t< 1 MB\n", i + 1, v[0], v[2]) }).collect();
             let fails = format!("cat plan; {}{}{}echo 'error: {says}' >&2; exit 1", comes(&gl, 1), comes(&base, 2), comes(&own, 3));
-            assert_eq!(run(&fails, &format!("{base}\n"), &[("plan", &plan)], false), (Err(Some(why)), vec![base.clone()], true), "{says}");
+            assert_eq!(run(&fails, &format!("{base}\n"), &[("plan", &plan)], false), (Err(Some(why)), vec![gl.clone(), base.clone()], true), "{says}");
         }
         // Nothing goes if all is well.
         let fine = format!("{}{}mkdir -p user/app/org.example.App/current/active", comes(&gl, 1), comes(&app, 6));
