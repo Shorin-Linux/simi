@@ -341,7 +341,7 @@ pub fn place_for(link: &str) -> Option<Option<File>> {
     let (d, mut free) = (desk(), None);
     for i in 0..LINKS {
         let Ok(mut f) = File::options().read(true).append(true).create(true).open(d.join(format!("simi-link-{i}.lock"))) else { return Some(None) };
-        if f.try_lock().is_ok() { free = free.or(Some(f)); continue; }
+        match f.try_lock() { Ok(()) => { free = free.or(Some(f)); continue; } Err(fs::TryLockError::WouldBlock) => {} Err(fs::TryLockError::Error(_)) => return Some(None) }
         let mut s = String::new();
         if f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|t| t < AGAIN)) && f.read_to_string(&mut s).is_ok() && s == link { return None; }
     }
