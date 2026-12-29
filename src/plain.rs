@@ -16,7 +16,7 @@ pub const GUESS: World = World { runs: &|_| true, holds: &|_| true, rises: &|_| 
 
 /// What a script begins with that starts a program.
 const SHELLS: [&str; 6] = ["#!/bin/sh", "#!/bin/bash", "#!/usr/bin/sh", "#!/usr/bin/bash", "#!/usr/bin/env sh", "#!/usr/bin/env bash"];
-pub fn is_shell(s: &str) -> bool { { let l = lines(s).next().unwrap_or(""); SHELLS.contains(&l.strip_suffix(" -e").unwrap_or(l)) } }
+pub fn is_shell(s: &str) -> bool { let l = lines(s).next().unwrap_or(""); SHELLS.contains(&l.strip_suffix(" -e").unwrap_or(l)) }
 /// What pacman may run of a script.
 const HOOKS: [&str; 6] = ["pre_install", "post_install", "pre_upgrade", "post_upgrade", "pre_remove", "post_remove"];
 /// What a program may be told by its surroundings: how it draws, and that it's packed.
