@@ -98,8 +98,11 @@ impl Found {
 }
 /// Several that are to be removed, and take others along.
 #[derive(Default)]
-pub struct Many { /** Their jobs, in the order they have to go in. */ tasks: Vec<u64>, may: Vec<Item>, pub along: Vec<String>, pub flats: usize }
-impl Many { pub fn count(&self) -> usize { self.tasks.len() + self.flats } }
+pub struct Many { /** Their jobs, in the order they have to go in. */ tasks: Vec<u64>, may: Vec<Item>, pub along: Vec<String>, /** Those of flatpak, each with its name there and whether it's only this user's. */ flats: Vec<(u64, String, bool)> }
+impl Many {
+    pub fn count(&self) -> usize { self.tasks.len() + self.flats.len() }
+    fn has(&self, id: u64) -> bool { self.tasks.contains(&id) || self.flats.iter().any(|f| f.0 == id) }
+}
 
 /// What somebody else has found out for a job.
 pub enum Looked {
@@ -244,17 +247,17 @@ impl Manager {
             let Some(id) = self.note(name.clone(), title, What::Remove, Again::Listed) else { continue };
             if name.0 { flats.push((id, name.1, user)); } else { tasks.push((id, name.1)); }
         }
-        let n = flats.len();
-        for (t, id, user) in flats { self.queue(t, Work::Out { id, user, left: vec![] }, false); }
-        if !tasks.is_empty() { self.look(move || { let (m, bad) = many(tasks); Looked::Many(Many { flats: n, ..m }, bad) }); }
+        // None of them goes before it's known whether there's something to ask.
+        if tasks.is_empty() { self.looked(Looked::Many(Many { flats, ..Default::default() }, vec![])); } else { self.look(move || { let (m, bad) = many(tasks); Looked::Many(Many { flats, ..m }, bad) }); }
     }
     pub fn all_gone(&mut self) {
         let Some(m) = self.many.take() else { return };
         self.dialog = None;
         for id in m.tasks { if let Some(n) = self.task_mut(id).map(|t| t.name.1.clone()) { self.queue(id, Work::Drop { name: n, may: m.may.clone(), left: vec![] }, false); } }
+        for (t, id, user) in m.flats { self.queue(t, Work::Out { id, user, left: vec![] }, false); }
     }
     /// Closing that dialog means no.
-    pub fn none_gone(&mut self) { if let Some(m) = self.many.take() { self.tasks.retain(|t| !m.tasks.contains(&t.id)); } }
+    pub fn none_gone(&mut self) { if let Some(m) = self.many.take() { self.tasks.retain(|t| !m.has(t.id)); } }
 
     pub fn stop_task(&mut self, id: u64) {
         let Some(t) = self.task_mut(id) else { return };
@@ -361,9 +364,10 @@ impl Manager {
             Looked::Many(m, bad) => {
                 for (id, w) in bad { if let Some(t) = self.task_mut(id) { t.at = At::Failed(w); } }
                 // Those that were taken back meanwhile.
-                let m = Many { tasks: m.tasks.into_iter().filter(|id| self.tasks.iter().any(|t| t.id == *id)).collect(), ..m };
-                if m.tasks.is_empty() { return; }
-                let quiet = m.along.is_empty();
+                let is = |id: u64| self.tasks.iter().any(|t| t.id == id);
+                let m = Many { tasks: m.tasks.into_iter().filter(|id| is(*id)).collect(), flats: m.flats.into_iter().filter(|f| is(f.0)).collect(), ..m };
+                if m.count() == 0 { return; }
+                let quiet = m.along.is_empty() || m.tasks.is_empty();
                 self.none_gone();
                 self.many = Some(m);
                 if quiet { self.all_gone(); } else { self.dialog = Some(Dialog::Many); self.menu = None; }
@@ -515,7 +519,7 @@ fn many(v: Vec<(u64, String)>) -> (Many, Vec<(u64, Why)>) {
     }).unwrap_or_default();
     let along = plan.iter().filter(|i| !v.iter().any(|t| t.1 == i.name)).map(|i| i.name.clone()).collect();
     let tasks = jobs::in_order(names, &pacman::locals()).iter().filter_map(|n| v.iter().find(|t| t.1 == *n)).map(|t| t.0).collect();
-    (Many { tasks, may: plan, along, flats: 0 }, bad)
+    (Many { tasks, may: plan, along, flats: vec![] }, bad)
 }
 /// Who'd stay and needs this one, which nothing else has.
 fn needed_by(n: &str, go: &[String], l: &[pacman::Local]) -> Vec<String> {
@@ -744,20 +748,27 @@ mod tests {
     fn several_only_go_with_what_was_said() {
         let mut s = manager(View::List);
         let (a, m) = (s.stock.find(false, "alpha").unwrap(), s.stock.find(false, "mine").unwrap());
+        let flat = s.stock.find(true, "org.g.Gamma").unwrap();
         let mut begin = |along: &[&str], bad: bool| {
             s.tasks.clear();
-            s.start(Job::Remove(vec![a, m]));
+            s.start(Job::Remove(vec![a, m, flat]));
             let ids: Vec<u64> = s.tasks.iter().map(|t| t.id).collect();
-            assert_eq!(ids.len(), 2);
-            let go = if bad { vec![ids[1]] } else { ids.clone() };
-            s.looked(Looked::Many(Many { tasks: go, may: vec![], along: along.iter().map(|n| (*n).to_owned()).collect(), flats: 0 }, if bad { vec![(ids[0], Why::Say("no".into()))] } else { vec![] }));
+            assert_eq!(ids.len(), 3);
+            // One of flatpak needs nothing to be found out, but waits for the answer like the others.
+            assert_eq!(s.tasks[2].at, At::Look);
+            let go = if bad { vec![ids[1]] } else { ids[..2].to_vec() };
+            s.looked(Looked::Many(Many { tasks: go, may: vec![], along: along.iter().map(|n| (*n).to_owned()).collect(), flats: vec![(ids[2], "org.g.Gamma".into(), true)] }, if bad { vec![(ids[0], Why::Say("no".into()))] } else { vec![] }));
             (s.dialog, s.tasks.iter().map(|t| t.phase(true)).collect::<Vec<_>>())
         };
-        assert_eq!(begin(&[], false), (None, vec!["等待中".into(), "等待中".into()]));
-        assert_eq!(begin(&[], true), (None, vec!["卸载失败".into(), "等待中".into()]));
-        assert_eq!(begin(&["lib"], false), (Some(Dialog::Many), vec!["准备中".into(), "准备中".into()]));
+        assert_eq!(begin(&[], false), (None, vec!["等待中".into(), "等待中".into(), "等待中".into()]));
+        assert_eq!(begin(&[], true), (None, vec!["卸载失败".into(), "等待中".into(), "等待中".into()]));
+        assert_eq!(begin(&["lib"], false), (Some(Dialog::Many), vec!["准备中".into(), "准备中".into(), "准备中".into()]));
+        assert_eq!(s.many.as_ref().unwrap().count(), 3);
         // No is no for all of them.
         s.shut();
         assert!(s.tasks.is_empty() && s.many.is_none() && s.dialog.is_none());
+        // Yes is yes for all, and without any package there's nothing to ask.
+        s.start(Job::Remove(vec![flat]));
+        assert_eq!((s.tasks.len(), &s.tasks[0].at, s.dialog), (1, &At::Wait, None));
     }
 }
