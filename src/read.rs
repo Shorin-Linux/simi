@@ -2,6 +2,7 @@
 //!
 //! The helper is this program run with `--read`, with the file as its input. What it finds comes out in pieces: a letter, a length, and that many bytes.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::os::fd::AsFd;
@@ -64,10 +65,20 @@ pub fn list(file: &File, stopped: &dyn Fn() -> bool) -> Option<List> {
     }
     drop(h);
     if !whole { return None; }
-    // A second name for one that came before.
-    let sums: std::collections::HashMap<String, (String, Vec<u8>)> = l.parts.iter().filter(|p| p.kind == Sort::File && p.to.is_empty()).map(|p| (p.path.clone(), (p.sum.clone(), p.text.clone()))).collect();
-    for p in l.parts.iter_mut().filter(|p| p.kind == Sort::File && !p.to.is_empty()) { (p.sum, p.text) = sums.get(&p.to)?.clone(); }
+    one_file(&mut l.parts)?;
     Some(l)
+}
+/// Several names for one file, of which only one comes with what's in it. None if a name leads nowhere.
+fn one_file(parts: &mut [Part]) -> Option<()> {
+    let mut first: HashMap<String, usize> = HashMap::new();
+    for i in 0..parts.len() {
+        if parts[i].kind != Sort::File { continue; }
+        let at = if parts[i].to.is_empty() { i } else { *first.get(&parts[i].to)? };
+        first.insert(parts[i].path.clone(), at);
+        if at != i && !parts[i].sum.is_empty() { let (sum, text) = (parts[i].sum.clone(), parts[i].text.clone()); (parts[at].sum, parts[at].text) = (sum, text); }
+    }
+    for i in 0..parts.len() { if let Some(at) = first.get(&parts[i].path).copied().filter(|at| *at != i && parts[i].kind == Sort::File) { let p = parts[at].clone(); (parts[i].sum, parts[i].text) = (p.sum, p.text); } }
+    Some(())
 }
 /// How much is kept of a file, for those that start a program or stand in a menu.
 const SHORT: usize = 1 << 16;
@@ -313,6 +324,21 @@ impl Face {
 mod tests {
     use super::*;
     use std::process::Command;
+    /// Whether what's in the package `SIMI_FILE` is what bsdtar finds in it.
+    #[test]
+    #[ignore = "needs a package"]
+    fn as_others_unpack_it() {
+        let f = std::env::var("SIMI_FILE").expect("SIMI_FILE");
+        let d = tempfile::tempdir().unwrap();
+        assert!(Command::new("bsdtar").arg("-xf").arg(&f).arg("-C").arg(d.path()).status().unwrap().success());
+        let mut l = vec![];
+        tell_all(&File::open(&f).unwrap(), |t, b| if t == b'f' { l.push(unpacked(b).unwrap()); }).unwrap();
+        one_file(&mut l).unwrap();
+        let (lib, mut n, mut hard) = (unpack::lib().unwrap(), 0, 0);
+        for p in l.iter().filter(|p| p.kind == Sort::File) { (n, hard) = (n + 1, hard + usize::from(!p.to.is_empty())); assert_eq!(p.sum, unpack::sum(&lib, &File::open(d.path().join(&p.path)).unwrap()).unwrap(), "{}", p.path); }
+        println!("{n} files, {hard} by another name");
+        assert!(n > 0);
+    }
     /// Everything there is to know of what's in one, by whatever name.
     #[test]
     fn lists_archives() {
@@ -325,7 +351,7 @@ mod tests {
         std::fs::hard_link(p("t/usr/bin/a"), p("t/usr/bin/b")).unwrap();
         symlink("a", p("t/usr/bin/c")).unwrap();
         assert!(Command::new("setfattr").args(["-n", "user.x", "-v", "1"]).arg(p("t/usr/bin/z z")).status().is_ok_and(|s| s.success()));
-        let of = |f: &std::path::Path| { let (mut l, mut s) = (vec![], String::new()); let r = tell_all(&File::open(f).unwrap(), |t, b| match t { b'f' => l.push(unpacked(b).unwrap()), b'h' => s = String::from_utf8(b.to_vec()).unwrap(), _ => {} }); (r.is_some(), s, l) };
+        let of = |f: &std::path::Path| { let (mut l, mut s) = (vec![], String::new()); let r = tell_all(&File::open(f).unwrap(), |t, b| match t { b'f' => l.push(unpacked(b).unwrap()), b'h' => s = String::from_utf8(b.to_vec()).unwrap(), _ => {} }); one_file(&mut l).unwrap(); (r.is_some(), s, l) };
         for own in [true, false] {
             let mut c = Command::new("bsdtar");
             if own { c.args(["--uid", "0", "--gid", "0"]); }
@@ -339,12 +365,16 @@ mod tests {
             assert_eq!((get("usr/bin/a").mode, get("usr/bin/a").root, get("usr/bin").kind, get("usr/bin/c").kind, get("usr/bin/c").to.as_str(), get("usr/bin/z z").more), (0o4755, own, Sort::Folder, Sort::Link, "a", false));
         }
         // The makers give out all kinds.
-        for k in ["zip", "gnutar"] {
+        for k in ["zip", "gnutar", "newc"] {
             assert!(Command::new("bsdtar").args(["--format", k, "-cf"]).arg(p(k)).arg("-C").arg(p("t")).args([".PKGINFO", "usr"]).status().unwrap().success());
             let (ok, _, l) = of(&p(k));
             let sums = |l: &[crate::unpack::Part]| { let mut v: Vec<String> = l.iter().map(|p| p.sum.clone()).filter(|s| !s.is_empty()).collect(); v.sort(); v.dedup(); v };
             assert!(ok && sums(&l).len() == 3 && sums(&l) == sums(&of(&p("a.pkg")).2), "{k}: {l:?}");
         }
+        // As an rpm has it: what's in a file comes with the last of its names.
+        let (_, _, l) = of(&p("newc"));
+        let get = |n: &str| l.iter().find(|p| p.path == n).unwrap();
+        assert!(get("usr/bin/a").sum == get("usr/bin/b").sum && get("usr/bin/a").text == b"abc" && get("usr/bin/b").text == b"abc", "{l:?}");
         // One that ends too early, and what isn't an archive.
         let b = std::fs::read(p("a.pkg")).unwrap();
         std::fs::write(p("half"), &b[..b.len() / 2]).unwrap();

@@ -137,14 +137,15 @@ impl<'a> Archive<'a> {
             // The same file as one before it, by its other name.
             if !hard.is_null() { p.to = CStr::from_ptr(hard).to_string_lossy().trim_start_matches("./").trim_start_matches('/').to_owned(); }
         }
-        if p.kind != Sort::File || !p.to.is_empty() { return Ok(p); }
-        let (mut s, mut b) = (Sum::new(self.lib).ok_or(Broken)?, vec![0u8; 1 << 18]);
+        if p.kind != Sort::File { return Ok(p); }
+        let (mut s, mut b, mut any) = (Sum::new(self.lib).ok_or(Broken)?, vec![0u8; 1 << 18], false);
         // SAFETY: as above, with the buffer's own length.
         let f = unsafe { self.lib.get::<unsafe extern "C" fn(P, *mut u8, usize) -> isize>(c"archive_read_data") }.ok_or(Broken)?;
         loop {
-            match unsafe { f(self.a, b.as_mut_ptr(), b.len()) } { 0 => break, n if n > 0 => { let b = &b[..n as usize]; s.add(b).ok_or(Broken)?; p.text.extend_from_slice(&b[..b.len().min(short.saturating_sub(p.text.len()))]); } _ => return Err(Broken) }
+            match unsafe { f(self.a, b.as_mut_ptr(), b.len()) } { 0 => break, n if n > 0 => { let b = &b[..n as usize]; s.add(b).ok_or(Broken)?; any = true; p.text.extend_from_slice(&b[..b.len().min(short.saturating_sub(p.text.len()))]); } _ => return Err(Broken) }
         }
-        p.sum = s.end().ok_or(Broken)?;
+        // Some have it with the first of its names, and an rpm with the last.
+        if any || p.to.is_empty() { p.sum = s.end().ok_or(Broken)?; }
         Ok(p)
     }
     /// What's in the current file, but no more than `most` bytes.
