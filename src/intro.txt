@@ -1,0 +1,37 @@
+# 软件的中文介绍（草稿）：Flathub 名称 | 介绍。不在常用名单里、自己又没有中文介绍的软件用。
+com.brave.Browser | 自带广告拦截的浏览器
+app.zen_browser.zen | 基于 Firefox 的浏览器
+io.github.Faugus.faugus-launcher | 运行 Windows 游戏
+org.vinegarhq.Sober | 运行 Roblox
+com.rustdesk.RustDesk | 远程桌面
+us.zoom.Zoom | 视频会议
+io.freetubeapp.FreeTube | YouTube 客户端
+com.vscodium.codium | 去除遥测的 VS Code
+eu.betterbird.Betterbird | 邮件客户端
+io.github.kolunmi.Bazaar | Flathub 应用商店
+com.google.AndroidStudio | 安卓开发环境
+dev.vencord.Vesktop | 第三方 Discord 客户端
+net.davidotek.pupgui2 | 管理 Proton 和 Wine 版本
+com.makemkv.MakeMKV | 光盘转 MKV
+org.videolan.VLC | 视频播放器
+com.vysp3r.ProtonPlus | 管理 Proton 版本
+com.slack.Slack | 团队协作
+org.kicad.KiCad | 电路板设计
+dev.lizardbyte.app.Sunshine | 游戏串流服务端
+no.mifi.losslesscut | 无损剪切视频
+net.mullvad.MullvadBrowser | 注重隐私的浏览器
+io.github.ungoogled_software.ungoogled_chromium | 去除谷歌服务的 Chromium
+ai.lmstudio.lm-studio | 本地运行 AI 模型
+com.stremio.Stremio | 影视聚合播放
+net.kuribo64.melonDS | NDS 模拟器
+com.calibre_ebook.calibre | 电子书管理
+com.rtosta.zapzap | WhatsApp 客户端
+com.mojang.Minecraft | 我的世界官方启动器
+it.mijorus.gearlever | 管理 AppImage
+net.cozic.joplin_desktop | 开源笔记
+org.gnome.NetworkDisplays | 无线投屏
+me.proton.Pass | 密码管理
+org.onlyoffice.desktopeditors | 开源办公套件
+org.jellyfin.JellyfinDesktop | 影音库客户端
+com.anydesk.Anydesk | 远程桌面
+com.mattjakeman.ExtensionManager | 管理 GNOME 扩展

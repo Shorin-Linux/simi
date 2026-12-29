@@ -22,6 +22,30 @@ pub fn get(url: &str, most: usize, seconds: u32) -> Result<Vec<u8>, Miss> {
     if o.status.success() && o.stdout.len() <= most { return Ok(o.stdout); }
     Err(missed(&String::from_utf8_lossy(&o.stderr)))
 }
+/// Something larger, into a file. With `seen` it comes only if it's another than the one that's noted there, and otherwise nothing does. Which one it is goes into `tag`.
+pub fn list(url: &str, to: &Path, most: usize, seconds: u32, seen: Option<&Path>, tag: Option<&Path>) -> Result<(), Miss> {
+    let mut c = curl(true);
+    bowu_core::process::die_with_us(&mut c);
+    if let Some(s) = seen { c.arg("--etag-compare").arg(s); }
+    if let Some(t) = tag { c.arg("--etag-save").arg(t); }
+    c.args(["--compressed", "-A", "simi", "--max-time", &seconds.to_string(), "--max-filesize", &most.to_string(), "-w", "%{stderr}%{http_code}", "-o"]).arg(to).args(["--url", url]);
+    let o = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|_| Miss::Down)?;
+    if o.status.success() { Ok(()) } else { Err(missed(&String::from_utf8_lossy(&o.stderr))) }
+}
+/// An answer to a question with these values, which are sent as a form would.
+pub fn ask(url: &str, values: &[(&str, &str)], most: usize, seconds: u32) -> Result<Vec<u8>, Miss> {
+    use std::io::Write;
+    let mut c = curl(true);
+    bowu_core::process::die_with_us(&mut c);
+    let mut p = c.args(["-A", "simi", "--max-time", &seconds.to_string(), "--max-filesize", &most.to_string(), "-w", "%{stderr}%{http_code}", "--data-binary", "@-", "--url", url]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|_| Miss::Down)?;
+    let plain = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    let body = values.iter().map(|(k, v)| format!("{}={}", plain(k), plain(v))).collect::<Vec<_>>().join("&");
+    // curl reads all of it before it says anything.
+    if let Some(mut i) = p.stdin.take() { i.write_all(body.as_bytes()).ok(); }
+    let o = p.wait_with_output().map_err(|_| Miss::Down)?;
+    if o.status.success() && o.stdout.len() <= most { return Ok(o.stdout); }
+    Err(missed(&String::from_utf8_lossy(&o.stderr)))
+}
 /// By the status at the end, which is 000 if there was no answer.
 fn missed(e: &str) -> Miss { match e.get(e.len().saturating_sub(3)..).unwrap_or("") { "404" | "410" => Miss::Gone, s if s >= "400" && s <= "599" => Miss::Server, _ => Miss::Down } }
 /// What a download is missing, by what curl says when it failed.

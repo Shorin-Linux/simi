@@ -14,6 +14,9 @@ mod image;
 mod install;
 mod look;
 mod makers;
+// Its window comes next.
+#[allow(dead_code)]
+mod manager;
 mod pacman;
 mod pick;
 mod plain;
@@ -58,6 +61,7 @@ fn main() {
     match a.to_str() {
         Some("--read") => return read::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
         Some("--list") => return read::serve_list(),
+        Some("--gather") => return manager::gather::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
         Some("--pictures") => return pictures::serve(true),
         // One that can't even start programs, which only the rarest pictures take.
         Some("--icon") => { shut::shut_in(shut::Needs::Nothing); return pictures::serve(true) }

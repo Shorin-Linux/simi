@@ -1,0 +1,88 @@
+//! What's kept between two starts: how things are shown, and what's chosen in the settings.
+
+use std::time::Duration;
+
+use super::gather::Aur;
+use super::stock::{Sort, Tab, View};
+
+/// The sidebar's width, and how narrow and wide it may be.
+pub const SIDE: f32 = 188.0;
+pub const SIDES: (f32, f32) = (120.0, 320.0);
+/// How old the lists may be, in hours.
+const AGE: u32 = 24;
+
+/// Who looks at recipes from the AUR that nobody has looked at yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Review { Claude, Codex, Miyu, DeepSeek, Own, #[default] Off }
+impl Review {
+    pub const ALL: [(Review, &'static str, &'static str); 6] = [(Review::Claude, "claude", "Claude Code"), (Review::Codex, "codex", "Codex"), (Review::Miyu, "litemiyu", "LiteMiyu"), (Review::DeepSeek, "deepseek", "DeepSeek"), (Review::Own, "custom", "自定义"), (Review::Off, "off", "关闭")];
+    pub fn title(self) -> &'static str { Self::ALL.iter().find(|a| a.0 == self).map_or("", |a| a.2) }
+}
+impl Aur {
+    pub const ALL: [(Aur, &'static str); 2] = [(Aur::Vaur, "VAUR"), (Aur::Official, "官方 AUR")];
+    pub fn title(self) -> &'static str { Self::ALL.iter().find(|a| a.0 == self).map_or("", |a| a.1) }
+}
+impl Sort {
+    fn key(self) -> &'static str { match self { Sort::Common => "common", Sort::Name => "name", Sort::Size => "size", Sort::Time => "time" } }
+    /// What there is to choose from where that's shown.
+    pub fn of(tab: Tab) -> &'static [(Sort, &'static str)] { match tab { Tab::Get(_) => &[(Sort::Common, "常用优先"), (Sort::Name, "名称"), (Sort::Size, "大小")], Tab::Has => &[(Sort::Name, "名称"), (Sort::Size, "大小"), (Sort::Time, "安装时间")], _ => &[] } }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Prefs { pub view: View, /** Whether there's a sidebar, and how wide. */ pub side: bool, pub wide: f32, /** The order of all programs, and the other way round. */ pub get: (Sort, bool), /** The same of the installed ones. */ pub has: (Sort, bool), pub aur: Aur, pub review: Review, /** How old lists may be. Only set by hand. */ pub age: Duration }
+impl Default for Prefs { fn default() -> Self { Prefs { view: View::Cards, side: true, wide: SIDE, get: (Sort::Common, false), has: (Sort::Name, false), aur: Aur::Vaur, review: Review::Off, age: Duration::from_secs(u64::from(AGE) * 3600) } } }
+
+impl Prefs {
+    fn file() -> std::path::PathBuf { bowu_core::config_dir().join("simi/config") }
+    pub fn load() -> Self { Self::read(&std::fs::read_to_string(Self::file()).unwrap_or_default()) }
+    fn read(s: &str) -> Self {
+        let mut p = Prefs::default();
+        for (k, v) in s.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim())) {
+            let sort = |tab: Tab, now: Sort| Sort::of(tab).iter().find(|s| s.0.key() == v).map_or(now, |s| s.0);
+            match k {
+                "view" => p.view = if v == "list" { View::List } else { View::Cards },
+                "sidebar" => p.side = v != "0",
+                "sidebar-width" => if let Some(n) = v.parse::<f32>().ok().filter(|n| n.is_finite()) { p.wide = n.clamp(SIDES.0, SIDES.1); },
+                "sort" => p.get.0 = sort(Tab::Get(0), p.get.0), "sort-down" => p.get.1 = v == "1",
+                "installed-sort" => p.has.0 = sort(Tab::Has, p.has.0), "installed-sort-down" => p.has.1 = v == "1",
+                "aur" => p.aur = Aur::of(v),
+                "review" => p.review = Review::ALL.iter().find(|r| r.1 == v).map_or(Review::Off, |r| r.0),
+                "list-hours" => if let Ok(n @ 1..=8760) = v.parse::<u64>() { p.age = Duration::from_secs(n * 3600); },
+                _ => {}
+            }
+        }
+        p
+    }
+    fn text(&self) -> String {
+        let review = Review::ALL.iter().find(|r| r.0 == self.review).map_or("off", |r| r.1);
+        format!("view={}\nsidebar={}\nsidebar-width={}\nsort={}\nsort-down={}\ninstalled-sort={}\ninstalled-sort-down={}\naur={}\nreview={review}\n", if self.view == View::List { "list" } else { "cards" }, self.side as u8, self.wide.round(), self.get.0.key(), self.get.1 as u8, self.has.0.key(), self.has.1 as u8, self.aur.key())
+    }
+    /// What we don't write ourselves stays as it was set by hand.
+    pub fn save(&self) {
+        let f = Self::file();
+        let own = self.text();
+        let old = std::fs::read_to_string(&f).unwrap_or_default();
+        let rest: String = old.lines().filter(|l| { let k = l.split('=').next().unwrap_or("").trim(); !k.is_empty() && !own.lines().any(|o| o.split('=').next() == Some(k)) }).flat_map(|l| [l, "\n"]).collect();
+        let part = f.with_extension(format!("{}.part", std::process::id()));
+        if let Err(e) = std::fs::create_dir_all(f.parent().unwrap()).and_then(|()| std::fs::write(&part, own + &rest)).and_then(|()| std::fs::rename(&part, &f)) { std::fs::remove_file(&part).ok(); eprintln!("simi: {}: {e}", f.display()); }
+    }
+    /// The order where that's shown.
+    pub fn sort(&self, tab: Tab) -> (Sort, bool) { match tab { Tab::Get(_) => self.get, Tab::Has => self.has, _ => (Sort::Name, false) } }
+    pub fn sort_mut(&mut self, tab: Tab) -> &mut (Sort, bool) { if tab == Tab::Has { &mut self.has } else { &mut self.get } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn what_is_saved_is_read_back() {
+        let p = Prefs { view: View::List, side: false, wide: 240.0, get: (Sort::Size, true), has: (Sort::Time, true), aur: Aur::Official, review: Review::DeepSeek, ..Default::default() };
+        assert_eq!((Prefs::read(&p.text()), Prefs::read(&Prefs::default().text()), Prefs::read("")), (p, Prefs::default(), Prefs::default()));
+    }
+    #[test]
+    fn what_makes_no_sense_changes_nothing() {
+        let p = Prefs::read("view=\nsidebar-width=9000\nsort=time\ninstalled-sort=common\naur=x\nreview=x\nlist-hours=0\nno line\n= =\nsort-down=yes");
+        assert_eq!(p, Prefs { wide: 320.0, ..Default::default() });
+        assert_eq!((Prefs::read("sidebar-width=NaN").wide, Prefs::read("list-hours=6").age, Prefs::read(" view = list ").view), (188.0, Duration::from_secs(6 * 3600), View::List));
+    }
+}

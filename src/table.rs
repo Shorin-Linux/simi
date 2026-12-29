@@ -22,7 +22,6 @@ fn rows(s: &str) -> impl Iterator<Item = Row> {
         Row { title: title.unwrap_or("").trim().into(), names: words(names, ',').into_iter().map(|n| match n.split_once(" 含 ") { Some((n, m)) => (n.trim().to_owned(), Some(m.trim().to_owned())), None => (n, None) }).collect(), flat: all.iter().find(flat).map(|p| p[FLAT.len()..].to_owned()), packages: all.iter().filter(|p| !flat(p)).map(|p| p.split(" + ").map(|w| w.trim().to_owned()).collect()).collect(), hosts: words(f.next(), ','), keepers: words(f.next(), ','), sums: words(f.next(), ',') }
     })
 }
-#[cfg(test)]
 pub fn all() -> Vec<Row> { rows(TABLE).collect() }
 /// The program a deb or an rpm of this name is. `marks` are those found in it. Without any it's the one that has none.
 pub fn find(name: &str, marks: &[String]) -> Option<Row> { found(TABLE, name, marks) }
