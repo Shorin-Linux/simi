@@ -34,11 +34,16 @@ mod work;
 
 use std::sync::{Arc, Mutex};
 
+/// More would only be faster if many threads asked for memory all the time.
+const HEAPS: i32 = 2;
 /// The window, until it's closed.
 pub fn run() {
     // Nobody else of this user's may look over our shoulder.
     // SAFETY: only tells the kernel.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0); }
+    // Each thread that's busy at the same time would get a heap of its own, and each keeps what's left over in it for as long as the window is open.
+    // SAFETY: only a setting, and there are no threads yet.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, HEAPS); }
     let began = std::time::Instant::now();
     // There's no window to wake yet when the list comes.
     let waker: Arc<Mutex<Option<bowu_ui::window::Waker>>> = Arc::default();
