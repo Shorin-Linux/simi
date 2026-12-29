@@ -346,7 +346,7 @@ mod tests {
     #[test]
     #[ignore = "builds and installs packages: only in a system made for that"]
     fn it_leaves_tools_to_the_last() {
-        assert!(std::env::var_os("SIMI_BOX").is_some(), "only in a system made for that");
+        let _turn = crate::install::turn();
         const TOOL: &str = "figlet";
         let there = |n: &str| pacman::locals().iter().any(|l| l.name == n);
         let make = |name: &str, body: &str, near: &[&str]| {
@@ -408,7 +408,7 @@ mod tests {
     #[test]
     #[ignore = "builds and installs packages: only in a system made for that"]
     fn it_asks_about_what_only_shows_then() {
-        assert!(std::env::var_os("SIMI_BOX").is_some(), "only in a system made for that");
+        let _turn = crate::install::turn();
         let there = |n: &str| pacman::locals().iter().any(|l| l.name == n);
         let make = |name: &str, more: &str| {
             let mut r = Arc::into_inner(super::super::recipe::tests::recipe(&format!("pkgbase = {name}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = {name}\n"), super::super::recipe::Known::Fine)).unwrap();

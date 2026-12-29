@@ -407,6 +407,13 @@ fn gaps(said: &str) -> Vec<&str> {
 }
 impl Drop for Root { fn drop(&mut self) { if self.to.is_some() { self.over(&|_| {}); } else { self.child.wait().ok(); } } }
 
+/// Tests that install something take turns, as only the last simi-root to end removes what was there for building.
+#[cfg(test)]
+pub fn turn() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    assert!(std::env::var_os("SIMI_BOX").is_some(), "only in a system made for that");
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,7 +426,7 @@ mod tests {
     #[test]
     #[ignore = "builds and installs packages: only in a system made for that"]
     fn it_builds_with_what_is_there_now() {
-        assert!(std::env::var_os("SIMI_BOX").is_some(), "only in a system made for that");
+        let _turn = turn();
         let there = |n: &str| pacman::locals().iter().any(|l| l.name == n);
         let begin = |n: &'static str| {
             let info = aur::Info::read(&format!("pkgbase = {n}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\tmakedepends = figlet\n\npkgname = {n}\n")).unwrap();
