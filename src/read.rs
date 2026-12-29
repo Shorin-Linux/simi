@@ -54,19 +54,24 @@ fn start(args: &[&str], file: &File) -> Option<(Option<Child>, ChildStdout)> {
 pub struct List { /** Of the file itself. */ pub sum: String, /** What a deb or an rpm has root run. */ pub script: String, /** For one of pacman's. */ pub name: String, pub version: String, pub parts: Vec<Part> }
 /// Lists `file` in a helper. Without parts if it isn't an archive. None if some of it is missing, or it was stopped.
 pub fn list(file: &File, stopped: &dyn Fn() -> bool) -> Option<List> {
+    let mut l = some(file, stopped, |_| true)?;
+    one_file(&mut l.parts)?;
+    Some(l)
+}
+/// The same, but of its parts only what a package says about itself. All others together can be more than there's memory for.
+pub fn about(file: &File, stopped: &dyn Fn() -> bool) -> Option<List> { some(file, stopped, |p| { let n = p.path.trim_start_matches("./"); n.starts_with('.') && !n.contains('/') }) }
+fn some(file: &File, stopped: &dyn Fn() -> bool, wanted: impl Fn(&Part) -> bool) -> Option<List> {
     let mut h = Helper::new(&["--list"], file, REST)?;
     let (mut l, mut whole) = (List::default(), false);
     while let Some((tag, b)) = piece(&mut h.1).filter(|_| !stopped()) {
         match tag {
             b'h' => l.sum = String::from_utf8(b).ok()?, b'n' => l.name = String::from_utf8(b).ok()?, b'v' => l.version = String::from_utf8(b).ok()?, b's' => l.script = String::from_utf8_lossy(&b).into_owned(),
-            b'f' => l.parts.push(unpacked(&b)?), b'=' => { whole = true; break; }
+            b'f' => { let p = unpacked(&b)?; if wanted(&p) { l.parts.push(p); } } b'=' => { whole = true; break; }
             _ => break,
         }
     }
     drop(h);
-    if !whole { return None; }
-    one_file(&mut l.parts)?;
-    Some(l)
+    whole.then_some(l)
 }
 /// Several names for one file, of which only one comes with what's in it. None if a name leads nowhere.
 fn one_file(parts: &mut [Part]) -> Option<()> {
@@ -218,7 +223,7 @@ fn tell(file: &File, name: &str, out: &mut Out) -> Result<Option<String>, Broken
         let Some(parts) = formats::ar(file, len) else { return Ok(None) };
         let of = |what: &str| parts.iter().find(|p| p.0.split_once(".tar").is_some_and(|(n, _)| n == what));
         let (_, at, end) = of("control").ok_or(Broken)?;
-        let facts = about(&mut Archive::open(&lib, file, *at, *end).ok_or(Broken)?)?;
+        let facts = deb(&mut Archive::open(&lib, file, *at, *end).ok_or(Broken)?)?;
         out.facts(&facts);
         if let Some((_, at, end)) = of("data") { face(&lib, file, (*at, *end), &facts.name, out); }
         return Ok(Some(String::new()));
@@ -261,7 +266,7 @@ fn tell(file: &File, name: &str, out: &mut Out) -> Result<Option<String>, Broken
 }
 
 /// What a deb says about itself.
-fn about(a: &mut Archive) -> Result<Facts, Broken> {
+fn deb(a: &mut Archive) -> Result<Facts, Broken> {
     let (mut facts, mut scripts): (Option<Facts>, _) = (None, String::new());
     // Its scripts are only of use if there are others with its name. They come in any order.
     while facts.as_ref().is_none_or(|f| !crate::table::marks(&f.name).is_empty()) {

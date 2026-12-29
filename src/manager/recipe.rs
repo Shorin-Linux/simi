@@ -18,6 +18,7 @@ use super::helper;
 use crate::aur::{self, Allowed, Info, Listed, Place, Room};
 use crate::check::is_name;
 use crate::install::Why;
+use crate::jail;
 use crate::pacman::{self, Local, Trouble};
 use crate::table;
 use crate::versions::{fits, wish};
@@ -256,10 +257,10 @@ git init -q --bare --template= -- r.git && cd r.git && exec timeout -k 5 "$2" gi
 /// All that `git` says about that repository.
 fn git(d: &Path, args: &[&str], input: Option<&Path>, most: usize) -> Option<Vec<u8>> { helper::said(git_at(d, args, input)?, most, HERE) }
 fn git_at(d: &Path, args: &[&str], input: Option<&Path>) -> Option<std::process::Command> {
-    let mut c = aur::jail(d);
+    let mut c = jail::jail(d);
     process::die_with_us(&mut c);
     c.stdin(match input { Some(p) => std::fs::File::open(p).ok()?.into(), None => Stdio::null() }).stderr(Stdio::null());
-    c.args(["--remount-ro", "/build", "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--", "git", "-C", "/build/from/r.git", "--no-replace-objects", "--literal-pathspecs"]).args(args);
+    c.args(["--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--", "git", "-C", "/build/from/r.git", "--no-replace-objects", "--literal-pathspecs"]).args(args);
     Some(c)
 }
 fn past(d: &Path, at: &str) -> Past {
@@ -272,10 +273,10 @@ fn fetch(f: &Found, p: &Progress) -> Result<Recipe, Why> {
     let room = aur::room().map_err(|e| Why::Pacman(aur::disk(&e)))?;
     let d = room.path();
     for n in ["recipe", "from"] { std::fs::create_dir(d.join(n)).map_err(|e| Why::Pacman(aur::disk(&e)))?; }
-    std::fs::write(d.join("pacman.conf"), "").map_err(|e| Why::Pacman(aur::disk(&e)))?;
-    let mut c = aur::online(aur::jail(d));
-    c.args(["--setenv", "GIT_TERMINAL_PROMPT", "0", "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--chdir", "/build/from", "--", "bash", "-c", TAKE, "simi", &format!("{}/{}.git", f.place.url(), f.base), LONG]);
-    let (ok, out) = process::run(&mut c, "", p, |_| {}, |_| {}).map_err(|e| Why::Pacman(Trouble::Other(e.to_string())))?;
+    let mut c = jail::online(jail::jail(d));
+    jail::writes(&mut c, d, "from");
+    c.args(["--setenv", "GIT_TERMINAL_PROMPT", "0", "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--chdir", "/build/from"]);
+    let (ok, out) = jail::run(c, &["bash", "-c", TAKE, "simi", &format!("{}/{}.git", f.place.url(), f.base), LONG], p, |_| {}, |_| {}).map_err(|e| Why::Pacman(Trouble::Other(e.to_string())))?;
     if !ok {
         if cfg!(test) { println!("{out}"); }
         return Err(Why::Pacman(if pacman::FULL.iter().any(|s| out.contains(s)) { Trouble::Space } else if out.contains("Could not resolve") || out.contains("Failed to connect") || out.contains("Couldn't connect") { Trouble::Offline } else { Trouble::Server }));
@@ -352,7 +353,6 @@ pub mod tests {
         let room = aur::room().unwrap();
         let d = room.path();
         for n in ["recipe", "from", "from/w", "home"] { std::fs::create_dir(d.join(n)).unwrap(); }
-        std::fs::write(d.join("pacman.conf"), "").unwrap();
         let sh = |s: &str| { let o = std::process::Command::new("sh").args(["-ec", s]).current_dir(d.join("from/w")).env("HOME", d.join("home")).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap(); assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr)); };
         let commit = "git add -A && git -c user.name=x -c user.email=x@x commit -qm x && rm -rf ../r.git && git clone -q --bare . ../r.git && git -C ../r.git update-ref refs/heads/simi HEAD";
         sh(&format!("git init -q . && mkdir -p keys/pgp && printf 'a\\nb' > PKGBUILD && printf '\\000\\001' > keys/pgp/k.asc && : > none && printf x > 'with space' && chmod +x PKGBUILD && ln -s /etc/passwd link && {commit}"));

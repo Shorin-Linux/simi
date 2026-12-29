@@ -13,6 +13,7 @@ use bowu_core::process::{self, TempDir};
 
 use crate::{audit, makers, pacman};
 use crate::formats::{bare, has_control, lines};
+use crate::jail::{self, Run, WITH, jail, jail_with, online, writes};
 use crate::pacman::{FULL, Local, Trouble};
 use crate::table::Row;
 use crate::web::{self, Json, Miss};
@@ -251,7 +252,7 @@ impl Recipe {
     }
     fn makes(&self) -> bool { self.files.iter().filter(|f| f.0 == "PKGBUILD").any(|f| Self::has_tools(&String::from_utf8_lossy(&f.1))) }
     fn write(&self, d: &Path) -> std::io::Result<()> {
-        for n in ["recipe", "from", "to", "home", "work"] { fs::create_dir(d.join(n))?; }
+        for n in ["recipe", "from"] { fs::create_dir(d.join(n))?; }
         for (n, b) in &self.files { fs::write(d.join("recipe").join(n), b)?; }
         fs::write(d.join("pacman.conf"), "[options]\nArchitecture = auto\n")?;
         fs::write(d.join("makepkg.conf"), settings(if self.row.is_some() { " !debug" } else { /* As the makers have it. */ " !debug !strip" }))
@@ -259,7 +260,7 @@ impl Recipe {
 }
 
 /// makepkg's settings where it's built. It's packed quickly, as it's unpacked again right away.
-pub fn settings(options: &str) -> String { "source /etc/makepkg.conf\nunset SRCPKGDEST LOGDEST GPGKEY\nexport PKGDEST=/build/to SRCDEST=/build/from BUILDDIR=/build/work PACKAGER='simi <simi@localhost>'\nMAKEFLAGS=${MAKEFLAGS:--j$(nproc)}\nCARCH=MACHINE\nPKGEXT=.pkg.tar.zst\nCOMPRESSZST=(zstd -c -q -T0 -1 -)\nBUILDENV=(!distcc !color !ccache !check !sign)\nOPTIONS+=(OPTS)\n".replace("OPTS", options.trim()).replace("MACHINE", crate::pacman::machine()) }
+pub fn settings(options: &str) -> String { "source /etc/makepkg.conf\nunset SRCPKGDEST LOGDEST GPGKEY\nexport PKGDEST=/build/to SRCDEST=/build/from BUILDDIR=/build/work/tree PACKAGER='simi <simi@localhost>'\nMAKEFLAGS=${MAKEFLAGS:--j$(nproc)}\nCARCH=MACHINE\nPKGEXT=.pkg.tar.zst\nCOMPRESSZST=(zstd -c -q -T0 -1 -)\nBUILDENV=(!distcc !color !ccache !check !sign)\nOPTIONS+=(OPTS)\n".replace("OPTS", options.trim()).replace("MACHINE", crate::pacman::machine()) }
 /// Whether a recipe says itself that what it needs is only there for browsers.
 pub fn wants_browser(build: &str) -> bool { lines(build).any(|l| bare(l).starts_with("DLAGENTS") && l.contains("Mozilla")) }
 
@@ -288,38 +289,6 @@ pub fn in_order(mut v: Vec<Recipe>) -> Option<Vec<Recipe>> {
     Some(out)
 }
 
-/// Where what was built before is unpacked, for what's built with it.
-pub const WITH: &str = "with";
-/// Runs something where it sees the system but nothing of the user's, has no network, and can write only to `d`, which is /build there.
-pub fn jail(d: &Path) -> Command { jail_with(d, false) }
-/// Only for building itself: what comes out of it is looked at with the system's own programs.
-pub fn jail_with(d: &Path, with: bool) -> Command {
-    let mut c = Command::new("/usr/bin/nice");
-    c.args(["-n", "10", "/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv"]);
-    // As if it were installed already.
-    let more: Vec<_> = with.then(|| fs::read_dir(d.join(WITH).join("usr")).ok()).flatten().into_iter().flatten().flatten().map(|f| (Path::new("/usr").join(f.file_name()), f.path())).collect();
-    // Each folder on its own, if they're all there: another disk at /usr/local would keep all of it from being laid over.
-    let each = more.iter().all(|(to, _)| to.symlink_metadata().is_ok_and(|m| m.is_dir()));
-    if each { c.args(["--ro-bind", "/usr", "/usr"]); for (to, f) in &more { c.arg("--overlay-src").arg(to).arg("--overlay-src").arg(f).arg("--ro-overlay").arg(to); } }
-    else { c.args(["--overlay-src", "/usr", "--overlay-src"]).arg(d.join(WITH).join("usr")).args(["--ro-overlay", "/usr"]); }
-    c.args(["--symlink", "usr/bin", "/bin", "--symlink", "usr/bin", "/sbin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64"]);
-    let opt = d.join(WITH).join("opt");
-    if with && opt.is_dir() { c.args(["--overlay-src", "/opt", "--overlay-src"]).arg(opt).args(["--ro-overlay", "/opt"]); } else { c.args(["--ro-bind-try", "/opt", "/opt"]); }
-    // What compilers and the like keep outside /usr: without the first two no manual page can be made from DocBook, for example.
-    for f in ["/etc/xml", "/etc/sgml", "/etc/texmf", "/var/lib/texmf", "/etc/mono", "/etc/dotnet", "/etc/java-openjdk", "/etc/os-release", "/etc/ssl/openssl.cnf", "/etc/services", "/etc/protocols", "/etc/mime.types",
-        "/etc/makepkg.conf", "/etc/makepkg.conf.d", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/etc/ssl/certs", "/etc/ca-certificates", "/etc/fonts", "/etc/alternatives", "/var/lib/pacman/local"] { c.args(["--ro-bind-try", f, f]); }
-    c.args(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind"]).arg(d).args(["/build", "--ro-bind"]).arg(d.join("pacman.conf")).args(["/etc/pacman.conf", "--chdir", "/build/recipe"]);
-    for (k, v) in [("PATH", "/usr/bin:/usr/bin/core_perl"), ("HOME", "/build/home"), ("LANG", "C.UTF-8"), ("LC_ALL", "C.UTF-8"), ("USER", "user"), ("TERM", "dumb"), /* It would only expect the refusal it gets outside. */ ("FAKEROOTDONTTRYCHOWN", "1")] { c.args(["--setenv", k, v]); }
-    c
-}
-/// The same with the network. It's this computer's own, where programs may listen that ask nobody who they are because they're at no path. Those stay out of reach.
-pub fn online(mut c: Command) -> Command {
-    c.arg("--share-net");
-    for f in ["/etc/resolv.conf", "/etc/hosts", "/etc/gai.conf"] { c.args(["--ro-bind-try", f, f]); }
-    for k in ["http_proxy", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] { if let Some(v) = std::env::var_os(k) { c.args(["--setenv", k]).arg(v); } }
-    crate::shut::apart(&mut c);
-    c
-}
 /// Fetches one state of a project and nothing besides: no history, none of the projects it may contain, nothing that would run. Only https, and only where it says. In the same place as building, but with a network.
 const CLONE: &str = r#"
 git init -q --bare --template= -- "$3" && cd -- "$3" && exec git -c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=45 -c credential.helper= -c core.hooksPath=/dev/null -c transfer.fsckObjects=true \
@@ -327,21 +296,21 @@ git init -q --bare --template= -- "$3" && cd -- "$3" && exec git -c protocol.all
 "#;
 fn clone(d: &Path, f: &Far, get: &str) -> Command {
     let mut c = online(jail(d));
+    writes(&mut c, d, "from");
     c.args(["--setenv", "GIT_TERMINAL_PROMPT", "0", "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--chdir", "/build/from", "--", "bash", "-c", CLONE, "simi", &f.url, get, &f.name]);
     c
 }
 /// How much there is of a download.
 pub fn weight(p: &Path) -> u64 { if p.is_dir() { fs::read_dir(p.join("objects/pack")).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum() } else { p.metadata().map_or(0, |m| m.len()) } }
 
-/// What makepkg makes of a recipe. Running it that far must leave nothing behind: what's downloaded next is written from outside, and would follow a link.
+/// What makepkg makes of a recipe. Running it that far leaves nothing behind.
 pub fn read(d: &Path) -> Option<Info> {
     let run = |a: &[&str]| {
         let p = Progress::default();
         let end = Instant::now() + Duration::from_secs(20);
         let mut c = jail(d);
-        c.args(["--remount-ro", "/build"]);
         for n in ["from", "to", "home", "work"] { c.arg("--tmpfs").arg(Path::new("/build").join(n)); }
-        let r = process::run(c.arg("--").args(a), "", &p, |_| if Instant::now() > end { p.cancel.store(true, Relaxed); }, |_| {}).ok()?;
+        let r = jail::run(c, a, &p, |_| if Instant::now() > end { p.cancel.store(true, Relaxed); }, |_| {}).ok()?;
         r.0.then(|| Info::read(&r.1))?
     };
     run(&["bash", "-c", QUICK]).or_else(|| run(&["makepkg", "--config", "/build/makepkg.conf", "--printsrcinfo"]))
@@ -434,20 +403,18 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[Before], p: &Progress, tel
     let mut needs = r.info.needs(&r.names);
     // The last ones first: what they need themselves came before them.
     lay(d, &mut needs, before).ok_or_else(|| Trouble::Other(String::new()))?;
-    let mut make = jail_with(d, d.join(WITH).is_dir());
-    make.args(["--", "makepkg", "--config", "/build/makepkg.conf", "--nodeps", "--noconfirm", "--nocheck", "--skippgpcheck", "--noprogressbar"]);
+    let mut own = vec!["--nocheck", "--skippgpcheck"];
     // It has what it needs of it, and can't ask for more.
-    if far.iter().any(|f| f.at.is_some()) { make.arg("--holdver"); }
-    let run = process::run(&mut make, "", p, |_| {}, log);
-    let (ok, out) = run.map_err(|e| other(&e))?;
+    if far.iter().any(|f| f.at.is_some()) { own.push("--holdver"); }
+    let run = Run::new(d).map_err(|e| disk(&e))?;
+    let (ok, out) = run.makepkg(jail_with(d, d.join(WITH).is_dir()), &own, p, |_| {}, log).map_err(|e| other(&e))?;
     if stopped() { return Err(other(&"")); }
     if !ok { return Err(if FULL.iter().any(|s| out.contains(s)) { Trouble::Space } else if out.contains("did not pass the validity check") { /* What's there now is another version. */ Trouble::Gone } else { Trouble::Other(String::new()) }); }
     let mut made = vec![];
     let known = |s: &str| matches!(allowed, Allowed::Row(r) if r.sums.iter().any(|k| s.starts_with(k.as_str())));
-    for p in fs::read_dir(d.join("to")).map_err(|e| other(&e))?.flatten().map(|e| e.path()) {
-        let odd = |w: &str| { log(&format!("==> {}: {w}", p.file_name().unwrap_or_default().to_string_lossy())); Err(Trouble::Other(String::new())) };
-        let Some(l) = open(&p).and_then(|f| Some((crate::read::list(&f, &stopped)?, f))) else { return odd("?") };
-        let (l, file) = l;
+    for file in run.made(&r.names).map_err(|e| other(&e))? {
+        let Some(l) = crate::read::list(&file, &stopped) else { log("==> ?"); return Err(Trouble::Other(String::new())) };
+        let odd = |w: &str| { log(&format!("==> {}: {w}", crate::formats::clean(&l.name))); Err(Trouble::Other(String::new())) };
         if !r.names.contains(&l.name) { continue; }
         // It could have come out differently from what the recipe says.
         let Some(others) = (if let Allowed::Makers(m) = allowed { others(&l, &r.names, m) } else { Some(HashSet::new()) }) else { return odd("?") };
@@ -457,7 +424,7 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[Before], p: &Progress, tel
     if stopped() { return Err(other(&"")); }
     if made.len() != r.names.len() { return Err(Trouble::Other(String::new())); }
     // It may be kept for a while.
-    for n in ["work", "from", WITH] { fs::remove_dir_all(d.join(n)).ok(); }
+    for n in ["from", WITH] { process::remove(&d.join(n)).ok(); }
     Ok((room, made))
 }
 /// What of a package is called like somebody else's, or is where others have something already. None if that can't be known.
@@ -486,9 +453,14 @@ fn unpack(d: &Path, f: &fs::File) -> Option<()> {
     let to = d.join(WITH);
     fs::create_dir_all(to.join("usr")).ok()?;
     let mut c = jail(d);
+    writes(&mut c, d, WITH);
     // By its descriptor's own name, for a place in the file of its own.
     c.args(["--", "bsdtar", "-xf", "/proc/self/fd/0", "-C", "/build/with", "--no-same-permissions", /* What pacman knows about it. */ "--exclude", "^.[A-Z]*"]).stdin(f.try_clone().ok()?);
-    c.output().ok()?.status.success().then_some(())
+    if !c.output().ok()?.status.success() { return None; }
+    // What the next one gets in the place of the system's are folders. A link there would be followed from outside.
+    let is = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
+    let fine = is(&to.join("usr")) && fs::read_dir(to.join("usr")).ok()?.all(|e| e.is_ok_and(|e| is(&e.path()))) && (is(&to.join("opt")) || to.join("opt").symlink_metadata().is_err());
+    fine.then_some(())
 }
 pub fn disk(e: &std::io::Error) -> Trouble { if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) { Trouble::Space } else { Trouble::Other(e.to_string()) } }
 
@@ -559,7 +531,7 @@ mod tests {
         assert!(!jail(Path::new("/x")).get_args().any(|a| a == "--share-net" || a == "--ro-overlay"));
     }
     /// Not inside every other container.
-    fn can_shut_in() -> bool { let d = tempfile::tempdir().unwrap(); for n in ["recipe", "home"] { fs::create_dir(d.path().join(n)).unwrap(); } fs::write(d.path().join("pacman.conf"), "").unwrap(); jail(d.path()).args(["--", "true"]).status().is_ok_and(|s| s.success()) }
+    fn can_shut_in() -> bool { let d = tempfile::tempdir().unwrap(); fs::create_dir(d.path().join("recipe")).unwrap(); jail(d.path()).args(["--", "true"]).status().is_ok_and(|s| s.success()) }
 
     /// Really built. What it does to its script or its files while that goes on isn't what somebody has looked at.
     #[test]
@@ -576,12 +548,8 @@ mod tests {
             (b, log.into_inner().unwrap())
         };
         let (b, log) = made("", false);
-        let (room, b) = b.unwrap_or_else(|e| panic!("{e:?} {log}"));
+        let (_room, b) = b.unwrap_or_else(|e| panic!("{e:?} {log}"));
         assert_eq!((b.len(), b[0].name.as_str(), b[0].version.as_str(), b[0].size), (1, "a", "1-1", b[0].file.metadata().unwrap().len()));
-        // Whatever is put in its place by then.
-        let f = fs::read_dir(room.path().join("to")).unwrap().next().unwrap().unwrap().path();
-        fs::remove_file(&f).unwrap();
-        fs::write(&f, "another").unwrap();
         assert_eq!(crate::install::sum(&b[0].file).as_ref(), Some(&b[0].sum));
         let odd = [
             ("  echo 'post_install() { id; }' > \"$startdir/a.install\"", false, ".INSTALL"), ("  echo 'post_install() { id; }' > \"$startdir/a.install\"", true, ".INSTALL"), ("  install -Dm644 /dev/null \"$pkgdir/usr/share/libalpm/hooks/a.hook\"", true, "usr/share/libalpm/hooks/a.hook"), ("  install -Dm4755 /usr/bin/true \"$pkgdir/usr/bin/b\"", false, "usr/bin/b"),
@@ -591,7 +559,7 @@ mod tests {
         ];
         std::thread::scope(|s| for v in odd.chunks(3) { let made = &made; s.spawn(move || for (more, by_row, bad) in v {
             let (b, log) = made(more, *by_row);
-            assert!(b.is_err() && log.contains(&format!("pkg.tar.zst: {bad}")), "{more} {log}");
+            assert!(b.is_err() && log.contains(&format!("==> a: {bad}")), "{more} {log}");
         }); });
     }
 
@@ -610,6 +578,7 @@ mod tests {
         assert!(d.path().join("from").symlink_metadata().unwrap().is_dir() && fs::read_dir(d.path().join("from")).unwrap().next().is_none() && d.path().join("head").symlink_metadata().is_err());
         assert!(fs::read(d.path().join("makepkg.conf")).unwrap() == before && fs::read(d.path().join("recipe/PKGBUILD")).unwrap() == r.files[0].1);
         let mut c = jail(d.path());
+        for n in ["from", "to", "home", "work"] { c.arg("--tmpfs").arg(Path::new("/build").join(n)); }
         assert!(c.args(["--", "makepkg", "--config", "/build/makepkg.conf", "--printsrcinfo"]).output().unwrap().stdout.starts_with(b"pkgbase = a"));
     }
     #[test]

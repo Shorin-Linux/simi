@@ -1,11 +1,11 @@
 //! Installing, on a thread of its own: the password, what has to be built, and the part that runs as root.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -87,6 +87,8 @@ fn free_log(d: &std::path::Path, s: &Shelf) -> Option<(File, PathBuf)> {
     }
     own
 }
+/// How much of a log is kept at most.
+const LARGEST: u64 = if cfg!(test) { 4 << 10 } else { 16 << 20 };
 /// How many lines the window shows, and how long they are at most.
 const LINES: usize = 3;
 const LONG: usize = 200;
@@ -98,7 +100,7 @@ fn tongue(flat: bool) -> &'static crate::tongue::Tongue {
 
 /// What pacman, makepkg and flatpak have said about one job. All of it is in a file, which stays locked for as long as this is there. The window only ever has the last lines.
 #[derive(Default)]
-pub struct Log { file: Mutex<Option<(File, PathBuf)>>, /** As it came, and how many lines it's been. */ said: Mutex<(u64, VecDeque<String>)>, tongue: Mutex<Option<&'static crate::tongue::Tongue>> }
+pub struct Log { file: Mutex<Option<(File, PathBuf)>>, /** How much is in it. */ size: AtomicU64, /** As it came, and how many lines it's been. */ said: Mutex<(u64, VecDeque<String>)>, tongue: Mutex<Option<&'static crate::tongue::Tongue>> }
 /// The installer's, of the last time only.
 static LOG: OnceLock<Log> = OnceLock::new();
 pub fn log_file() -> PathBuf { LOG.get().and_then(Log::path).unwrap_or_else(|| logs().join("install.log")) }
@@ -113,6 +115,7 @@ impl Log {
         let mut l = self.file.lock().unwrap();
         if l.is_none() { *l = free_log(&logs(), s); }
         if let Some((f, _)) = &*l { f.set_len(0).ok(); }
+        self.size.store(0, Relaxed);
     }
     pub fn path(&self) -> Option<PathBuf> { self.file.lock().ok()?.as_ref().map(|l| l.1.clone()) }
     /// The last lines in the user's language, if there are others than after `seen`.
@@ -136,7 +139,18 @@ impl Log {
         }
     }
     /// Only for the file.
-    pub fn note(&self, l: &str) { if let Ok(mut f) = self.file.lock() && let Some((f, _)) = &mut *f { writeln!(f, "{l}").ok(); } }
+    pub fn note(&self, l: &str) {
+        let Ok(mut f) = self.file.lock() else { return };
+        let Some((f, p)) = &mut *f else { return };
+        writeln!(f, "{l}").ok();
+        // How something ended says more than how it began, and some never end.
+        if self.size.fetch_add(l.len() as u64 + 1, Relaxed) <= LARGEST { return; }
+        let mut b = vec![];
+        let end = File::open(p).and_then(|mut f| { f.seek(io::SeekFrom::End(-(LARGEST as i64) / 2))?; f.read_to_end(&mut b) });
+        let from = end.map_or(b.len(), |_| b.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1));
+        f.set_len(0).and_then(|()| f.write_all(&b[from..])).ok();
+        self.size.store((b.len() - from) as u64, Relaxed);
+    }
 }
 
 /// `left`: the user wants to go on although the last time was cut off. What comes of it is also what the thread returns, for when the window's gone.
@@ -400,6 +414,20 @@ mod tests {
         log.add("\u{1b}[0m");
         let v = log.lines(&mut seen).unwrap();
         assert!(v.len() == LINES && v[2].starts_with("4999 xx") && v.iter().all(|l| l.chars().count() == LONG) && log.said.lock().unwrap().1.len() <= LINES * 2, "{v:?}");
+    }
+    #[test]
+    fn a_log_has_an_end() {
+        let d = tempfile::tempdir().unwrap();
+        let log = Log { file: Mutex::new(free_log(d.path(), &JOBS)), ..Default::default() };
+        let f = log.path().unwrap();
+        for i in 0..5000 { log.note(&format!("line {i}")); assert!(i % 97 != 0 || f.metadata().unwrap().len() <= LARGEST); }
+        let s = fs::read_to_string(&f).unwrap();
+        let v: Vec<&str> = s.lines().collect();
+        assert!(v.len() > 100 && v.iter().enumerate().all(|(n, l)| *l == format!("line {}", 5000 - v.len() + n)), "{s}");
+        // One line that's longer than all of it.
+        log.note(&"x".repeat(LARGEST as usize * 3));
+        log.note("the end");
+        assert!(f.metadata().unwrap().len() <= LARGEST && fs::read_to_string(&f).unwrap().ends_with("the end\n"));
     }
     #[test]
     fn a_log_for_each_window() {

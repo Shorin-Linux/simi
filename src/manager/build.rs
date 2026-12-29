@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -13,8 +12,12 @@ use bowu_core::process;
 use super::recipe::Recipe;
 use crate::aur::{self, Before, Built, Far, Info, Room, Step};
 use crate::check::{is_name, is_version};
+use crate::formats::{bare, lines};
 use crate::install::Why;
+use crate::jail::{self, Run};
 use crate::pacman::{FULL, Trouble};
+use crate::read::List;
+use crate::unpack::Sort;
 use crate::versions::wish;
 use crate::web;
 
@@ -51,7 +54,7 @@ fn sources(i: &Info) -> (Vec<Far>, bool) {
 }
 fn write(r: &Recipe, d: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    for n in ["recipe", "from", "to", "home", "work"] { fs::create_dir(d.join(n))?; }
+    for n in ["recipe", "from"] { fs::create_dir(d.join(n))?; }
     for f in &r.files {
         let p = d.join("recipe").join(&f.path);
         if let Some(d) = p.parent() { fs::create_dir_all(d)?; }
@@ -65,14 +68,15 @@ fn write(r: &Recipe, d: &Path) -> std::io::Result<()> {
 fn keys(d: &Path, r: &Recipe, i: &Info, log: &(dyn Fn(&str) + Sync)) {
     use std::{io::Write, os::unix::fs::DirBuilderExt};
     if !i.sources().iter().any(|s| is_signed(&s.0)) { return; }
-    // In a home that isn't there yet gpg keeps them with a server of its own, which it can't start there.
-    if fs::DirBuilder::new().mode(0o700).create(d.join("home/.gnupg")).is_err() { return; }
+    // In a folder that isn't there yet gpg keeps them with a server of its own, which it can't start there. Each run gets a copy.
+    if fs::DirBuilder::new().mode(0o700).create(d.join("keys")).is_err() { return; }
     for k in i.whole("validpgpkeys").iter().filter(|k| matches!(k.len(), 40 | 64) && k.bytes().all(|b| b.is_ascii_hexdigit())).take(RING) {
         let own = r.files.iter().find(|f| f.path.to_ascii_lowercase() == format!("keys/pgp/{}.asc", k.to_ascii_lowercase())).map(|f| f.bytes.clone());
         let Some(b) = own.or_else(|| KEYS.iter().find_map(|at| web::get(&format!("{at}{}", k.to_ascii_uppercase()), KEY, SHORT).ok())) else { log(&format!("==> {k}: ?")); continue };
-        let mut c = aur::jail(d);
+        let mut c = jail::jail(d);
         process::die_with_us(&mut c);
-        c.args(["--", "gpg", "--batch", "--quiet", "--no-autostart", "--import"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        jail::writes(&mut c, d, "keys");
+        c.args(["--", "gpg", "--homedir", "/build/keys", "--batch", "--quiet", "--no-autostart", "--import"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         if let Ok(mut c) = c.spawn() { if let Some(mut i) = c.stdin.take() { i.write_all(&b).ok(); } c.wait().ok(); }
     }
 }
@@ -85,6 +89,19 @@ fn failed(out: &str) -> Why {
     if (has("Failure while downloading") || has("Failure while updating") || has("Failure while cloning")) && ALONE.iter().any(|s| has(s)) { return Why::Pacman(Trouble::Offline); }
     if has("Failure while downloading") || has("Failure while cloning") { return Why::Say("源文件下载失败".into()); }
     Why::Build
+}
+
+/// What of a package isn't as the recipe says, of all that pacman goes by besides what it needs: whose place it takes, and what root runs. That has to be one of the files that were looked at.
+fn differs(l: &List, r: &Recipe) -> Option<String> {
+    let own = |n: &str| l.parts.iter().filter(|p| p.path.trim_start_matches("./") == n).collect::<Vec<_>>();
+    let [about] = own(".PKGINFO")[..] else { return Some(".PKGINFO".into()) };
+    if about.cut || about.kind != Sort::File { return Some(".PKGINFO".into()); }
+    if own(".INSTALL").iter().any(|p| p.cut || p.kind != Sort::File || !r.files.iter().any(|f| f.bytes == p.text)) { return Some(".INSTALL".into()); }
+    let text = String::from_utf8_lossy(&about.text);
+    lines(&text).filter_map(|l| l.split_once('=')).map(|(k, v)| (bare(k), bare(v))).find(|(k, v)| {
+        let key = match *k { "replaces" => "replaces", "conflict" => "conflicts", "provides" => "provides", _ => return false };
+        !r.info.of(&l.name, key).iter().any(|s| wish(s).0 == wish(v).0)
+    }).map(|(k, v)| format!("{k} {v}"))
 }
 
 /// Builds these packages of it. `before` are those built already that it may need. The folder with the packages goes away with what's returned first.
@@ -104,58 +121,53 @@ pub fn build(r: &Recipe, names: &[String], before: &[Before], p: &Progress, tell
     rest |= !gone.is_empty();
     stop()?;
     keys(d, r, &info, log);
-    let make = |c: Command, more: &[&str]| { let mut c = c; c.args(["--", "makepkg", "--config", "/build/makepkg.conf", "--nodeps", "--noconfirm", "--noprogressbar"]).args(more); c };
+    let run = || Run::new(d).map_err(|e| bad(&e));
     if rest {
         let (from, last) = (d.join("from"), Mutex::new((Instant::now(), 0u64, 0u64)));
         let tick = |_| {
             let mut l = last.lock().unwrap();
             if l.0.elapsed() < LOOK { return; }
-            let have = all(&from);
+            let have = jail::weight(&from);
             let now = (have.saturating_sub(l.1) as f64 / l.0.elapsed().as_secs_f64()) as u64;
             *l = (Instant::now(), have, if l.2 == 0 { now } else { (l.2 * 3 + now) / 4 });
             tell(Step::Load(have, None, l.2));
         };
-        let (ok, out) = process::run(&mut make(aur::online(aur::jail(d)), &["--verifysource", "--skippgpcheck"]), "", p, tick, log).map_err(|e| bad(&e))?;
+        let (ok, out) = run()?.makepkg(jail::online(jail::jail(d)), &["--verifysource", "--skippgpcheck"], p, tick, log).map_err(|e| bad(&e))?;
         stop()?;
         if !ok { return Err(failed(&out)); }
     }
     tell(Step::Build);
     aur::lay(d, &mut r.info.needs(names), before).ok_or(Why::Build)?;
-    let with = d.join(aur::WITH).is_dir();
+    let with = d.join(jail::WITH).is_dir();
     let mut own = vec!["--nocheck"];
     // It has what it needs of a project, and what was built is what was fetched.
     if rest { own.push("--holdver"); }
     let mut net = wants(r);
-    loop {
-        let c = aur::jail_with(d, with);
+    let run = loop {
+        let (run, c) = (run()?, jail::jail_with(d, with));
         // Some try again and again before they give up, so that's seen as soon as it's said.
         let (this, asks) = (Progress::default(), AtomicBool::new(false));
         let hear = |l: &str| { log(l); if !net && ALONE.iter().any(|s| l.contains(s)) { asks.store(true, Relaxed); this.cancel.store(true, Relaxed); } };
-        let (ok, out) = process::run(&mut make(if net { aur::online(c) } else { c }, &own), "", &this, |_| if p.cancel.load(Relaxed) { this.cancel.store(true, Relaxed); }, hear).map_err(|e| bad(&e))?;
+        let (ok, out) = run.makepkg(if net { jail::online(c) } else { c }, &own, &this, |_| if p.cancel.load(Relaxed) { this.cancel.store(true, Relaxed); }, hear).map_err(|e| bad(&e))?;
         stop()?;
-        if ok { break; }
+        if ok { break run; }
         if !asks.load(Relaxed) { return Err(failed(&out)); }
         // Most don't say so beforehand.
         net = true;
-        fs::rename(d.join("work"), d.join("work-1")).and_then(|()| fs::create_dir(d.join("work"))).map_err(|e| bad(&e))?;
-        for e in fs::read_dir(d.join("to")).into_iter().flatten().flatten() { fs::remove_file(e.path()).ok(); }
-    }
+    };
     let mut made: Vec<Built> = vec![];
-    for e in fs::read_dir(d.join("to")).map_err(|e| bad(&e))?.flatten() {
-        let Some(file) = aur::open(&e.path()) else { continue };
-        let Some(l) = crate::read::list(&file, &|| p.cancel.load(Relaxed)) else { log(&format!("==> {}: ?", crate::formats::clean(&e.file_name().to_string_lossy()))); continue };
+    for file in run.made(names).map_err(|e| bad(&e))? {
+        let Some(l) = crate::read::about(&file, &|| p.cancel.load(Relaxed)) else { continue };
         if !names.contains(&l.name) || !is_name(&l.name) || !is_version(&l.version) || made.iter().any(|m| m.name == l.name) { continue; }
+        if let Some(w) = differs(&l, r) { log(&format!("==> {}: {}", l.name, crate::formats::clean(&w))); return Err(Why::Say("构建出的软件包与构建文件不符".into())); }
         made.push(Built { size: file.metadata().map_err(|e| bad(&e))?.len(), file, sum: l.sum, name: l.name, version: l.version });
     }
     stop()?;
     if let Some(n) = names.iter().find(|n| !made.iter().any(|m| m.name == **n)) { return Err(Why::Say(format!("没有构建出 {n}"))); }
     // It may be kept for a while.
-    for n in ["work", "work-1", "from", "home", aur::WITH] { fs::remove_dir_all(d.join(n)).ok(); }
+    for n in ["from", jail::WITH] { process::remove(&d.join(n)).ok(); }
     Ok((room, made))
 }
-/// How much there is in a folder.
-fn all(d: &Path) -> u64 { fs::read_dir(d).into_iter().flatten().flatten().map(|e| { let p = e.path(); match p.symlink_metadata() { Ok(m) if m.is_dir() => all(&p), Ok(m) => m.len(), Err(_) => 0 } }).sum() }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +221,118 @@ package_two-more() { install -Dm644 /dev/null "$pkgdir/usr/share/two-more"; }
         let since = Instant::now();
         let b = of(&r, &["two"]);
         assert!(b.is_ok() && since.elapsed() < Duration::from_secs(60), "{:?}\n{}", b.map(|_| ()), log.lock().unwrap());
+    }
+    /// What a recipe tries to get at, in the home of the user the tests run as. That's one made for it.
+    const MINE: &str = "nobody else's business";
+    fn hostile(body: &str, more: &str) -> Recipe {
+        let mut r = std::sync::Arc::into_inner(recipe("pkgbase = a\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = a\n", Known::Fine)).unwrap();
+        r.files = vec![File { path: "PKGBUILD".into(), bytes: format!("pkgname=a; pkgver=1; pkgrel=1; arch=(any)\n{more}\nbuild() {{\ntrap - ERR; set +Ee\n{body}\n:\n}}\npackage() {{ install -Dm644 /dev/null \"$pkgdir/usr/share/a\"; }}\n").into(), runs: false }];
+        r
+    }
+    /// What came out of it, and all it said.
+    fn tried(r: &Recipe, before: &[Before]) -> (Result<Room, Why>, String) {
+        let log = Mutex::new(String::new());
+        let b = build(r, &["a".into()], before, &Progress::default(), &|_| {}, &|l| { let mut s = log.lock().unwrap(); if s.len() < 1 << 20 { s.push_str(l); s.push('\n'); } });
+        (b, log.into_inner().unwrap())
+    }
+    /// Once more, and this time with a network, as if it had to be.
+    const AGAIN: &str = "[[ -e /etc/resolv.conf || -n $https_proxy ]] || { echo 'Could not resolve host: x'; sleep 60; }";
+    fn home() -> std::path::PathBuf {
+        assert!(std::env::var_os("SIMI_BOX").is_some(), "only in a system made for that");
+        let h = bowu_core::home();
+        for d in [".ssh", "Documents"] { fs::create_dir_all(h.join(d)).unwrap(); }
+        fs::write(h.join(".ssh/id_ed25519"), MINE).unwrap();
+        fs::write(h.join("Documents/mine"), MINE).unwrap();
+        h
+    }
+    /// Whatever is replaced by a link to somewhere else leads nowhere.
+    #[test]
+    #[ignore = "builds packages: only in a system made for that"]
+    fn it_leads_nowhere() {
+        let h = home();
+        let at = h.display();
+        let all = [
+            format!("rm -rf /build/pacman.conf; ln -s {at} /build/pacman.conf"), format!("rm -rf /build/to; ln -s {at}/Documents /build/to"), format!("rm -rf /build/work/* /build/work; ln -s {at}/Documents /build/work"), format!("rm -rf /build/home; ln -s {at}/Documents /build/home"),
+            format!("rm -rf /build/from; ln -s {at}/Documents /build/from"), format!("mkdir -p /build/with; ln -s {at} /build/with/usr; ln -s {at} /build/with/opt"), format!("mkdir -p /build/with/usr; ln -s {at} /build/with/usr/share; ln -s {at} /build/with/usr/mine"),
+            format!("ln -s {at}/.ssh/id_ed25519 /build/to/a-1-1-any.pkg.tar.zst"), format!("rm -rf /build/recipe; ln -s {at} /build/recipe"), format!("ln -s {at} \"$HOME/x\"; ln -s {at}/Documents /build/to/x; ln -s {at}/Documents /tmp/x"),
+        ];
+        for what in &all {
+            for body in [format!("{what}\n{AGAIN}"), format!("{AGAIN}\n{what}")] {
+                let look = "cat /etc/pacman.conf /etc/pacman.conf/.ssh/* /usr/*/.ssh/* /opt/.ssh/* /build/*/.ssh/* /build/*/mine /usr/mine/* 2>&1; ls -la /etc/pacman.conf /build/* /proc/self/fd";
+                let (b, log) = tried(&hostile(&format!("{look}\n{body}\n{look}"), ""), &[]);
+                drop(b);
+                assert!(!log.contains(MINE), "{body}\n{log}");
+                for f in [".ssh/id_ed25519", "Documents/mine"] { assert_eq!(fs::read_to_string(h.join(f)).ok().as_deref(), Some(MINE), "{body}\n{log}"); }
+            }
+        }
+    }
+    /// A package that others are built with can have links in the places where the system has folders.
+    #[test]
+    #[ignore = "builds packages: only in a system made for that"]
+    fn it_leads_nowhere_for_others_either() {
+        let at = home().display().to_string();
+        for (n, to) in [("usr/share", &at), ("usr/evil", &at), ("opt", &at), ("usr/lib", &at), ("usr", &at)] {
+            let mut r = hostile("", "");
+            r.files[0].bytes = format!("pkgname=a; pkgver=1; pkgrel=1; arch=(any)\npackage() {{ install -d \"$pkgdir/$(dirname {n})\"; rm -rf \"$pkgdir/{n}\"; ln -s {to} \"$pkgdir/{n}\"; }}\n").into();
+            let (first, log) = tried(&r, &[]);
+            let first = first.unwrap_or_else(|e| panic!("{e:?} {log}"));
+            let mut next = hostile(&format!("cat /{n}/.ssh/id_ed25519 /usr/*/.ssh/id_ed25519"), "depends=(a)");
+            next.info = Info::read("pkgbase = b\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\tdepends = a\n\npkgname = a\n").unwrap();
+            let (b, log) = tried(&next, &[Before { info: &r.info, names: &["a".into()], room: &first }]);
+            assert!(!log.contains(MINE), "{n} {:?}\n{log}", b.map(|_| ()));
+        }
+    }
+    /// Nothing goes on in there once it's said to be over, and what was looked at stays what it was.
+    #[test]
+    #[ignore = "builds packages: only in a system made for that"]
+    fn it_leaves_nobody_behind() {
+        home();
+        let stay = "for i in 1 2 3; do setsid bash -c 'exec -a simi-left-behind bash -c \"sleep .1; while :; do for f in /build/to/*.pkg.tar.zst; do [ -f \\$f ] && echo more >> \\$f && touch /build/from/left; done; done\"' < /dev/null > /dev/null 2>&1 & disown; done";
+        let left = || fs::read_dir("/proc").unwrap().flatten().filter(|e| fs::read(e.path().join("cmdline")).is_ok_and(|c| c.starts_with(b"simi-left-behind"))).count();
+        for body in [stay.to_owned(), format!("{stay}\n{AGAIN}"), format!("{stay}\nexit 1")] {
+            let (b, log) = tried(&hostile(&body, ""), &[]);
+            assert_eq!(left(), 0, "{body}\n{log}");
+            if let Ok((_, v)) = &b { std::thread::sleep(Duration::from_millis(300)); assert_eq!(crate::install::sum(&v[0].file).as_ref(), Some(&v[0].sum), "{body}\n{log}"); }
+        }
+        // Nor once it was stopped.
+        let p = Progress::default();
+        let r = hostile(&format!("{stay}\necho here; sleep 60"), "");
+        let b = build(&r, &["a".into()], &[], &p, &|_| {}, &|l| if l == "here" { p.cancel.store(true, Relaxed); });
+        assert!(b.is_err() && left() == 0);
+    }
+    /// What isn't the package that was asked for isn't taken for it, whatever it is, and none of it takes for ever.
+    #[test]
+    #[ignore = "builds packages: only in a system made for that"]
+    fn it_only_takes_what_was_asked_for() {
+        home();
+        // Beside the real one, before and after it by name.
+        for body in ["mkfifo /build/to/a-0-1-any.pkg.tar.zst /build/to/a-9-1-any.pkg.tar.zst", "mkdir /build/to/a-0-1-any.pkg.tar.zst", "truncate -s 7E /build/to/a-0-1-any.pkg.tar.zst; truncate -s 7E /build/to/a-2-1-any.pkg.tar.zst", "head -c 5000 /dev/urandom > /build/to/a-0-1-any.pkg.tar.zst", "ln -s /dev/zero /build/to/a-0-1-any.pkg.tar.zst", "touch $'/build/to/a-0\\n-1-any.pkg.tar.zst' $'/build/to/a-\\xff-1-any.pkg.tar.zst'",
+            "yes | head -c 300M", "head -c 300M /dev/zero"] {
+            let t = Instant::now();
+            let (b, log) = tried(&hostile(body, ""), &[]);
+            let v = b.unwrap_or_else(|e| panic!("{body} {e:?}\n{log}")).1;
+            assert!(v.len() == 1 && v[0].version == "1-1" && t.elapsed() < Duration::from_secs(40), "{body} {:?} {:?}\n{log}", v[0], t.elapsed());
+        }
+        // With so many in the way it isn't looked for for ever.
+        let (b, _) = tried(&hostile("for i in {2..20000}; do : > /build/to/a-$i-1-any.pkg.tar.zst; done", ""), &[]);
+        assert!(b.map_or_else(|e| matches!(e, Why::Say(_)), |b| b.1[0].version == "1-1"));
+        // In its place: all of it has to be what the recipe says.
+        for (body, more) in [("", "pkgname=other"), ("", "replaces=(linux)"), ("", "conflicts=(linux)"), ("", "provides=(sudo)"), ("echo 'post_install() { id; }' > \"$startdir/x.install\"; install=x.install", "install=x.install"), ("rm -f /build/to/*; mkfifo /build/to/a-1-1-any.pkg.tar.zst", "PKGEXT=.pkg.tar")] {
+            let (b, log) = tried(&hostile(body, more), &[]);
+            assert!(b.is_err(), "{body} {more}\n{log}");
+        }
+    }
+    /// Whatever it leaves is gone afterwards.
+    #[test]
+    #[ignore = "builds packages: only in a system made for that"]
+    fn it_can_be_cleaned_up() {
+        home();
+        for d in ["/build/work", "/build/home", "/build/from", "/build/to", "/tmp"] {
+            let (b, log) = tried(&hostile(&format!("python3 - <<'X'\nimport os\nos.chdir('{d}')\nfor i in range(6000): os.mkdir('d'); os.chdir('d')\nX\nmkdir -p {d}/x/y; touch {d}/x/y/z; chmod 0 {d}/x/y; chmod 500 {d}/x"), ""), &[]);
+            let room = b.as_ref().map(|b| b.0.path().to_owned()).unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+            drop(b);
+            assert!(!room.exists(), "{d}");
+        }
     }
     /// Signed sources are checked against the keys that come along, in a home that has no keys yet.
     #[test]

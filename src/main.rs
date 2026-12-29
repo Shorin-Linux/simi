@@ -13,6 +13,7 @@ mod formats;
 mod home;
 mod image;
 mod install;
+mod jail;
 mod look;
 mod makers;
 mod manager;
