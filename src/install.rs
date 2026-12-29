@@ -47,7 +47,7 @@ pub enum News {
 
 /// How the window stops it.
 #[derive(Default)]
-pub struct Stop { pub now: Progress, to: Mutex<Option<ChildStdin>>, /** pkexec while it asks. */ asking: AtomicU32 }
+pub struct Stop { pub now: Progress, to: Mutex<Option<ChildStdin>>, /** What asks for the password, while it does. */ asking: AtomicU32 }
 impl Stop {
     pub fn stop(&self) {
         self.now.cancel.store(true, Relaxed);
@@ -55,6 +55,16 @@ impl Stop {
         match self.asking.load(Relaxed) { 0 => {} pid => unsafe { libc::kill(pid as i32, libc::SIGTERM); } }
         // While a file is being handed over it's locked, and whoever does that looks for `now`.
         if let Ok(mut t) = self.to.try_lock() && let Some(t) = &mut *t { t.write_all(b"cancel\n").and_then(|()| t.flush()).ok(); }
+    }
+    /// Waits for this one to have asked, or to be stopped, and gives what it says about it.
+    pub fn asks(&self, c: &mut Child) -> String {
+        self.asking.store(c.id(), Relaxed);
+        // Stopped before the number was there.
+        if self.is_on() { self.stop(); }
+        let mut e = String::new();
+        if let Some(r) = &mut c.stderr { r.read_to_string(&mut e).ok(); }
+        self.asking.store(0, Relaxed);
+        e
     }
     pub fn is_on(&self) -> bool { self.now.cancel.load(Relaxed) }
 }

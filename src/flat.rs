@@ -98,10 +98,13 @@ fn ask(a: &[&str]) -> Said {
     let mut c = Command::new(program("flatpak"));
     bowu_core::process::die_with_us(speak(c.args(a).stdout(Stdio::piped()).stderr(Stdio::piped())));
     let Ok(mut c) = c.spawn() else { return Said { out: String::new(), err: String::new(), fine: false } };
-    let all = |r: Option<Box<dyn Read + Send>>| std::thread::spawn(move || { let mut b = vec![]; if let Some(mut r) = r { r.read_to_end(&mut b).ok(); } String::from_utf8_lossy(&b).into_owned() });
+    let (to, from) = mpsc::channel();
+    let all = |r: Option<Box<dyn Read + Send>>| { let to = to.clone(); std::thread::spawn(move || { let mut b = vec![]; if let Some(mut r) = r { r.read_to_end(&mut b).ok(); } to.send(()).ok(); String::from_utf8_lossy(&b).into_owned() }) };
     let (out, err) = (all(c.stdout.take().map(|r| Box::new(r) as _)), all(c.stderr.take().map(|r| Box::new(r) as _)));
+    // It has said everything once it's over.
     let end = Instant::now() + LONG;
-    let fine = loop { match c.try_wait() { Ok(Some(s)) => break s.success(), Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(2)), _ => { c.kill().ok(); c.wait().ok(); break false; } } };
+    if !(0..2).all(|_| from.recv_timeout(end.saturating_duration_since(Instant::now())).is_ok()) { c.kill().ok(); }
+    let fine = c.wait().is_ok_and(|s| s.success());
     Said { out: out.join().unwrap_or_default(), err: err.join().unwrap_or_default(), fine }
 }
 #[cfg(test)]
@@ -326,7 +329,7 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
     let mut c = Command::new("/bin/sh");
     c.args(["-c", "read -r _ && exec \"$@\"", "sh"]).arg(program("flatpak")).args(["install", side(t.remote.user), "-y", &t.remote.name, &t.what]).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut c = speak(&mut c).stdin(Stdio::piped()).spawn().map_err(|_| Some(Why::Flat))?;
-    if !t.remote.user && let Err(w) = allow(c.id(), stop) { c.kill().ok(); c.wait().ok(); return Err(w); }
+    if !t.remote.user && let Err(w) = allow(c.id(), stop, log) { c.kill().ok(); c.wait().ok(); return Err(w); }
     c.stdin.take().unwrap().write_all(b"\n").ok();
     let (to, from) = mpsc::channel::<(String, bool)>();
     let hear = |r: Box<dyn Read + Send>, bad: bool| { let to = to.clone(); std::thread::spawn(move || { let (mut r, mut b) = (BufReader::new(r), vec![]); while r.read_until(b'\n', &mut b).is_ok_and(|n| n > 0) { if to.send((String::from_utf8_lossy(&b).trim_end().to_owned(), bad)).is_err() { break; } b.clear(); } }); };
@@ -378,18 +381,17 @@ pub fn install(t: &Take, id: &str, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync
     Err(Some(trouble(&err).map_or(Why::Flat, Why::Pacman)))
 }
 /// Asks for the password, if it takes one to install for all users. Flatpak itself never does if it's not to ask anything else either.
-fn allow(id: u32, stop: &Stop) -> Result<(), Option<Why>> {
+fn allow(id: u32, stop: &Stop, log: &dyn Fn(&str, bool)) -> Result<(), Option<Why>> {
     let mut c = Command::new(program("pkcheck"));
-    bowu_core::process::die_with_us(c.args(["-u", "--action-id", "org.freedesktop.Flatpak.app-install", "--process", &id.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()));
-    let Ok(mut c) = c.spawn() else { return Ok(()) };
-    loop {
-        if stop.is_on() { c.kill().ok(); c.wait().ok(); return Err(None); }
-        match c.try_wait() {
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Ok(Some(s)) if !s.success() => return Err(if s.code() == Some(2) { Some(Why::NoAgent) } else { None }),
-            _ => return Ok(()),
-        }
-    }
+    bowu_core::process::die_with_us(speak(&mut c).args(["-u", "--action-id", "org.freedesktop.Flatpak.app-install", "--process", &id.to_string()]).stdout(Stdio::null()).stderr(Stdio::piped()));
+    let mut c = c.spawn().map_err(|_| Some(Why::Flat))?;
+    let e = stop.asks(&mut c);
+    let s = c.wait().map_err(|_| Some(Why::Flat))?;
+    if s.success() { return Ok(()); }
+    for l in e.lines().filter(|l| !l.trim().is_empty()) { log(&formats::clean(l), false); }
+    // Refused or closed. The one that asked has said so already.
+    if stop.is_on() || s.code() == Some(3) || e.contains("Not authorized") { return Err(None); }
+    Err(Some(if s.code() == Some(2) { Why::NoAgent } else { Why::Flat }))
 }
 /// Takes away what came for it. What something else may need by now stays, and so does what would take a password. `parts` are those that it got to.
 fn clean(user: bool, id: &str, parts: &[Part], before: &[String], late: Option<&str>) {
@@ -515,17 +517,25 @@ pub mod tests {
     #[test]
     fn who_may() {
         let t = Take { remote: Remote { name: "flathub".into(), user: false, at: None }, ..take() };
-        let run = |asks: &str, stop: Stop| {
+        let run = |asks: &str, stop: std::sync::Arc<Stop>| {
             let d = stand_in(&[("does", "echo began >> asked; exit 1"), ("asks", asks)]);
             let r = install(&t, "org.example.App", &stop, &|_, _| {}, &|_| {});
             let asked = fs::read_to_string(d.path().join("asked")).unwrap();
             (r, asked.contains("app-install --process"), asked.contains("began"))
         };
-        for (asks, r) in [("exit 1", None), ("exit 2", Some(Why::NoAgent)), ("exit 3", None)] { assert_eq!(run(asks, Stop::default()), (Err(r), true, false), "{asks}"); }
-        assert_eq!(run("exit 0", Stop::default()), (Err(Some(Why::Flat)), true, true));
-        let (stop, now) = (Stop::default(), Instant::now());
+        for (asks, r) in [("echo 'Not authorized.' >&2; exit 1", None), ("exit 1", Some(Why::Flat)), ("exit 2", Some(Why::NoAgent)), ("exit 3", None)] { assert_eq!(run(asks, Default::default()), (Err(r), true, false), "{asks}"); }
+        assert_eq!(run("exit 0", Default::default()), (Err(Some(Why::Flat)), true, true));
+        // Stopped before it asks, and while it does.
+        let now = Instant::now();
+        let stop = std::sync::Arc::new(Stop::default());
         stop.stop();
-        assert_eq!((run("exec sleep 20", stop).0, now.elapsed() < Duration::from_secs(5)), (Err(None), true));
+        let r = run("exec sleep 20", stop);
+        assert_eq!((r.0, r.2), (Err(None), false));
+        let stop = std::sync::Arc::new(Stop::default());
+        let s = stop.clone();
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); s.stop(); });
+        assert_eq!(run("exec sleep 20", stop), (Err(None), true, false));
+        assert!(now.elapsed() < Duration::from_secs(5));
         STAND.set(None);
     }
     /// How it ends, and what's installed then.
