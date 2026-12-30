@@ -13,6 +13,10 @@
 浏览器 | Microsoft Edge | 微软浏览器 | microsoft-edge-stable-bin
 办公 | WPS Office | 文档、表格和演示 | wps-office-cn + wps-office-mui-zh-cn + wps-office-mime-cn
 办公 | LibreOffice | 开源办公套件 | libreoffice-fresh
+办公 | WordCraft | 文字处理 | wordcraft-bin
+办公 | GridCraft | 电子表格 | gridcraft-bin
+办公 | DeckCraft | 演示文稿 | deckcraft-bin
+办公 | PdfCraft | PDF 阅读和编辑 | pdfcraft-bin
 办公 | Obsidian | Markdown 笔记 | obsidian
 办公 | Typora | Markdown 编辑器 | typora
 办公 | XMind | 思维导图 | xmind, flathub:net.xmind.XMind
@@ -22,6 +26,7 @@
 影音 | 哔哩哔哩 | 视频网站客户端 | bilibili-bin
 影音 | Spotify | 在线音乐 | spotify-launcher, flathub:com.spotify.Client, spotify
 影音 | Easy Effects | 音效调节 | easyeffects
+创作 | PhotoCraft | 图片编辑 | photocraft-bin
 创作 | Krita | 数字绘画 | krita
 创作 | Blender | 三维建模 | blender
 创作 | Shotcut | 视频剪辑 | shotcut
