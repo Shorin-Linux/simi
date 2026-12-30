@@ -54,10 +54,26 @@ fn drawing(how: &'static str, done: impl Fn(pictures::Got) + Send + 'static) -> 
     pictures::Pictures::with(own, |_| std::time::Duration::from_millis(1500), done)
 }
 
+const HELP: &str = "\
+simi，软件管理和软件安装器
+
+用法：
+  simi [选项] [软件包]
+
+不给软件包时，打开软件管理。
+软件包可以是 Arch 软件包、deb、rpm、AppImage 或 flatpakref 文件，也可以是 Flathub 网页上的安装链接。
+
+选项：
+  -h, --help     显示这份帮助
+  -V, --version  显示版本
+  --             后面的内容当作文件，用于以 - 开头的名字
+";
+
 fn main() {
     qingqi::set_name("simi");
-    let Some(a) = std::env::args_os().nth(1) else { return manager::run() };
+    let Some(mut a) = std::env::args_os().nth(1) else { return manager::run() };
     match a.to_str() {
+        Some("-h" | "--help") => return print!("{HELP}"),
         Some("--read") => return read::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
         Some("--list") => return read::serve_list(),
         Some("--gather") => return manager::gather::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
@@ -67,7 +83,9 @@ fn main() {
         // One that can't even start programs, which only the rarest pictures take.
         Some("--icon") => { shut::shut_in(shut::Needs::Nothing); return pictures::serve(true, |_| None) }
         Some("--thumbnail") => std::process::exit(thumb::make(std::env::args_os().skip(2)).map_or(1, |()| 0)),
-        Some("--version") => return println!("simi {}", option_env!("SIMI_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))),
+        Some("-V" | "--version") => return println!("simi {}", option_env!("SIMI_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))),
+        Some("--") => { let Some(f) = std::env::args_os().nth(2) else { return manager::run() }; a = f; }
+        _ if a.as_encoded_bytes().starts_with(b"-") => { eprintln!("simi: 没有这个选项：{}\n用 simi --help 查看用法。", a.to_string_lossy()); std::process::exit(2) }
         _ => {}
     }
     let link = flat::link(&a.to_string_lossy());
