@@ -168,7 +168,8 @@ pub fn view(s: &Manager, p: &mut Painter, k: f32, (w, h): (f32, f32), room: &Roo
 fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
     let tight = w <= TIGHT;
     let (now, open) = (s.ui.find.now(), if tight { w - 20.0 - 34.0 * 2.0 - 4.0 * 3.0 } else { FIND.1 });
-    let alone = tight && s.finding;
+    // As long as any of the search is there.
+    let alone = tight && now > 0.0;
     let mut v = row().px(10.0).gap(4.0).center_y().child(flat(s, l, "more", "菜单", Sign::More, None, false, Act::More));
     if !alone {
         // The number keeps its place beside the name, which gives way first.
@@ -181,7 +182,10 @@ fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
     let wide = FIND.0 + (open - FIND.0) * part;
     v = v.child(if part > 0.0 {
         let hint = if s.tab == Tab::Has { "搜索已安装的软件" } else { "搜索软件" };
-        let f = field(&s.words, if s.finding { hint } else { "" }, TEXT, l.ink, l.mute, l.select).key("words").label(hint).grow(1.0).on_press(Act::Field);
+        // What was searched for goes with it. Where it doesn't get smaller, the text fades like the ground.
+        let c = |c: Color| if alone { a(c, f32::from(c[3]) / 255.0 * part) } else { c };
+        let f = field(if s.finding { &s.words } else { &s.ui.said }, hint, TEXT, c(l.ink), c(l.mute), l.select).key("words").label(hint).grow(1.0);
+        let f = if s.finding { f.on_press(Act::Field) } else { f };
         let e = row().h(38.0).pl(12.0 * part).radius(12.0).center_y().fill(a(l.field, part)).child(f).child(look.pr(8.0)).child(el().w(2.0 * part));
         // Alone it keeps a little away from the button before it.
         if alone { row().grow(1.0).pl(4.0).child(e.grow(1.0)) } else { e.w(wide) }

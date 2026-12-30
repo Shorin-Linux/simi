@@ -48,7 +48,7 @@ pub enum Held { #[default] None, /** Something that does what it does once it's 
 pub struct Ui {
     pub hot: String, pub held: Held, mouse: Option<(f32, f32)>, tree: El, /** The open menus with their numbers and places. */ menus: Vec<(u64, [f32; 4], El)>, /** The keys have moved the light, and the pointer has been here since. */ keyed: Option<(f32, f32)>,
     pub list: Scroll, pub side: Scroll, pub chips: Scroll, pub tabs: Scroll, pub tasks: Scroll, /** The text of a recipe, and the names of its files. */ pub file: Scroll, pub names: Scroll, hint: Hint,
-    /** How much of the sidebar and of the search is there. */ pub nav: Way, pub find: Way, /** The dialog, what's held over the window, and the list of jobs. */ pub fades: (Fade<Act>, Fade<Act>, Fade<Act>), /** The dialog that's fading in or was there last. */
+    /** How much of the sidebar and of the search is there. */ pub nav: Way, pub find: Way, /** What was searched for, while the search goes. */ pub said: TextEdit, /** The dialog, what's held over the window, and the list of jobs. */ pub fades: (Fade<Act>, Fade<Act>, Fade<Act>), /** The dialog that's fading in or was there last. */
     /** What's popular has been asked for since the page was opened. */ pub tried: bool, /** The chosen one is to be in sight. */ pub reveal: bool,
     /** Where cards were in the last frame, and of which list, in a window of which size. */ laid: Vec<(u32, [f32; 2])>, of: (u32, usize, (f32, f32), View, Tab, bool), slides: (HashMap<u32, [f32; 2]>, Way),
     room: Room, ground: Option<(Rc<Pixels>, [[u8; 4]; 2])>, spin: (Instant, std::cell::RefCell<Vec<Rc<Pixels>>>, std::cell::Cell<bool>), family: String, began: Instant, came: Option<Instant>,
@@ -60,7 +60,7 @@ const RINGS: usize = 48;
 const STEP: f32 = 720.0;
 impl Ui {
     pub fn new(p: &Prefs, began: Instant) -> Self {
-        Ui { hot: String::new(), held: Held::None, mouse: None, tree: qingqi::el::el(), menus: vec![], keyed: None, list: Scroll::default(), side: Scroll::default(), chips: Scroll::default(), tabs: Scroll::default(), tasks: Scroll::default(), file: Scroll::default(), names: Scroll::default(), hint: Hint::default(), nav: Way::new(p.side as u8 as f32, SLIDE), find: Way::new(0.0, FIND), fades: Default::default(), tried: false, reveal: false,
+        Ui { hot: String::new(), held: Held::None, mouse: None, tree: qingqi::el::el(), menus: vec![], keyed: None, list: Scroll::default(), side: Scroll::default(), chips: Scroll::default(), tabs: Scroll::default(), tasks: Scroll::default(), file: Scroll::default(), names: Scroll::default(), hint: Hint::default(), nav: Way::new(p.side as u8 as f32, SLIDE), find: Way::new(0.0, FIND), said: TextEdit::default(), fades: Default::default(), tried: false, reveal: false,
             laid: vec![], of: (0, 0, (0.0, 0.0), View::Cards, Tab::Get(0), false), slides: (HashMap::new(), Way::new(0.0, SLIDE)), room: Room::default(), ground: None, spin: (Instant::now(), Default::default(), Default::default()), family: String::new(), began, came: None, rings: Default::default(), secs: 0 }
     }
     pub fn is_hot(&self, key: &str) -> bool { self.hot == key }
@@ -513,6 +513,7 @@ impl Program for Manager {
         }
         self.words.focused = self.finding && self.dialog.is_none();
         self.ui.find.go(self.finding as u8 as f32);
+        if self.finding { self.ui.said = self.words.still(); }
         let room = Room::of(points.0, points.1, self);
         let bar = view::bar(self, p, k, &self.tone, &room);
         let view_h = room.list[3] - bar.as_ref().map_or(0.0, |b| b.1 + view::BELOW);

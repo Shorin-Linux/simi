@@ -17,7 +17,7 @@ path = "src/root/main.rs"
 [dependencies]
 libc = "0.2"
 # The toolkit, and the commit it's taken from.
-qingqi = { git = "https://github.com/Shorin-Linux/qingqi", rev = "5cdf7f2199feb8c063e578619c30ed5a88f8ab5a" }
+qingqi = { git = "https://github.com/Shorin-Linux/qingqi", rev = "fadba66e1c1205ece8b4fbba2a74288fbc2ded29" }
 rustix = { version = "1.1.7", features = ["fs", "process"] }
 
 [dev-dependencies]
