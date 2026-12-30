@@ -225,10 +225,12 @@ pub struct Plan { pub items: Vec<Item>, /** To download. */ pub bytes: u64, /** 
 const PLAN: &str = "%r|%n|%v|%s|%H|%P|%D";
 
 /// What `pacman -S` would install for these, each as `name` or `repo/name`.
-pub fn plan(targets: &[String], locals: &[Local]) -> Result<Plan, Trouble> {
+pub fn plan(targets: &[String], locals: &[Local]) -> Result<Plan, Trouble> { plan_with(targets, locals, pending()) }
+/// The same for whoever has asked already what's pending, since that takes longer than all else.
+pub fn plan_with(targets: &[String], locals: &[Local], new: Pending) -> Result<Plan, Trouble> {
     let mut a = vec!["-Sp", "--print-format", PLAN, "--"];
     a.extend(targets.iter().map(String::as_str));
-    planned(pacman(&a, None), locals)
+    planned(new, || pacman(&a, None), locals)
 }
 /// Which packages of the repositories serve these needs, each as `repo/name`, and what none of them does.
 pub fn serve(needs: &[String]) -> Result<(Vec<String>, Vec<String>), Trouble> {
@@ -250,7 +252,7 @@ pub fn serve(needs: &[String]) -> Result<(Vec<String>, Vec<String>), Trouble> {
     Ok((vec![], rest))
 }
 /// What `pacman -U` would install for this file. pacman reads it itself, so this also says whether it takes it.
-pub fn plan_file(f: &File, locals: &[Local]) -> Result<Plan, Trouble> { planned(pacman(&["-Up", "--print-format", PLAN, "--", "/proc/self/fd/0"], Some(f)), locals) }
+pub fn plan_file(f: &File, locals: &[Local]) -> Result<Plan, Trouble> { planned(pending(), || pacman(&["-Up", "--print-format", PLAN, "--", "/proc/self/fd/0"], Some(f)), locals) }
 /// The same for several, which are ours.
 pub fn plan_files(f: &[&File], locals: &[Local]) -> Result<Plan, Trouble> {
     // The files themselves, not whatever is called like them by now.
@@ -258,10 +260,10 @@ pub fn plan_files(f: &[&File], locals: &[Local]) -> Result<Plan, Trouble> {
     let paths: Vec<String> = mine.iter().map(|f| format!("/proc/self/fd/{f}")).collect();
     let mut a = vec!["-Up", "--print-format", PLAN, "--"];
     a.extend(paths.iter().map(String::as_str));
-    planned(pacman_with(&a, None, mine), locals)
+    planned(pending(), || pacman_with(&a, None, mine), locals)
 }
-fn planned(r: Result<String, String>, locals: &[Local]) -> Result<Plan, Trouble> {
-    let s = r.map_err(|e| match trouble(&e) {
+fn planned(new: Pending, ask: impl FnOnce() -> Result<String, String>, locals: &[Local]) -> Result<Plan, Trouble> {
+    let s = ask().map_err(|e| match trouble(&e) {
         Trouble::Needs(d) => { let v = versions_of(&d, locals); lacking(d, &v) }
         Trouble::Breaks(v) => {
             let have = |n: &str| locals.iter().find(|l| l.name == n).map_or("", |l| &l.version);
@@ -272,7 +274,7 @@ fn planned(r: Result<String, String>, locals: &[Local]) -> Result<Plan, Trouble>
         t => t,
     })?;
     let (mut p, needs) = read_plan(&s, locals).ok_or_else(|| Trouble::Other("pacman".into()))?;
-    if !needs.is_empty() { p.old = beneath(needs, locals, &pending()); }
+    if !needs.is_empty() { p.old = beneath(needs, locals, &new.join().unwrap_or_default()); }
     Ok(p)
 }
 /// In which versions there is what's needed, installed or in a repository.
@@ -323,7 +325,8 @@ fn lacking(d: String, there: &[String]) -> Trouble {
     if matches!(op, "=" | "<" | "<=") && there.iter().all(|h| !versions::compare(h, v).is_lt()) { Trouble::Aged } else { Trouble::Old }
 }
 /// What the repositories have in a newer version, without what the user holds back.
-fn pending() -> HashSet<String> { pacman(&["-Qu"], None).unwrap_or_default().lines().filter(|l| !l.ends_with("[ignored]")).filter_map(|l| Some(l.split_once(' ')?.0.to_owned())).collect() }
+pub fn pending() -> Pending { std::thread::spawn(|| pacman(&["-Qu"], None).unwrap_or_default().lines().filter(|l| !l.ends_with("[ignored]")).filter_map(|l| Some(l.split_once(' ')?.0.to_owned())).collect()) }
+pub type Pending = std::thread::JoinHandle<HashSet<String>>;
 /// Which of `among` are needed for these dependencies, directly or not.
 fn beneath(mut needs: Vec<String>, locals: &[Local], among: &HashSet<String>) -> Vec<String> {
     if among.is_empty() { return vec![]; }

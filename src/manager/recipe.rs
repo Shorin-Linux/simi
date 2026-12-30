@@ -96,6 +96,7 @@ pub fn resolve(w: &Wish, p: &Progress) -> Result<(Make, Vec<Item>), Why> {
     let mut o = options(w.from, &w.cache);
     o.recipes = w.seen.clone();
     let names: Vec<String> = w.names.iter().enumerate().map(|(i, n)| if i == 0 || w.renew { far(n) } else { n.clone() }).collect();
+    let new = pacman::pending();
     let plan = if w.renew { Updates::default().plan(&names, &o, &p.cancel) } else { simaur::plan(&names, &o, &p.cancel) }.map_err(why)?;
     if let Some((_, f)) = plan.left.first() { return Err(why(f.clone())); }
     if w.renew && plan.aur.is_empty() { return Err(Why::Say("AUR 中没有新版本".into())); }
@@ -107,7 +108,7 @@ pub fn resolve(w: &Wish, p: &Progress) -> Result<(Make, Vec<Item>), Why> {
     let m = Make { name: w.names[0].clone(), plan, with: o, parts, renew: w.renew, built: Mutex::default() };
     // Nobody is asked about something that then can't be done, like one that needs the system updated first.
     let (near, l) = (m.near(true), pacman::locals());
-    if !near.is_empty() && let Some(t) = crate::find::but(&pacman::plan(&near, &l).map_err(Why::Pacman)?, &super::jobs::names(&near), &l) { return Err(Why::Pacman(t)); }
+    if !near.is_empty() && let Some(t) = crate::find::but(&pacman::plan_with(&near, &l, new).map_err(Why::Pacman)?, &super::jobs::names(&near), &l) { return Err(Why::Pacman(t)); }
     Ok((m, go))
 }
 /// The recipe of one program, to read it.
