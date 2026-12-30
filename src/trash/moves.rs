@@ -299,24 +299,139 @@ mod tests {
     fn names(d: &Path) -> HashSet<PathBuf> { fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().into()).collect() }
     fn seen(p: &Path, to: &Path, d: &mut Disk) -> Seen { Seen::new(p, to, &p.symlink_metadata().unwrap(), d) }
 
+    /// A folder on another file system, and one to bring things to.
+    fn apart() -> Option<(tempfile::TempDir, tempfile::TempDir)> {
+        // /dev/shm and the build folder are different file systems on Linux desktops.
+        let (a, b) = (tempfile::tempdir_in("/dev/shm").ok()?, tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).ok()?);
+        assert_ne!(a.path().metadata().unwrap().dev(), b.path().metadata().unwrap().dev());
+        fs::create_dir(b.path().join("in")).unwrap();
+        Some((a, b))
+    }
+    fn go(from: &Path, to: &Path) -> io::Result<()> { move_new(from, to, &Progress::default()) }
+
+    #[test]
+    fn nothing_is_overwritten() {
+        let Some((a, b)) = apart() else { return };
+        let to = w(&b.path().join("in/x"), "old");
+        // From the same disk and from another one, onto a file, a folder and a link to nowhere.
+        fs::create_dir(b.path().join("in/d")).unwrap();
+        std::os::unix::fs::symlink("nowhere", b.path().join("in/l")).unwrap();
+        for d in [a.path(), b.path()] {
+            let from = w(&d.join("x"), "new");
+            for n in ["x", "d", "l"] { assert_eq!(go(&from, &b.path().join("in").join(n)).unwrap_err().kind(), io::ErrorKind::AlreadyExists, "{n}"); }
+            assert_eq!(r(from), "new");
+        }
+        assert_eq!((r(to), names(&b.path().join("in/d")).len()), ("old".into(), 0));
+        assert_eq!(fs::read_link(b.path().join("in/l")).unwrap(), Path::new("nowhere"));
+    }
+
+    #[test]
+    fn copies_keep_links_modes_and_times() {
+        let Some((a, b)) = apart() else { return };
+        let (d, to) = (a.path().join("d"), b.path().join("in/d"));
+        fs::create_dir_all(d.join("sub")).unwrap();
+        let f = w(&d.join("sub/run.sh"), "hi");
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o750)).unwrap();
+        std::os::unix::fs::symlink("nowhere", d.join("broken")).unwrap();
+        let m = f.metadata().unwrap();
+        go(&d, &to).unwrap();
+        let n = to.join("sub/run.sh").metadata().unwrap();
+        assert_eq!((m.mode(), m.modified().unwrap()), (n.mode(), n.modified().unwrap()));
+        assert_eq!(fs::read_link(to.join("broken")).unwrap(), Path::new("nowhere"));
+        assert!(!exists(&d));
+    }
+
+    #[test]
+    fn a_folder_cannot_go_into_itself() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("d");
+        fs::create_dir_all(d.join("in")).unwrap();
+        assert!(go(&d, &d.join("in/d")).is_err());
+        assert!(d.join("in").exists() && names(&d.join("in")).is_empty());
+    }
+
     #[test]
     fn moves_across_file_systems() {
-        // /dev/shm and the build folder are different file systems on Linux desktops.
-        let (Ok(a), Ok(b)) = (tempfile::tempdir_in("/dev/shm"), tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))) else { return };
-        assert_ne!(a.path().metadata().unwrap().dev(), b.path().metadata().unwrap().dev());
+        let Some((a, b)) = apart() else { return };
+        fs::create_dir(a.path().join("d")).unwrap();
+        w(&a.path().join("d/f"), "data");
+        go(&a.path().join("d"), &b.path().join("in/d")).unwrap();
+        assert_eq!(r(b.path().join("in/d/f")), "data");
+        assert!(!a.path().join("d").exists());
+    }
+
+    #[test]
+    fn nothing_goes_before_its_copy_is_on_the_disk() {
+        let Some((a, b)) = apart() else { return };
         let d = a.path().join("d");
         fs::create_dir(&d).unwrap();
-        for i in 0..150 { w(&d.join(format!("{i}")), &"x".repeat(30000)); }
-        for n in ["in", "breaks-1"] { fs::create_dir(b.path().join(n)).unwrap(); }
-        // One whose disk breaks: it stays, and what isn't safe over there is gone.
-        assert!(move_new(&d, &b.path().join("breaks-1/d"), &Progress::default()).is_err());
-        assert_eq!((names(&d).len(), names(&b.path().join("breaks-1")).len()), (150, 0));
-        let f = w(&a.path().join("f"), "data");
+        for i in 0..150 { w(&d.join(format!("{i}")), &format!("{i:03}").repeat(10000)); }
+        // The disk breaks at its first batch, or at a later one: all of it stays, and what isn't safe over there is gone.
+        for n in ["breaks-1", "breaks-2"] {
+            let bad = b.path().join(n);
+            fs::create_dir(&bad).unwrap();
+            assert!(go(&d, &bad.join("d")).is_err());
+            assert_eq!((names(&d).len(), names(&bad).len()), (150, 0), "{n}");
+            for i in 0..150 { assert_eq!(r(d.join(format!("{i}"))), format!("{i:03}").repeat(10000)); }
+        }
+        // So little that only the last look at the disk can tell.
+        let (f, bad) = (w(&a.path().join("f"), "data"), b.path().join("last/breaks-1"));
+        fs::create_dir_all(&bad).unwrap();
+        assert!(go(&f, &bad.join("f")).is_err() && r(f) == "data" && names(&bad).is_empty());
+        // And where the disk works.
+        let p = Progress::default();
+        move_new(&d, &b.path().join("in/d"), &p).unwrap();
+        assert_eq!((d.exists(), names(&b.path().join("in/d")).len()), (false, 150));
+        for i in 0..150 { assert_eq!(r(b.path().join(format!("in/d/{i}"))), format!("{i:03}").repeat(10000)); }
+    }
+
+    #[test]
+    fn cancelling_leaves_the_source_and_no_copy() {
+        let Some((a, b)) = apart() else { return };
         let p = Progress::default();
         p.cancel.store(true, Relaxed);
-        assert!(move_new(&f, &b.path().join("in/f"), &p).is_err() && r(f) == "data" && names(&b.path().join("in")).is_empty());
-        move_new(&d, &b.path().join("in/d"), &Progress::default()).unwrap();
-        assert!(!d.exists() && names(&b.path().join("in/d")).len() == 150 && r(b.path().join("in/d/7")).len() == 30000);
+        let f = w(&a.path().join("f"), "data");
+        assert_eq!(move_new(&f, &b.path().join("in/f"), &p).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!((r(f), names(&b.path().join("in")).len()), ("data".into(), 0));
+        // In the middle of it, also where the disk is slow.
+        let d = a.path().join("d");
+        fs::create_dir(&d).unwrap();
+        for i in 0..40 { File::create(d.join(i.to_string())).unwrap().set_len(3 << 20).unwrap(); }
+        let slow = b.path().join("slow");
+        fs::create_dir(&slow).unwrap();
+        let p = Progress::default();
+        let e = std::thread::scope(|s| {
+            s.spawn(|| { while fs::read_dir(slow.join("d")).map_or(0, |d| d.count()) < 10 { std::thread::sleep(Duration::from_millis(1)); } p.cancel.store(true, Relaxed); });
+            move_new(&d, &slow.join("d"), &p).unwrap_err()
+        });
+        assert_eq!((e.kind(), names(&slow).len(), names(&d).len()), (io::ErrorKind::Interrupted, 0, 40));
+        assert!((0..40).all(|i| d.join(i.to_string()).metadata().unwrap().len() == 3 << 20));
+    }
+
+    #[test]
+    fn a_failure_of_the_target_is_not_one_of_a_source() {
+        let Some((a, b)) = apart() else { return };
+        let p = Progress::default();
+        let mut d = Disk::quiet(b.path(), &p);
+        for (n, lost, full) in [(libc::EFBIG, false, false), (libc::ENAMETOOLONG, false, false), (libc::ENOSPC, false, true), (libc::EIO, true, true)] {
+            assert!(d.target::<()>(Err(io::Error::from_raw_os_error(n))).is_err());
+            assert_eq!((d.lost, d.full), (lost, full));
+        }
+        // No room for more.
+        let f = w(&a.path().join("f"), "data");
+        if let Ok(full) = OpenOptions::new().write(true).open("/dev/full") {
+            let mut d = Disk::quiet(b.path(), &p);
+            assert!(d.write(&mut File::open(&f).unwrap(), full, (Path::new("/none"), Path::new("/dev/full")), 0, |_| ()).is_err());
+            assert!(d.full && !d.lost);
+        }
+        if rustix::process::getuid().is_root() { return; }
+        // One that can't be read: all of the folder stays, and nothing of it is over there.
+        let d = a.path().join("d");
+        fs::create_dir(&d).unwrap();
+        for i in 0..6 { w(&d.join(i.to_string()), "data"); }
+        fs::set_permissions(d.join("3"), fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(go(&d, &b.path().join("in/d")).is_err());
+        assert_eq!((names(&d).len(), names(&b.path().join("in")).len()), (6, 0));
     }
 
     #[test]
@@ -367,5 +482,139 @@ mod tests {
         // One that's another file system's by now isn't it either.
         let f = seen(&d.join("saved"), b.path(), &mut disk);
         assert_eq!(Seen { id: (f.id.0 + 1, f.id.1), ..f }.is(&d.join("saved").symlink_metadata().unwrap(), &disk.cut), Some(false));
+    }
+
+    #[test]
+    fn cancelling_while_it_compares_leaves_the_source_whole() {
+        let Some((a, b)) = apart() else { return };
+        let (d, to) = (a.path().join("d"), b.path().join("in/d"));
+        fs::create_dir(&d).unwrap();
+        for i in 0..9 { w(&d.join(i.to_string()), &"x".repeat(3 << 19)); }
+        let p = Progress::default();
+        let mut disk = Disk::quiet(b.path(), &p);
+        let mut go = |cancel: bool, change: bool| {
+            let mut copied = vec![];
+            copy_tree(&d, &to, &mut disk, &mut copied).unwrap();
+            disk.flush().unwrap();
+            for c in &mut copied { c.vague = !c.kind.is_dir(); }
+            if change { fs::remove_file(d.join("3")).unwrap(); }
+            p.cancel.store(cancel, Relaxed);
+            weigh(copied.iter(), &disk);
+            // As `move_new` does it.
+            let r = remove(&copied, &mut disk);
+            if r.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::Interrupted) { give_up(&copied, &mut disk); }
+            p.cancel.store(false, Relaxed);
+            (r.is_ok(), d.exists().then(|| names(&d).len()), to.exists().then(|| names(&to).len()))
+        };
+        assert_eq!(go(true, false), (false, Some(9), None));
+        // The only one left of what someone removed meanwhile stays.
+        assert_eq!(go(true, true), (false, Some(8), Some(1)));
+        fs::remove_dir_all(&to).unwrap();
+        assert_eq!(go(false, false), (true, None, Some(8)));
+        // A copy goes, but not what someone made of it or put in its place.
+        let (one, two) = (w(&a.path().join("one"), "old"), b.path().join("two"));
+        std::os::unix::fs::symlink("one", a.path().join("link")).unwrap();
+        let after = |from: &Path, change: &dyn Fn(&Path)| {
+            let (mut d, mut copied) = (Disk::quiet(b.path(), &p), vec![]);
+            copy_tree(from, &two, &mut d, &mut copied).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            change(&two);
+            // The disk fails before or after that.
+            for lost in [false, true] { if lost { d.target::<()>(Err(io::Error::from_raw_os_error(libc::EIO))).unwrap_err(); } else { give_up(&copied, &mut d); } }
+            let left = two.symlink_metadata().is_ok();
+            fs::remove_file(&two).ok();
+            left
+        };
+        let timed = |p: &Path| { let m = one.metadata().unwrap(); File::options().write(true).open(p).unwrap().set_times(fs::FileTimes::new().set_modified(m.modified().unwrap())).unwrap(); };
+        assert!(!after(&one, &|_| ()) && !after(&a.path().join("link"), &|_| ()));
+        assert!(after(&one, &|p| { w(p, "new"); timed(p); }));
+        assert!(after(&one, &|p| { fs::remove_file(p).unwrap(); w(p, "new"); timed(p); }));
+        for l in ["link", "one"] { assert!(after(&a.path().join(l), &|p| { fs::remove_file(p).unwrap(); std::os::unix::fs::symlink("else", p).unwrap(); })); }
+        assert!(after(&one, &|p| { fs::rename(p, b.path().join("three")).unwrap(); w(p, "old"); }) && b.path().join("three").exists());
+        // Kept open there's nothing to look at, and what was summed up while it was read is known again.
+        let f = w(&a.path().join("f"), "old");
+        let s = |what: &str| { let mut h = DefaultHasher::new(); for b in what.as_bytes() { h.write(&[*b]); } Some(h.finish()) };
+        let one = Seen { vague: true, sum: s("old"), ..seen(&f, Path::new("/none"), &mut disk) };
+        assert!(one.same_inside(true, &p, &mut |_| ()).unwrap() && one.is(&f.symlink_metadata().unwrap(), &disk.cut).is_none());
+        let one = Seen { held: File::open(&f).ok(), sum: s("new"), ..one };
+        assert!(!one.same_inside(true, &p, &mut |_| ()).unwrap() && one.is(&f.symlink_metadata().unwrap(), &disk.cut) == Some(true));
+    }
+
+    #[test]
+    fn what_was_made_is_known_where_times_say_too_little() {
+        let Some((a, b)) = apart() else { return };
+        let (p, from, dir) = (Progress::default(), a.path().join("f"), b.path().join("in"));
+        // Too much to read in no time.
+        File::create(&from).unwrap().set_len(3 << 20).unwrap();
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let set = |p: &Path| File::options().write(true).open(p).unwrap().set_modified(long_ago).unwrap();
+        set(&from);
+        let after = |time: Duration, change: &dyn Fn(&Path)| {
+            let (to, mut d, mut copied) = (dir.join("f"), Disk::quiet(&dir, &p).like_fat(&dir), vec![]);
+            d.spare = time;
+            copy_tree(&from, &to, &mut d, &mut copied).unwrap();
+            change(&to);
+            give_up(&copied, &mut d);
+            let left = exists(&to);
+            fs::remove_file(&to).ok();
+            left
+        };
+        let (none, some) = (Duration::ZERO, Duration::from_secs(3));
+        // Nothing has to be read of what nobody touched, whatever else happens beside it.
+        assert!(!after(none, &|_| ()) && !after(none, &|p| { w(&p.with_file_name("other"), "x"); fs::read(p).unwrap(); }));
+        // An edit that puts the time back, another file, and one that was away meanwhile.
+        let edit = |p: &Path| { use std::os::unix::fs::FileExt; File::options().write(true).open(p).unwrap().write_at(b"x", 9).unwrap(); set(p); };
+        assert!(after(some, &edit) && after(none, &edit));
+        assert!(after(some, &|p| { fs::remove_file(p).unwrap(); fs::copy(&from, p).unwrap(); set(p); }));
+        assert!(after(some, &|p| { fs::rename(p, p.with_file_name("x")).unwrap(); fs::copy(&from, p).unwrap(); set(p); }));
+        // Its folder is another one.
+        assert!(after(some, &|p| { let d = p.parent().unwrap(); fs::rename(d, d.with_file_name("moved")).unwrap(); fs::create_dir(d).unwrap(); fs::copy(&from, p).unwrap(); set(p); }));
+        // Only touched, it's looked inside if there's time.
+        assert!(!after(some, &set) && after(none, &set));
+    }
+
+    #[test]
+    fn what_happens_while_it_is_written_counts_too() {
+        let Some((a, b)) = apart() else { return };
+        use std::os::unix::fs::FileExt;
+        let (p, dir) = (Progress::default(), b.path().join("in"));
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let (from, to) = (a.path().join("f"), dir.join("f"));
+        File::create(&from).unwrap().set_len(3 << 20).unwrap();
+        let after = |fat: bool, young: bool, time: Duration, meanwhile: &dyn Fn(), then: &dyn Fn()| {
+            File::options().write(true).open(&from).unwrap().set_modified(if young { std::time::SystemTime::now() } else { long_ago }).unwrap();
+            let mut d = Disk::quiet(&dir, &p);
+            if fat { d = d.like_fat(&dir); }
+            d.spare = time;
+            // As `copy_data` does it.
+            d.watch(to.parent());
+            let dst = OpenOptions::new().write(true).create_new(true).open(&to).unwrap();
+            d.born(&to);
+            let made = d.write(&mut File::open(&from).unwrap(), dst, (&from, &to), 3 << 20, |f| { meanwhile(); finish(f, &from.metadata().unwrap()); }).unwrap();
+            then();
+            made.remove(&mut d.spare);
+            let left = exists(&to);
+            fs::remove_file(&to).ok();
+            left
+        };
+        let (none, some, quiet) = (Duration::ZERO, Duration::from_secs(3), || ());
+        let like = |p: &Path| { fs::copy(&from, p).unwrap(); File::options().write(true).open(p).unwrap().set_modified(from.metadata().unwrap().modified().unwrap()).unwrap(); };
+        for fat in [true, false] {
+            assert!(!after(fat, false, none, &quiet, &quiet));
+            // Another one of the same size and time comes over it, or it goes and comes back.
+            assert!(after(fat, false, some, &|| { let o = dir.join("other"); like(&o); fs::rename(&o, &to).unwrap(); }, &quiet));
+            assert!(after(fat, false, some, &|| { fs::rename(&to, dir.join("away")).unwrap(); fs::rename(dir.join("away"), &to).unwrap(); }, &quiet));
+            // Someone writes to it, or only reads it.
+            assert!(after(fat, false, some, &|| { File::options().write(true).open(&to).unwrap().write_at(b"x", 9).unwrap(); }, &quiet));
+            assert!(!after(fat, false, some, &|| { fs::read(&to).unwrap(); }, &quiet));
+        }
+        // Through the memory nothing is heard, and the time of a new one may stay the same.
+        let mapped = || {
+            let f = File::options().read(true).write(true).open(&to).unwrap();
+            // SAFETY: it's as long as that, and nothing else uses it.
+            unsafe { let m = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f.as_raw_fd(), 0); assert!(m != libc::MAP_FAILED); *m.cast::<u8>() = b'x'; libc::msync(m, 4096, libc::MS_SYNC); libc::munmap(m, 4096); }
+            f.set_modified(from.metadata().unwrap().modified().unwrap()).unwrap();
+        };
+        assert!(after(true, true, some, &quiet, &mapped) && after(true, true, none, &quiet, &quiet) && !after(true, true, some, &quiet, &quiet));
     }
 }

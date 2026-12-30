@@ -303,6 +303,9 @@ impl<'a> Disk<'a> {
         self.now.since.get_or_insert_with(Instant::now);
         self.now.made.extend(to);
     }
+    /// As if `dir` were on FAT, for tests.
+    #[cfg(test)]
+    pub fn like_fat(mut self, dir: &Path) -> Self { self.ways.insert(dir.metadata().unwrap().dev(), (true, false)); self }
     /// For a folder that was just made. There may have been another one before.
     pub fn enter(&self, dir: &Path) { if let Some(w) = &self.watch { w.dirs.borrow_mut().remove(dir); w.dir(dir); } }
     /// Has to come before anything is made in `dir`.
