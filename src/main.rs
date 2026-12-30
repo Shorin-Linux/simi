@@ -27,6 +27,7 @@ mod squash;
 mod stage;
 mod table;
 mod tongue;
+mod trash;
 mod turn;
 mod thumb;
 mod unpack;
@@ -66,7 +67,7 @@ fn main() {
         // One that can't even start programs, which only the rarest pictures take.
         Some("--icon") => { shut::shut_in(shut::Needs::Nothing); return pictures::serve(true, |_| None) }
         Some("--thumbnail") => std::process::exit(thumb::make(std::env::args_os().skip(2)).map_or(1, |()| 0)),
-        Some("--version") => return println!("simi {}", option_env!("BOWU_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))),
+        Some("--version") => return println!("simi {}", option_env!("SIMI_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))),
         _ => {}
     }
     let link = flat::link(&a.to_string_lossy());

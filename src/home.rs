@@ -280,7 +280,7 @@ fn finish(k: &Kept, was: Option<&Kept>, old: &str) {
         if w.icon != k.icon && w.has_icon() { fs::remove_file(icons().join(&w.icon)).ok(); }
         let (f, file) = (if old.is_empty() { w.file() } else { old.into() }, k.file());
         // If it can't go there, it's still in its user's folder, with its version in its name.
-        if is_one(&f, &file, false) { unname(&f, &file); } else if marked(&f).is_some_and(|m| m == w.stamp) { bowu_core::trash::delete(&f, &Default::default()).ok(); }
+        if is_one(&f, &file, false) { unname(&f, &file); } else if marked(&f).is_some_and(|m| m == w.stamp) { crate::trash::delete(&f).ok(); }
     }
     for d in [k.file().parent(), Some(&menus()), icons().join(&k.icon).parent()].into_iter().flatten() { settle(d); }
     set(&k.id, k.text("").as_bytes()).ok();
@@ -607,7 +607,7 @@ pub fn remove(k: &Kept, stop: &AtomicBool) -> R<()> {
     let Some(mut k) = all().into_iter().find(|o| o.id == k.id) else { return Ok(()) };
     let file = k.file();
     // Whatever else is there by now isn't ours. It's the only step that may fail.
-    if k.know() { if is_running(&file) { return Err(No::Running); } bowu_core::trash::delete(&file, &Default::default()).map_err(|_| No::Trash)?; }
+    if k.know() { if is_running(&file) { return Err(No::Running); } crate::trash::delete(&file).map_err(|_| No::Trash)?; }
     if matches!(k.menu_state(), State::Own | State::Edited) { fs::remove_file(k.menu()).ok(); }
     if k.has_icon() { fs::remove_file(icons().join(&k.icon)).ok(); }
     fs::remove_file(note(&k.id)).ok();

@@ -127,7 +127,7 @@ pub fn find(home: &Path, own: &Names, others: &HashSet<String>, stop: &AtomicBoo
     let m = mounts();
     v.retain(|(p, _)| is_whole(p, &m, stop));
     v.truncate(MOST);
-    v.into_iter().map(|(path, sure)| Left { size: bowu_core::ops::total_size(&path, stop).0, path, sure }).collect()
+    v.into_iter().map(|(path, sure)| Left { size: crate::trash::total_size(&path, stop).0, path, sure }).collect()
 }
 
 /// What packages that are installed go by, without these.
@@ -147,7 +147,7 @@ pub fn names(l: &Local) -> Names {
 pub fn of_flat(home: &Path, id: &str, stop: &AtomicBool) -> Vec<Left> {
     let path = home.join(".var/app").join(id);
     if !crate::flat::is_id(id) || !is_fair(home, &path) || !is_whole(&path, &mounts(), stop) { return vec![]; }
-    vec![Left { size: bowu_core::ops::total_size(&path, stop).0, path, sure: true }]
+    vec![Left { size: crate::trash::total_size(&path, stop).0, path, sure: true }]
 }
 
 /// Puts them into the trash, each looked at once more. How many couldn't be.
@@ -155,7 +155,7 @@ pub fn away(home: &Path, v: &[PathBuf], log: &dyn Fn(&str)) -> usize {
     v.iter().filter(|p| {
         // Gone already is as good.
         if p.symlink_metadata().is_err() { return false; }
-        let r = if is_fair(home, p) && is_whole(p, &mounts(), &AtomicBool::new(false)) { bowu_core::trash::delete(p, &Default::default()).map(|_| ()).map_err(|e| e.to_string()) } else { Err("?".into()) };
+        let r = if is_fair(home, p) && is_whole(p, &mounts(), &AtomicBool::new(false)) { crate::trash::delete(p).map(|_| ()).map_err(|e| e.to_string()) } else { Err("?".into()) };
         log(&crate::formats::clean(&format!("trash: {}{}", p.display(), r.as_ref().err().map_or(String::new(), |e| format!(": {e}")))));
         r.is_err()
     }).count()

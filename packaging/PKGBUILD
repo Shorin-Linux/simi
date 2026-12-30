@@ -11,7 +11,7 @@ optdepends=('flatpak: programs from Flathub')
 # The smallest build also needs a nightly Rust with its source: rustup component add rust-src
 makedepends=('cargo' 'git' 'lld')
 # The last commit of the checkout this file is in.
-source=("$pkgname::git+file://$(dirname "$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")")")
+source=("$pkgname::git+file://$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")")
 sha256sums=('SKIP')
 options=('!debug')
 
@@ -27,14 +27,14 @@ prepare() {
 
 build() {
   cd "$pkgname"
-  export CARGO_TARGET_DIR=target BOWU_VERSION="$pkgver"
+  export CARGO_TARGET_DIR=target SIMI_VERSION="$pkgver"
   local target="$CARCH-unknown-linux-gnu" std="$(rustc --print sysroot)/lib/rustlib/src/rust/library/Cargo.lock"
   export RUSTFLAGS="-Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,-z,relro,-z,now,-z,pack-relative-relocs,--icf=all"
   if [[ $(rustc --version) == *nightly* && -f $std ]]; then
     RUSTFLAGS+=" -Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no" CARGO_PROFILE_RELEASE_PANIC=immediate-abort \
-      cargo build -p simi --locked --release --target "$target" -Z panic-immediate-abort -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size
+      cargo build --locked --release --target "$target" -Z panic-immediate-abort -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size
   else
-    cargo build -p simi --frozen --release --target "$target"
+    cargo build --frozen --release --target "$target"
   fi
 }
 
@@ -42,7 +42,7 @@ check() {
   cd "$pkgname"
   export CARGO_TARGET_DIR=target
   # Built without what only makes the program small, which takes half the time.
-  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo test -p simi --frozen --release
+  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo test --frozen --release
 }
 
 package() {
@@ -51,7 +51,7 @@ package() {
   # The part that runs as root, only ever started by pkexec.
   install -Dm755 "target/$CARCH-unknown-linux-gnu/release/simi-root" -t "$pkgdir/usr/lib/simi"
   install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/simi"
-  cd crates/simi/data
+  cd data
   install -Dm644 org.simi.install.policy -t "$pkgdir/usr/share/polkit-1/actions"
   install -Dm644 simi.desktop simi-link.desktop simi-manager.desktop -t "$pkgdir/usr/share/applications"
   install -Dm644 simi.xml -t "$pkgdir/usr/share/mime/packages"

@@ -1,7 +1,8 @@
 [package]
 name = "simi"
-version.workspace = true
-edition.workspace = true
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
 description = "Installs a downloaded package file, or what fits this system in its place"
 
 [[bin]]
@@ -14,9 +15,21 @@ name = "simi-root"
 path = "src/root/main.rs"
 
 [dependencies]
-bowu-core = { path = "../core" }
 libc = "0.2"
-qingqi.workspace = true
+# The toolkit, and the commit it's taken from.
+qingqi = { git = "https://github.com/Shorin-Linux/qingqi", rev = "fe9d61e2478fdc64972be91bf51054afcbf44315" }
+rustix = { version = "1.1.7", features = ["fs", "process"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# Drawing without the GPU goes over every pixel, where size costs several times the work.
+[profile.release.package.qingqi]
+opt-level = 3
