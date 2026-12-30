@@ -681,9 +681,9 @@ impl Program for Manager {
     fn idle(&mut self) { self.pics.trim(0); self.stock.rest(); qingqi::memory::release(); }
 }
 
-/// How the pointer looks over that.
 /// What's below a dialog and around it. It takes presses so that nothing under it does.
 fn is_ground(e: &El) -> bool { matches!(e.action, Some(Act::Nothing)) || e.action == Some(Act::Close) && e.key != "close" }
+/// How the pointer looks over that.
 fn cursor(key: &str, act: Option<&Act>) -> Cursor { match act { None | Some(Act::Nothing | Act::Side | Act::Blank | Act::Bar(_)) => Cursor::Default, Some(Act::Close) if key == "over" => Cursor::Default, Some(Act::Field | Act::Line(_)) => Cursor::Text, Some(Act::Grip) => Cursor::ColResize, _ => Cursor::Pointer } }
 
 #[cfg(test)]
