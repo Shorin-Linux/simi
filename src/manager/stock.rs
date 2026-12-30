@@ -318,6 +318,20 @@ pub mod tests {
         let from = [(Kind::Repo, "extra"), (Kind::Aur, "AUR"), (Kind::Flat, "Flathub")].map(|(kind, n)| Source { kind, name: n.into() });
         Shelf::of(&write(1, &from, &v, &Orders { cards: vec![3, 0, 2, 5, 8], named: vec![0, 3, 2, 5, 8], all: vec![0, 1, 3, 2, 4, 6, 7, 5, 8], han: vec![] })).unwrap()
     }
+    /// These programs in this order, each from the source with this number, where those of one name are one program and the first one stands for it.
+    pub fn listed(all: &[(&str, u8)]) -> Stock {
+        let mut v: Vec<Draft> = all.iter().map(|(n, s)| draft(n, n, "", *s)).collect();
+        // Each source has its own part of the shelf.
+        v.sort_by(|a, b| (a.rec.source, &a.name).cmp(&(b.rec.source, &b.name)));
+        let at: Vec<usize> = all.iter().map(|(n, s)| v.iter().position(|d| d.name == *n && d.rec.source == *s).unwrap()).collect();
+        let mut cards = vec![];
+        for (n, i) in at.iter().enumerate() {
+            (v[*i].rec.lead, v[*i].rec.rank, v[*i].rec.flags) = (*i as u32, n as u32, PROGRAM);
+            match at[..n].iter().rev().find(|b| v[**b].name == v[*i].name) { Some(b) => { v[*b].rec.next = *i as u32; v[*i].rec.lead = v[*b].rec.lead; } None => cards.push(*i as u32) }
+        }
+        let from = [(Kind::Repo, "extra"), (Kind::Aur, "AUR"), (Kind::Flat, "Flathub")].map(|(kind, n)| Source { kind, name: n.into() });
+        Stock::new(Shelf::of(&write(1, &from, &v, &Orders { named: cards.clone(), cards, all: at.iter().map(|i| *i as u32).collect(), han: vec![] })).unwrap(), vec![], Ups::default())
+    }
     fn owned() -> Vec<Own> {
         let mut mine = own("mine", "1-1", 3, 50);
         mine.entry = Some(Entry { title: "Common Name".into(), ..Default::default() });

@@ -56,11 +56,14 @@ pub enum Dialog { Settings, /** Who's to look at recipes, once there's one that 
 
 pub enum Msg { News(News), Popular(Result<Vec<Liked>, Miss>), Picture(Got), /** The file somebody has chosen, or that nobody could be asked. */ Chosen(Result<Option<PathBuf>, String>), Interface, /** Something may have been installed or removed. */ Changed, /** How far a job is. */ Job(u64, jobs::News), /** What was looked at before one begins. */ Looked(Looked) }
 
+/// What stays where it is when another list comes: the ones in sight, which place the first of them has, and how many are in a row.
+struct Stay { seen: Vec<u32>, from: usize, cols: usize }
+
 pub struct Manager {
     pub theme: Theme, pub tone: Tone, pub pics: Pics, pub prefs: Prefs, pub stock: Stock,
     /** Nothing has been read yet, or only what's installed. */ pub blank: bool, pub bare: bool, /** Something is being fetched or made. */ pub busy: bool, /** It isn't known whether there's anything newer. */ pub missed: bool,
     pub tab: Tab, pub words: TextEdit, pub finding: bool, /** What's searched for. */ pub sought: Vec<String>,
-    /** What the list shows, and whether that has to be worked out again. */ pub items: Vec<u32>, stale: bool, /** Counts the lists, so that a frame knows whether it's still the same. */ pub turns: u32, /** The next list begins at its top. */ pub top: bool,
+    /** What the list shows, and whether that has to be worked out again. */ pub items: Vec<u32>, stale: bool, /** Counts the lists, so that a frame knows whether it's still the same. */ pub turns: u32, /** The next list begins at its top. */ pub top: bool, /** What was in sight when another list came. */ stay: Option<Stay>, /** From which place in the list to which that went. */ pub shift: Option<(usize, usize)>,
     /** The one that's shown at the right, as it is in the list. */ pub at: Option<u32>, /** Sources that were chosen instead of the first. */ picked: HashMap<u32, u32>,
     /** What's ticked, in that order. */ pub chosen: Vec<u32>, /** All of them are shown. */ pub full: bool,
     liked: Vec<Liked>, pub hot: Vec<u32>, /** Flathub is being asked. */ pub asking: bool,
@@ -76,7 +79,7 @@ impl Manager {
     pub fn new(theme: Theme, prefs: Prefs, helpers: (Pictures, Pictures), waker: Waker, (to, from): (mpsc::Sender<Msg>, mpsc::Receiver<Msg>), (work, lanes): (Option<mpsc::Sender<Ask>>, Option<Arc<Lanes>>), cache: PathBuf, began: std::time::Instant) -> Self {
         let ui = super::input::Ui::new(&prefs, began);
         Manager {
-            picks: Default::default(), tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helpers), theme, prefs, stock: Stock::new(nothing(), vec![], Default::default()), blank: true, bare: true, busy: true, missed: false, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false,
+            picks: Default::default(), tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helpers), theme, prefs, stock: Stock::new(nothing(), vec![], Default::default()), blank: true, bare: true, busy: true, missed: false, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false, stay: None, shift: None,
             at: None, picked: HashMap::new(), chosen: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, setup: None, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: vec![], reading: None, seen: vec![], judged: vec![], cache, to, from, waker, work, menus: Cell::new(0),
         }
     }
@@ -119,10 +122,30 @@ impl Manager {
     /// Another list. What's shown and chosen stays, as far as it's still there.
     fn turn_to(&mut self, s: Stock, bare: bool) {
         let old = std::mem::replace(&mut self.stock, s);
-        let again = |i: &u32| self.stock.again(&old, *i);
-        self.at = self.at.as_ref().and_then(again);
-        self.chosen = self.chosen.iter().filter_map(again).filter(|i| self.has_box(*i)).collect();
-        self.picked = self.picked.iter().filter_map(|(a, b)| Some((again(a)?, again(b)?))).collect();
+        // A program may have another source in front now. The one that was shown or ticked stays the one.
+        let was = std::mem::take(&mut self.picked);
+        let cards = self.prefs.view == View::Cards;
+        let mut picked: HashMap<u32, u32> = HashMap::new();
+        let mut again = |i: u32| {
+            let n = self.stock.again(&old, was.get(&i).copied().filter(|_| cards).unwrap_or(i))?;
+            if !cards { return Some(n); }
+            let main = self.stock.main(n);
+            if main != n && self.stock.has(main).is_none() { picked.insert(main, n); }
+            Some(main)
+        };
+        for i in was.keys() { again(*i); }
+        self.at = self.at.and_then(&mut again);
+        let chosen: Vec<u32> = self.chosen.iter().filter_map(|i| again(*i)).collect();
+        let is_shown = matches!(self.tab, Tab::Get(_) | Tab::Hot) || self.is_searching() && self.tab != Tab::Has;
+        let to = |i: u32| self.stock.again(&old, i).map(|n| if cards { self.stock.main(n) } else { n });
+        // Two may come before anything is drawn.
+        let stay = if self.stale { self.stay.take() } else { let r = self.ui.in_sight(self.prefs.view, self.items.len()); (is_shown && !r.is_empty()).then(|| Stay { from: r.start, cols: self.ui.cols(), seen: self.items[r].to_vec() }) };
+        self.stay = stay.map(|s| Stay { seen: s.seen.into_iter().filter_map(to).collect(), ..s });
+        self.ui.follow(&to);
+        self.picked = picked;
+        self.chosen = chosen;
+        // Meanwhile somebody may have found out that it's dangerous.
+        self.chosen = self.chosen.iter().copied().filter(|i| self.has_box(*i) && !(is_shown && self.danger(self.source_of(*i)).is_some())).collect();
         (self.blank, self.bare, self.stale) = (false, bare, true);
         self.pics.forget();
         // Somebody else may have removed what's asked about.
@@ -148,8 +171,30 @@ impl Manager {
         self.sought = seek::words(&self.words.text);
         let (sort, down) = self.prefs.sort(self.tab);
         self.items = if self.is_early() { vec![] } else if self.sought.is_empty() { self.stock.list(self.prefs.view, self.tab, sort, down, &self.hot) } else { self.stock.search(self.prefs.view, self.tab, &self.sought) };
+        if let Some(s) = self.stay.take().filter(|_| !self.top) { self.hold(s); }
         self.turns = self.turns.wrapping_add(1);
         if !self.at.is_some_and(|a| self.items.contains(&a)) { self.at = self.items.first().copied(); }
+    }
+    /// What was in sight stays where it is, and what's new among it comes right behind. Anywhere else it's in order.
+    fn hold(&mut self, s: Stay) {
+        let main = |i: u32| if self.prefs.view == View::Cards { self.stock.main(i) } else { i };
+        let set: std::collections::HashSet<u32> = s.seen.iter().copied().collect();
+        let (mut there, mut before, mut after) = (HashMap::new(), vec![], vec![]);
+        // The first of them that's still there is what the others are before or behind.
+        let all: std::collections::HashSet<u32> = self.items.iter().map(|i| main(*i)).filter(|i| set.contains(i)).collect();
+        let Some(first) = s.seen.iter().copied().find(|i| all.contains(i)) else { return };
+        let mut behind = s.from == 0;
+        for i in std::mem::take(&mut self.items) {
+            let m = main(i);
+            behind |= m == first;
+            if set.contains(&m) { there.entry(m).or_insert(i); } else if behind { after.push(i); } else { before.push(i); }
+        }
+        // Only whole rows are above them.
+        let over = before.split_off(before.len() - before.len() % s.cols);
+        self.shift = Some((s.from, before.len()));
+        self.items = before;
+        self.items.extend(s.seen.iter().filter_map(|i| there.remove(i)));
+        self.items.extend(over.into_iter().chain(after));
     }
     pub fn title(&self) -> &'static str {
         match self.tab { Tab::Has => "已安装", _ if self.is_searching() => "全部", Tab::Up => "更新", Tab::Hot => "热门", Tab::Get(0) => "全部", Tab::Get(c) => super::front::CATS.get(c as usize - 1).copied().unwrap_or("全部") }
@@ -229,6 +274,7 @@ impl Manager {
         // The same program goes on being shown.
         self.at = self.now().map(|i| if v == View::Cards { self.stock.main(i) } else { i });
         self.prefs.view = v;
+        self.stay = None;
         self.close();
         self.stale = true;
         self.chosen.clear();

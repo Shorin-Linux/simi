@@ -73,6 +73,18 @@ impl Ui {
     fn strip_mut(&mut self, s: Strip) -> &mut Scroll { match s { Strip::List => &mut self.list, Strip::Details => &mut self.side, Strip::Chips => &mut self.chips, Strip::Tasks => &mut self.tasks, Strip::File => &mut self.file, Strip::Leave => &mut self.leave } }
     /// How far a card still is from its place.
     pub fn slid(&self, i: u32) -> (f32, f32) { if !self.slides.1.moving() { return (0.0, 0.0); } let left = self.slides.1.now(); self.slides.0.get(&i).map_or((0.0, 0.0), |d| (d[0] * left, d[1] * left)) }
+    /// Which places of the list are in sight, and how many are beside each other.
+    pub fn in_sight(&self, v: View, n: usize) -> std::ops::Range<usize> { self.room.seen(v, n, self.list.at, self.list.view) }
+    pub fn cols(&self) -> usize { if self.of.3 == View::Cards { self.room.cols.max(1) } else { 1 } }
+    /// Another list has them by other numbers. What's under the pointer or held goes on being that, but nothing can be pressed until it's drawn again.
+    pub fn follow(&mut self, to: &dyn Fn(u32) -> Option<u32>) {
+        let key = |k: &str| match k.rsplit_once('-') { Some((a @ ("item" | "do" | "mark"), n)) => n.parse().ok().and_then(to).map_or_else(String::new, |n| format!("{a}-{n}")), _ => k.to_owned() };
+        self.hot = key(&self.hot);
+        if let Held::On(k) = &self.held { let k = key(k); self.held = if k.is_empty() { Held::None } else { Held::On(k) }; }
+        self.laid = self.laid.iter().filter_map(|(i, p)| Some((to(*i)?, *p))).collect();
+        self.slides.0.clear();
+        self.tree = qingqi::el::el();
+    }
     /// The ring that turns while something goes on, and the part of it that's lit. Seeing it keeps the frames coming.
     pub fn turning(&self, p: &Pics) -> (Rc<Pixels>, Rc<Pixels>) {
         self.spin.2.set(true);
@@ -551,8 +563,10 @@ impl Program for Manager {
         let bar = view::bar(self, p, k, &self.tone, &room);
         let view_h = room.list[3] - bar.as_ref().map_or(0.0, |b| b.1 + view::BELOW);
         let (v, n) = (self.prefs.view, self.items.len());
+        let shift = self.shift.take();
         let u = &mut self.ui;
         u.list.fit(view_h, room.total(v, n));
+        if let Some((from, to)) = shift && from != to { u.list.to(u.list.at + room.place(v, to)[1] - room.place(v, from)[1]); }
         if std::mem::take(&mut self.top) { u.list.to(0.0); u.list.bar.turn(); }
         if std::mem::take(&mut u.reveal) && let Some(i) = self.at.and_then(|a| self.items.iter().position(|i| *i == a)) { u.list.show(room.place(v, i)[1], room.high(v), 0.0); }
         let mut again = false;
@@ -706,6 +720,81 @@ pub mod tests {
         s.main();
         s.remove();
         assert!(s.now().is_none() && s.jobs.is_empty());
+    }
+
+    /// More of the AUR has come: what's in sight, ticked and shown stays where it is and what it is.
+    #[test]
+    fn nothing_jumps_when_more_comes() {
+        use super::super::stock::tests::listed;
+        let cards = |v: View| if v == View::Cards { 2 } else { 1 };
+        for v in [View::Cards, View::List] {
+            let mut s = manager(v);
+            let come = |s: &mut Manager, all: &[(&str, u8)]| { s.take(Msg::News(News::Stock(Box::new(listed(all)), true))); s.settle(); };
+            // As drawing it would leave it, with three rows in sight.
+            let draw = |s: &mut Manager, from: usize| {
+                s.ui.room = Room { cols: cards(v), list: [0.0, 0.0, 600.0, 600.0], ..Default::default() };
+                s.ui.of.3 = v;
+                let step = s.ui.room.place(v, cards(v))[1];
+                s.ui.list.fit(step * 3.0 - 1.0, 9999.0);
+                s.ui.list.to(step * (from / cards(v)) as f32);
+            };
+            let old = [("b", 0), ("d", 0), ("f", 2), ("h", 0), ("j", 0), ("l", 0), ("n", 0), ("p", 0), ("r", 0), ("t", 0)];
+            let new = [("a", 1), ("b", 0), ("c", 1), ("d", 0), ("e", 1), ("f", 1), ("f", 2), ("h", 0), ("i", 1), ("j", 0), ("k", 1), ("l", 0), ("n", 0), ("p", 0), ("r", 0), ("s", 1), ("t", 0)];
+            come(&mut s, &old);
+            // At the top it's still the top, and what's new comes after what can be seen.
+            draw(&mut s, 0);
+            let by = |s: &Manager, n: &str| s.stock.find(false, n).or(s.stock.find(true, n)).unwrap();
+            (s.at, s.chosen) = (Some(by(&s, "f")), vec![by(&s, "h"), by(&s, "f")]);
+            s.words = seek::field();
+            s.dialog = Some(Dialog::Settings);
+            come(&mut s, &new);
+            let seen = 3 * cards(v);
+            assert_eq!(names(&s).split(' ').take(seen).collect::<Vec<_>>(), old[..seen].iter().map(|o| o.0).collect::<Vec<_>>());
+            let mut all: Vec<&str> = s.items.iter().map(|i| s.stock.name(*i)).collect();
+            assert_eq!(all.len(), if v == View::Cards { 16 } else { 17 });
+            all.sort_unstable();
+            assert!(all.is_sorted() && s.dialog == Some(Dialog::Settings) && s.shift.take() == Some((0, 0)));
+            // The AUR's comes first now, but it was Flathub's that was shown and ticked.
+            let is = |s: &Manager, i: u32| (s.stock.name(s.source_of(i)).to_owned(), s.stock.from(s.source_of(i)).to_owned());
+            assert_eq!((is(&s, s.at.unwrap()), s.chosen.iter().map(|i| is(&s, *i)).collect::<Vec<_>>()), (("f".into(), "Flathub".into()), vec![("h".into(), "extra".into()), ("f".into(), "Flathub".into())]));
+            assert!(s.items.contains(&s.at.unwrap()));
+
+            // Further down whole rows come in above, and it's scrolled by as much.
+            s.take(Msg::News(News::Stock(Box::new(listed(&old)), true)));
+            s.top = true;
+            s.settle();
+            s.top = false;
+            draw(&mut s, 4);
+            come(&mut s, &new);
+            let (from, to) = s.shift.take().unwrap();
+            assert_eq!((from, to % cards(v), to > 4), (4, 0, true));
+            assert_eq!(names(&s).split(' ').skip(to).take(seen).collect::<Vec<_>>(), old[4..4 + seen].iter().map(|o| o.0).collect::<Vec<_>>());
+
+            // Two at once, and some of it gone: still what was there.
+            draw(&mut s, to);
+            s.take(Msg::News(News::Stock(Box::new(listed(&new[2..])), true)));
+            come(&mut s, &new);
+            let (_, to) = s.shift.take().unwrap();
+            assert_eq!(names(&s).split(' ').nth(to), Some("j"));
+            // Once somebody goes somewhere else it's all in order.
+            s.go(Tab::Get(0));
+            s.settle();
+            assert_eq!(names(&s).split(' ').take(4).collect::<Vec<_>>(), ["a", "b", "c", "d"]);
+        }
+    }
+    /// The numbers of programs are others then: a press doesn't end on another one than it began on.
+    #[test]
+    fn a_press_goes_on_with_the_same_program() {
+        use super::super::stock::tests::listed;
+        let mut s = manager(View::Cards);
+        s.take(Msg::News(News::Stock(Box::new(listed(&[("b", 0), ("c", 0)])), true)));
+        s.settle();
+        (s.ui.hot, s.ui.held) = ("item-1".into(), Held::On("do-1".into()));
+        s.ui.tree = qingqi::el::el().key("do-1").on_press(Act::Nothing);
+        s.take(Msg::News(News::Stock(Box::new(listed(&[("a", 0), ("b", 0), ("c", 0)])), true)));
+        assert!(s.ui.hot == "item-2" && matches!(&s.ui.held, Held::On(k) if k == "do-2") && s.ui.tree.find(&|e| e.key == "do-1").is_none());
+        s.take(Msg::News(News::Stock(Box::new(listed(&[("a", 1)])), true)));
+        assert!(s.ui.hot.is_empty() && matches!(s.ui.held, Held::None));
     }
 
     /// Escape goes back one step at a time: out of the dialog, the search, what's chosen, and to all programs.
