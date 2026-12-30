@@ -60,7 +60,6 @@ pub fn run() {
     if !qingqi::theme::is_known() { qingqi::theme::refresh_interface(); }
     let theme = qingqi::theme::load();
     qingqi::design::set_motion(qingqi::theme::motion());
-    qingqi::design::set(qingqi::design::Design { close: 0.12, close_to: 0.95, close_all: true, ..Default::default() });
     let family = theme.font.clone();
     let whole = |v: (f32, f32)| (v.0 as i32, v.1 as i32);
     let lanes = s.lanes.clone();

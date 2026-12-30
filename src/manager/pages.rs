@@ -185,7 +185,7 @@ pub fn panel(s: &Manager, l: &Tone, (w, h): (f32, f32)) -> El {
     });
     let old = s.over.iter().enumerate().map(|(n, o)| line(format!("over-{n}"), s.stock.find(o.name.0, &o.name.1).map_or_else(|| cube(s, l, 32.0, 1.1), |i| face(s, l, i, 32.0, 1.1)), o.title.clone(), o.say.clone(), false, Act::Over(n), None));
     let at = s.ui.tasks.at;
-    col().key("tasks").label("任务").pin(None, Some(PANEL.1), Some(PANEL.2), None).size(wide, high + PAD * 2.0).padding(PAD).radius(16.0).fill(l.top).border(l.edge).shadow(28.0).on_press(Act::Nothing)
+    col().key("tasks").floats().label("任务").pin(None, Some(PANEL.1), Some(PANEL.2), None).size(wide, high + PAD * 2.0).padding(PAD).radius(16.0).fill(l.top).border(l.edge).shadow(28.0).on_press(Act::Nothing)
         .child(col().w_full().h(high).scroll(at).children(on).children(old))
         .child(scroll_bar(l, Strip::Tasks, [0.0, PAD, wide, high], s))
 }
