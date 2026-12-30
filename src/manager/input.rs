@@ -48,7 +48,7 @@ const STEPS: u32 = 24;
 pub enum Held { #[default] None, /** Something that does what it does once it's let go. */ On(String), /** The sidebar's edge: where that was, and how wide it was. */ Grip(f32, f32), Bar(Strip, f32), /** Text is being selected. */ Text }
 
 pub struct Ui {
-    pub hot: String, pub held: Held, /** The dialog that was open at the first of several quick presses. */ first: Option<Dialog>, /** What's asked before something goes, and since when that can be seen. */ asked: Option<(u64, Instant)>, mouse: Option<(f32, f32)>, tree: El, /** The open menus with their numbers and places. */ menus: Vec<(u64, [f32; 4], El)>, /** The keys have moved the light, and the pointer has been here since. */ keyed: Option<(f32, f32)>,
+    pub hot: String, pub held: Held, /** The dialog that was open at the first of several quick presses. */ first: Option<Dialog>, /** What's asked before something goes, and since when that can be seen. */ pub asked: Option<(u64, Instant)>, mouse: Option<(f32, f32)>, tree: El, /** The open menus with their numbers and places. */ menus: Vec<(u64, [f32; 4], El)>, /** The keys have moved the light, and the pointer has been here since. */ keyed: Option<(f32, f32)>,
     pub list: Scroll, pub side: Scroll, pub chips: Scroll, pub tabs: Scroll, pub tasks: Scroll, /** The text of a recipe, and the names of its files. */ pub file: Scroll, pub names: Scroll, /** What goes with a program, and how much of that dialog is there. */ pub leave: Scroll, pub card: Way, hint: Hint,
     /** How much of the sidebar and of the search is there. */ pub nav: Way, pub find: Way, /** What was searched for, while the search goes. */ pub said: TextEdit, /** The dialog, what's held over the window, and the list of jobs. */ pub fades: (Fade<Act>, Fade<Act>, Fade<Act>), /** The dialog that's fading in or was there last. */
     /** What's popular has been asked for since the page was opened. */ pub tried: bool, /** The chosen one is to be in sight. */ pub reveal: bool,
@@ -151,7 +151,7 @@ impl Manager {
             Act::Task(id) => self.show_task(id), Act::Over(n) => self.show_over(n),
             Act::Stop(id) => self.stop_task(id), Act::Agree(id) => self.agree_task(id), Act::Again(id) => self.again(id),
             Act::Log(id) => if let Some(f) = self.task_mut(id).and_then(|t| t.log_file()) { crate::view::show_log(f); },
-            Act::Tick(n) => self.tick(n), Act::Whole => if let Some(l) = &mut self.leaving { l.all ^= true; self.picks.show = true; }, Act::Gone | Act::AllGone => self.yes(),
+            Act::Tick(n) => self.tick(n), Act::Spare => self.tick_spare(), Act::Whole => if let Some(l) = &mut self.leaving { l.all ^= true; self.picks.show = true; }, Act::Gone | Act::AllGone => self.yes(),
             Act::Take => self.take_file(),
             Act::Run => if let Some(f) = &mut self.file { match f.run() { Ok(()) => self.dialog = None, Err(e) => f.page = super::file::Page::Bad(e) } },
             Act::Line(_) => {}

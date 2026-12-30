@@ -8,10 +8,11 @@ use super::pics::Icon;
 use super::review::{Kind, Level, Verdict};
 use super::signs::Sign;
 use super::state::{self, Act, Manager, Strip};
-use super::tasks::{At, Decide, Found, Said, Task};
+use super::tasks::{At, Decide, Found, Runs, Said, Task};
 use super::tone::Tone;
 use super::view::{ASK, El, HEAD, Kindly, LINE, Rect, SAFE, alarm, danger, ends, face, facts, files, flat, flat_off, lit, said, scroll_bar, side_buttons, sign, small, t, title, turning};
 use crate::aur::Odd;
+use crate::spare::Spare;
 use crate::view::join;
 
 /// How wide the line around the icon is, and how much smaller that is meanwhile.
@@ -179,6 +180,16 @@ pub fn panel(s: &Manager, l: &Tone, (w, h): (f32, f32)) -> El {
 
 /// How many of so many that go along aren't named at first. One more takes no more room than saying so.
 pub fn folded(n: usize) -> usize { n.checked_sub(FEW).filter(|r| *r > 1).unwrap_or(0) }
+/// What the boxes are on.
+fn sheet(l: &Tone) -> El { col().w_full().px(12.0).py(2.0).radius(10.0).fill(l.fill) }
+/// Something that may go too: its box, what it is and how large.
+fn box_row(s: &Manager, l: &Tone, key: &str, on: bool, name: String, size: u64, act: Act) -> El {
+    let tick = on.then(|| s.pics.sign(Sign::Tick, 12.0, 3.4));
+    let mark = if on { row().size(16.0, 16.0).radius(5.0).center().fill(l.accent).child(picture(tick, 12.0, l.on)) } else { widgets::check(None, 16.0, l.accent, l.full, l.on).radius(5.0) };
+    row().key(key).label(&*name).w_full().py(7.5).gap(14.0).center_y().on_press(act).child(mark).child(t(name, l.ink).line(LINE).cut(Cut::Wrap(6)).grow(1.0)).child(small(qingqi::human_size(size), l.mute))
+}
+/// What nobody needs any more then.
+fn spare(s: &Manager, l: &Tone, v: &Spare, on: bool) -> [El; 2] { [t("同时卸载不再使用的运行环境", l.ink).line(LINE), sheet(l).child(lit(s, l, "spare", (7.0, 0.0), 7.0, box_row(s, l, "spare", on, v.title.clone(), v.size, Act::Spare)))] }
 /// One is to go: what goes along, and what it leaves behind.
 pub fn leave(s: &Manager, p: &mut Painter, k: f32, l: &Tone, (w, h): (f32, f32), c: El) -> El {
     let Some((v, i)) = s.leaving.as_ref().and_then(|v| Some((v, s.stock.find(v.name.0, &v.name.1)?))) else { return c };
@@ -190,7 +201,7 @@ pub fn leave(s: &Manager, p: &mut Painter, k: f32, l: &Tone, (w, h): (f32, f32),
     match &v.found {
         None => { e = e.child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在查找残留文件", l.mute).line(LINE))); }
         Some(Found { plan: Err(w), .. }) => { e = e.child(t(crate::view::why(w), l.ink).line(LINE).cut(Cut::Wrap(12)).w_full()); }
-        Some(Found { left, .. }) => {
+        Some(Found { left, spare: runs, .. }) => {
             if !along.is_empty() {
                 // Often it's a lot, and what's asked below is to be seen as well.
                 let (rest, hot) = (folded(along.len()), s.ui.is_hot("all"));
@@ -200,15 +211,13 @@ pub fn leave(s: &Manager, p: &mut Painter, k: f32, l: &Tone, (w, h): (f32, f32),
             }
             if !left.is_empty() {
                 let home = qingqi::home();
-                e = e.child(t("同时将残留文件移入回收站", l.ink).line(LINE)).child(col().w_full().px(12.0).py(2.0).radius(10.0).fill(l.fill).children(left.iter().enumerate().map(|(n, (f, on))| {
-                    let name = super::left::shown(&home, &f.path);
-                    let tick = on.then(|| s.pics.sign(Sign::Tick, 12.0, 3.4));
-                    let mark = if *on { row().size(16.0, 16.0).radius(5.0).center().fill(l.accent).child(picture(tick, 12.0, l.on)) } else { widgets::check(None, 16.0, l.accent, l.full, l.on).radius(5.0) };
-                    let one = row().key(format!("left-{n}")).label(&*name).w_full().py(7.5).gap(14.0).center_y().on_press(Act::Tick(n)).child(mark).child(t(name, l.ink).line(LINE).cut(Cut::Wrap(6)).grow(1.0)).child(small(qingqi::human_size(f.size), l.mute));
+                e = e.child(t("同时将残留文件移入回收站", l.ink).line(LINE)).child(sheet(l).children(left.iter().enumerate().map(|(n, (f, on))| {
+                    let one = box_row(s, l, &format!("left-{n}"), *on, super::left::shown(&home, &f.path), f.size, Act::Tick(n));
                     let one = if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) };
                     lit(s, l, &format!("left-{n}"), (7.0, 0.0), 7.0, one)
                 })));
             }
+            match runs { Runs::Free(v, on) => e = e.children(spare(s, l, v, *on)), Runs::Look => e = e.child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在查找不再使用的运行环境", l.mute).line(LINE))), Runs::None => {} }
         }
     }
     let act = ends(s, l, asked(s));
@@ -224,7 +233,7 @@ pub fn asked(s: &Manager) -> Vec<(&'static str, &'static str, Kindly, Act)> { s.
 /// Several are to go, and take others along.
 pub fn many(s: &Manager, l: &Tone, h: f32, c: El) -> El {
     let Some(m) = s.many.first() else { return c };
-    c.child(text(format!("卸载 {} 个软件？", m.count()), HEAD, l.ink).bold().line(21.6)).child(facts(l, vec![("一同卸载", names(&m.along, (((h - REST) / LINE) as usize).max(3), l).grow(1.0))])).child(ends(s, l, asked(s)))
+    c.child(text(format!("卸载 {} 个软件？", m.count()), HEAD, l.ink).bold().line(21.6)).children((!m.along.is_empty()).then(|| facts(l, vec![("一同卸载", names(&m.along, (((h - REST) / LINE) as usize).max(3), l).grow(1.0))]))).children(m.spare.iter().flat_map(|(v, on)| spare(s, l, v, *on))).child(ends(s, l, asked(s)))
 }
 
 #[cfg(test)]

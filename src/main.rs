@@ -23,6 +23,7 @@ mod pick;
 mod pinyin;
 mod plain;
 mod read;
+mod spare;
 mod squash;
 mod stage;
 mod table;
@@ -79,6 +80,8 @@ fn main() {
         Some("--gather") => return manager::gather::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
         Some("--sift") => return manager::fetch::sift(),
         Some("--choose") => return manager::choose::serve(),
+        Some("--spare") => std::process::exit(spare::serve(std::env::args().skip(2))),
+        Some("--drop") => std::process::exit(spare::drop(std::env::args().skip(2))),
         Some("--pictures") => return pictures::serve(true, |_| None),
         // One that can't even start programs, which only the rarest pictures take.
         Some("--icon") => { shut::shut_in(shut::Needs::Nothing); return pictures::serve(true, |_| None) }

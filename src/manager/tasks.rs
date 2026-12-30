@@ -22,6 +22,7 @@ use crate::aur::Odd;
 use crate::check::Item;
 use crate::install::{Doing, End, Log, MANY, Shown, Why};
 use crate::pacman::{self, Trouble};
+use crate::spare::{self, Spare};
 use super::shelf::Kind;
 
 /// So long a recipe that was read is the one that's built.
@@ -106,14 +107,25 @@ pub struct Quit(Arc<Progress>);
 impl Quit { pub fn new() -> (Self, Arc<Progress>) { let p = Arc::new(Progress::default()); (Quit(p.clone()), p) } }
 impl Drop for Quit { fn drop(&mut self) { self.0.cancel.store(true, Relaxed); } }
 /// What goes along, and what it leaves behind, each with whether that's to go too.
-pub struct Found { pub plan: Result<Vec<Item>, Why>, pub left: Vec<(Left, bool)> }
+pub struct Found { pub plan: Result<Vec<Item>, Why>, pub left: Vec<(Left, bool)>, pub spare: Runs }
+/// What nobody needs any more once it's gone, and whether that's to go too. Nobody misses it, and it can be fetched again, so it goes unless the user says otherwise.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Runs { /** Flatpak hasn't said yet. */ Look, /** Nothing. */ None, Free(Spare, bool) }
+impl Runs {
+    fn new(s: Option<Spare>) -> Self { s.map_or(Runs::None, |s| Runs::Free(s, true)) }
+    fn tick(&mut self) { if let Runs::Free(_, on) = self { *on ^= true; } }
+    /// Those that may go, for all users or for this one. None if that wasn't asked.
+    fn agreed(&self, user: bool) -> Option<Vec<String>> { if let Runs::Free(s, on) = self { Some(if *on { s.refs[usize::from(user)].clone() } else { vec![] }) } else { None } }
+}
+/// The question is there after so long, whatever flatpak still has to say.
+const LATE: Duration = Duration::from_secs(2);
 impl Found {
     /// What goes with the one it's about.
     pub fn along(&self, name: &str) -> Vec<String> { self.plan.iter().flatten().filter(|i| i.name != name).map(|i| i.name.clone()).collect() }
 }
 /// Several that are to be removed, and take others along.
 #[derive(Default)]
-pub struct Many { /** Their jobs, in the order they have to go in. */ tasks: Vec<u64>, may: Vec<Item>, pub along: Vec<String>, /** Those of flatpak, each with its name there and whether it's only this user's. */ flats: Vec<(u64, String, bool)> }
+pub struct Many { /** Their jobs, in the order they have to go in. */ tasks: Vec<u64>, may: Vec<Item>, pub along: Vec<String>, /** Those of flatpak, each with its name there and whether it's only this user's. */ flats: Vec<(u64, String, bool)>, /** What nobody needs any more after all of those. */ pub spare: Option<(Spare, bool)> }
 impl Many {
     pub fn count(&self) -> usize { self.tasks.len() + self.flats.len() }
     fn has(&self, id: u64) -> bool { self.tasks.contains(&id) || self.flats.iter().any(|f| f.0 == id) }
@@ -124,7 +136,7 @@ pub enum Looked {
     /** What installing takes, and what would have to go. */ Get(u64, Result<(Work, Vec<Item>), Why>),
     /** The same for one that has to be built. */ Make(u64, Result<(Arc<Make>, Vec<Item>), Why>), /** The recipe somebody wants to read. */ Read(u64, Result<Arc<Recipe>, Why>),
     /** What the AI has made of these recipes. */ Judged(u64, Vec<(Arc<Recipe>, Result<Verdict, String>)>),
-    /** What removing one takes. */ Leave(u64, Found),
+    /** What removing one takes. */ Leave(u64, Found), /** What nobody needs then, if that took longer. */ Spare(u64, Option<Spare>),
     /** What removing several takes: all of what goes, and which of them can't. */ Many(Many, Vec<(u64, Why)>),
 }
 
@@ -296,7 +308,12 @@ impl Manager {
         self.ui.leave.to(0.0);
         self.ui.leave.bar.turn();
         self.ui.card.put(0.0);
-        self.look(move || Looked::Leave(id, found(&name, &p.cancel)));
+        if !name.0 { return self.look(move || Looked::Leave(id, found(&name, &p.cancel, Runs::None))); }
+        let user = self.stock.has(i).is_some_and(|o| o.user);
+        let (to, from) = std::sync::mpsc::channel();
+        let n = name.1.clone();
+        self.look(move || { let s = spare::without(&[(n, user)]); to.send(s.clone()).ok(); Looked::Spare(id, s) });
+        self.look(move || Looked::Leave(id, { let mut f = found(&name, &p.cancel, Runs::Look); if let Ok(s) = from.recv_timeout(LATE) { f.spare = Runs::new(s); } f }));
     }
     /// How long the question still waits before it's there.
     pub fn holds(&self) -> Option<Duration> { self.leaving.as_ref().filter(|l| l.found.is_none()).and_then(|l| HOLD.checked_sub(l.since.elapsed())).filter(|d| !d.is_zero()) }
@@ -305,16 +322,19 @@ impl Manager {
     /// It isn't asked any more whether that one goes.
     pub fn stay(&mut self) { self.leaving = None; self.dialog.take_if(|d| *d == Dialog::Leave); }
     pub fn tick(&mut self, n: usize) { if let Some(l) = self.leaving.as_mut().and_then(|l| l.found.as_mut()?.left.get_mut(n)) { l.1 ^= true; } }
+    pub fn tick_spare(&mut self) {
+        match self.dialog { Some(Dialog::Leave) => if let Some(f) = self.leaving.as_mut().and_then(|l| l.found.as_mut()) { f.spare.tick(); }, Some(Dialog::Many) => if let Some((_, on)) = self.many.first_mut().and_then(|m| m.spare.as_mut()) { *on ^= true; }, _ => {} }
+    }
     /// The user has said that it's to go, with what's shown.
     pub fn gone(&mut self) {
-        let Some(Leaving { name, found: Some(Found { plan: Ok(may), left }), .. }) = self.leaving.take_if(|l| l.found.as_ref().is_some_and(|f| f.plan.is_ok())) else { return };
+        let Some(Leaving { name, found: Some(Found { plan: Ok(may), left, spare }), .. }) = self.leaving.take_if(|l| l.found.as_ref().is_some_and(|f| f.plan.is_ok())) else { return };
         self.stay();
         let left: Vec<PathBuf> = left.into_iter().filter(|l| l.1).map(|l| l.0.path).collect();
         let i = self.stock.find(name.0, &name.1);
         let title = i.map_or_else(|| name.1.clone(), |i| self.stock.title(i).to_owned());
         let user = i.and_then(|i| self.stock.has(i)).is_some_and(|o| o.user);
         let Some(id) = self.note(name.clone(), title, What::Remove, Again::Listed) else { return };
-        self.queue(id, if name.0 { Work::Out { id: name.1, user, left } } else { Work::Drop { name: name.1, may, left } }, false);
+        self.queue(id, if name.0 { Work::Out { id: name.1, user, left, spare: spare.agreed(user) } } else { Work::Drop { name: name.1, may, left } }, false);
     }
     /// Several at once, without asking for each. Only if they take others along that's said first.
     fn remove_many(&mut self, v: Vec<u32>) {
@@ -325,19 +345,26 @@ impl Manager {
             if name.0 { flats.push((id, name.1, user)); } else { tasks.push((id, name.1)); }
         }
         // None of them goes before it's known whether there's something to ask.
-        if tasks.is_empty() { self.go_all(Many { flats, ..Default::default() }); } else { self.look_many(tasks, flats); }
+        if !(tasks.is_empty() && flats.is_empty()) { self.look_many(tasks, flats); }
     }
-    fn look_many(&self, tasks: Vec<(u64, String)>, flats: Vec<(u64, String, bool)>) { self.look(move || { let (m, bad) = many(tasks); Looked::Many(Many { flats, ..m }, bad) }); }
+    fn look_many(&self, tasks: Vec<(u64, String)>, flats: Vec<(u64, String, bool)>) { self.look(move || {
+        let names: Vec<_> = flats.iter().map(|f| (f.1.clone(), f.2)).collect();
+        let (free, (m, bad)) = std::thread::scope(|s| { let f = s.spawn(|| spare::without(&names)); let m = many(tasks); (f.join().ok().flatten(), m) });
+        Looked::Many(Many { flats, spare: free.map(|s| (s, true)), ..m }, bad)
+    }); }
     /// Without those that were taken back meanwhile. None if nothing is left, or if it has to be found out once more what goes: that was for all of them together.
     fn still(&self, m: Many) -> Option<Many> {
         let name = |id: &u64| self.tasks.iter().find(|t| t.id == *id).map(|t| (*id, t.name.1.clone()));
         let (tasks, flats): (Vec<_>, Vec<_>) = (m.tasks.iter().filter_map(name).collect(), m.flats.iter().filter(|f| name(&f.0).is_some()).cloned().collect());
-        if tasks.len() < m.tasks.len() && !tasks.is_empty() { self.look_many(tasks, flats); return None; }
-        Some(Many { flats, ..m }).filter(|m| !tasks.is_empty() || !m.flats.is_empty())
+        if tasks.len() < m.tasks.len() && !tasks.is_empty() || flats.len() < m.flats.len() && !flats.is_empty() && m.spare.is_some() { self.look_many(tasks, flats); return None; }
+        let spare = m.spare.filter(|_| !flats.is_empty());
+        Some(Many { flats, spare, ..m }).filter(|m| !tasks.is_empty() || !m.flats.is_empty())
     }
     fn go_all(&mut self, m: Many) {
         for id in m.tasks { if let Some(n) = self.task_mut(id).map(|t| t.name.1.clone()) { self.queue(id, Work::Drop { name: n, may: m.may.clone(), left: vec![] }, false); } }
-        for (t, id, user) in m.flats { self.queue(t, Work::Out { id, user, left: vec![] }, false); }
+        // Each may take all of it along. It's the last one that leaves nobody who needs it.
+        let spare = m.spare.map_or(Runs::None, |(s, on)| Runs::Free(s, on));
+        for (t, id, user) in m.flats { self.queue(t, Work::Out { id, user, left: vec![], spare: spare.agreed(user) }, false); }
     }
     pub fn all_gone(&mut self) {
         if self.many.is_empty() || self.dialog.take_if(|d| *d == Dialog::Many).is_none() { return; }
@@ -477,10 +504,12 @@ impl Manager {
                 if let Some(o) = self.reading.as_mut().filter(|o| o.id == id) { o.sheets = Some(r.map(|r| viewer::sheets(&[r]))); }
             }
             Looked::Leave(id, f) => if let Some(l) = self.leaving.as_mut().filter(|l| l.id == id) { l.found = Some(f); },
+            // It wasn't there to be read until now.
+            Looked::Spare(id, s) => if let Some(f) = self.leaving.as_mut().filter(|l| l.id == id).and_then(|l| l.found.as_mut()).filter(|f| f.spare == Runs::Look) { f.spare = Runs::new(s); if f.spare != Runs::None { self.ui.asked = None; } },
             Looked::Many(m, bad) => {
                 for (id, w) in bad { if let Some(t) = self.task_mut(id) { t.at = At::Failed(w); } }
                 let Some(m) = self.still(m) else { return };
-                if m.along.is_empty() || m.tasks.is_empty() { self.go_all(m); } else { self.many.push(m); }
+                if (m.along.is_empty() || m.tasks.is_empty()) && m.spare.is_none() { self.go_all(m); } else { self.many.push(m); }
             }
         }
     }
@@ -613,9 +642,9 @@ pub fn may_go(p: &pacman::Plan, names: &[&str], l: &[pacman::Local]) -> Result<V
     if hurt.is_empty() { Ok(go) } else { Err(Why::Never(format!("与 {} 冲突，而 {} 需要它", jobs::some(&p.conflicts), jobs::some(&hurt)))) }
 }
 
-fn found(n: &Name, no: &AtomicBool) -> Found {
+fn found(n: &Name, no: &AtomicBool, spare: Runs) -> Found {
     let home = qingqi::home();
-    if n.0 { return Found { plan: Ok(vec![]), left: left::of_flat(&home, &n.1, no).into_iter().map(|l| (l, true)).collect() }; }
+    if n.0 { return Found { plan: Ok(vec![]), left: left::of_flat(&home, &n.1, no).into_iter().map(|l| (l, true)).collect(), spare }; }
     let plan = pacman::removal(std::slice::from_ref(&n.1)).map_err(jobs::stays);
     let left = match &plan {
         Ok(p) => {
@@ -625,10 +654,11 @@ fn found(n: &Name, no: &AtomicBool) -> Found {
         }
         Err(_) => vec![],
     };
-    Found { plan, left }
+    Found { plan, left, spare }
 }
 /// Which of them can go, in which order, and what goes along.
 fn many(v: Vec<(u64, String)>) -> (Many, Vec<(u64, Why)>) {
+    if v.is_empty() { return Default::default(); }
     let mut names: Vec<String> = v.iter().map(|t| t.1.clone()).collect();
     let mut bad = vec![];
     let plan = pacman::removal(&names).or_else(|_| {
@@ -655,7 +685,7 @@ fn many(v: Vec<(u64, String)>) -> (Many, Vec<(u64, Why)>) {
     }).unwrap_or_default();
     let along = plan.iter().filter(|i| !v.iter().any(|t| t.1 == i.name)).map(|i| i.name.clone()).collect();
     let tasks = jobs::in_order(names, &pacman::locals()).iter().filter_map(|n| v.iter().find(|t| t.1 == *n)).map(|t| t.0).collect();
-    (Many { tasks, may: plan, along, flats: vec![] }, bad)
+    (Many { tasks, may: plan, along, ..Default::default() }, bad)
 }
 /// Who'd stay and needs this one, which nothing else has.
 fn needed_by(n: &str, go: &[String], l: &[pacman::Local]) -> Vec<String> {
@@ -681,9 +711,9 @@ pub mod tests {
     fn list(s: &mut Manager) { s.take(Msg::News(work::News::Stock(Box::new(stock()), true))); s.settle(); }
     fn item(n: &str) -> Item { Item { repo: "local".into(), name: n.into(), version: "1-1".into() } }
     /// The last job takes another package along.
-    pub fn takes_many(s: &mut Manager) { let t = s.tasks.last().unwrap(); let m = Many { tasks: vec![t.id], may: vec![item(&t.name.1), item("lib")], along: vec!["lib".into()], flats: vec![] }; s.looked(Looked::Many(m, vec![])); }
+    pub fn takes_many(s: &mut Manager) { let t = s.tasks.last().unwrap(); let m = Many { tasks: vec![t.id], may: vec![item(&t.name.1), item("lib")], along: vec!["lib".into()], ..Default::default() }; s.looked(Looked::Many(m, vec![])); }
     /// It's known what goes: so many others.
-    pub fn takes(s: &mut Manager, n: usize) { let l = s.leaving.as_ref().unwrap(); let f = Found { plan: Ok(std::iter::once(item(&l.name.1)).chain((0..n).map(|n| item(&format!("library-{n}")))).collect()), left: vec![] }; let id = l.id; s.looked(Looked::Leave(id, f)); }
+    pub fn takes(s: &mut Manager, n: usize) { let l = s.leaving.as_ref().unwrap(); let f = Found { plan: Ok(std::iter::once(item(&l.name.1)).chain((0..n).map(|n| item(&format!("library-{n}")))).collect()), left: vec![], spare: Runs::None }; let id = l.id; s.looked(Looked::Leave(id, f)); }
 
     #[test]
     fn all_of_the_repositories_is_one_job() {
@@ -927,7 +957,7 @@ pub mod tests {
         assert!(s.leaving.as_ref().is_some_and(|l| l.found.is_none()) && s.tasks.is_empty());
         let id = s.leaving.as_ref().unwrap().id;
         let left = |n: &str, sure| (Left { path: format!("/h/{n}").into(), size: 1, sure }, sure);
-        let all = || Found { plan: Ok(vec![Item { name: "alpha".into(), ..item("") }, item("lib")]), left: vec![left("a", true), left("b", false)] };
+        let all = || Found { plan: Ok(vec![Item { name: "alpha".into(), ..item("") }, item("lib")]), left: vec![left("a", true), left("b", false)], spare: Runs::None };
         s.looked(Looked::Leave(id + 9, all()));
         assert!(s.leaving.as_ref().unwrap().found.is_none());
         s.looked(Looked::Leave(id, all()));
@@ -942,7 +972,7 @@ pub mod tests {
         s.pick(i, i);
         s.remove();
         let id = s.leaving.as_ref().unwrap().id;
-        s.looked(Looked::Leave(id, Found { plan: Err(Why::Say("no".into())), left: vec![] }));
+        s.looked(Looked::Leave(id, Found { plan: Err(Why::Say("no".into())), left: vec![], spare: Runs::None }));
         s.gone();
         assert!(s.tasks.is_empty() && s.leaving.is_some());
         s.remove();
@@ -967,7 +997,7 @@ pub mod tests {
             // One of flatpak needs nothing to be found out, but waits for the answer like the others.
             assert_eq!(s.tasks[2].at, At::Look);
             let go = if bad { vec![ids[1]] } else { ids[..2].to_vec() };
-            s.looked(Looked::Many(Many { tasks: go, may: vec![], along: along.iter().map(|n| (*n).to_owned()).collect(), flats: vec![(ids[2], "org.g.Gamma".into(), true)] }, if bad { vec![(ids[0], Why::Say("no".into()))] } else { vec![] }));
+            s.looked(Looked::Many(Many { tasks: go, may: vec![], along: along.iter().map(|n| (*n).to_owned()).collect(), flats: vec![(ids[2], "org.g.Gamma".into(), true)], spare: None }, if bad { vec![(ids[0], Why::Say("no".into()))] } else { vec![] }));
             s.ask_next();
             (s.dialog, s.tasks.iter().map(|t| t.phase(true)).collect::<Vec<_>>())
         };
@@ -978,9 +1008,46 @@ pub mod tests {
         // No is no for all of them.
         s.close();
         assert!(s.tasks.is_empty() && s.many.is_empty() && s.dialog.is_none());
-        // Yes is yes for all, and without any package there's nothing to ask.
-        s.start(Job::Remove(vec![flat]));
+        // Yes is yes for all, and without any package or runtime there's nothing to ask.
+        let flats = |s: &mut Manager, spare| { s.tasks.clear(); s.start(Job::Remove(vec![flat])); let id = s.tasks[0].id; assert_eq!(s.tasks[0].at, At::Look); s.looked(Looked::Many(Many { flats: vec![(id, "org.g.Gamma".into(), true)], spare, ..Default::default() }, vec![])); s.ask_next(); };
+        flats(&mut s, None);
         assert_eq!((s.tasks.len(), &s.tasks[0].at, s.dialog), (1, &At::Wait, None));
+        flats(&mut s, Some((free(), true)));
+        assert_eq!((&s.tasks[0].at, s.dialog, s.question()), (&At::Look, Some(Dialog::Many), Some(s.tasks[0].id)));
+        s.tick_spare();
+        assert!(s.many[0].spare.as_ref().is_some_and(|f| !f.1));
+        s.all_gone();
+        assert_eq!((&s.tasks[0].at, s.dialog), (&At::Wait, None));
+        // Without one of them it's another question.
+        flats(&mut s, None);
+        let (a, b) = (s.tasks[0].id, s.tasks[0].id + 9);
+        let two = |spare| Many { flats: vec![(a, "org.g.Gamma".into(), true), (b, "org.x.Gone".into(), true)], spare, ..Default::default() };
+        assert!(s.still(two(Some((free(), true)))).is_none() && s.still(two(None)).is_some_and(|m| m.flats.len() == 1));
+    }
+    fn free() -> Spare { Spare { refs: [vec!["s".into()], vec!["u".into()]], title: "GNOME 51".into(), size: 9 } }
+    #[test]
+    fn what_nobody_needs_then() {
+        let mut s = manager(View::List);
+        let flat = s.stock.find(true, "org.g.Gamma").unwrap();
+        s.pick(flat, flat);
+        let mut ask = |spare: Runs| { s.close(); s.remove(); let id = s.leaving.as_ref().unwrap().id; s.looked(Looked::Leave(id, Found { plan: Ok(vec![]), left: vec![], spare })); (s.leaving.as_ref().unwrap().found.as_ref().unwrap().spare.clone(), id) };
+        assert_eq!(ask(Runs::new(None)).0, Runs::None);
+        let on = Runs::new(Some(free()));
+        // It goes unless the user says otherwise, for all users or for this one. If nobody was asked, that's something else than no.
+        assert_eq!((on.agreed(false), on.agreed(true), Runs::Free(free(), false).agreed(true), Runs::None.agreed(true), Runs::Look.agreed(true)), (Some(vec!["s".into()]), Some(vec!["u".into()]), Some(vec![]), None, None));
+        let (_, id) = ask(Runs::Look);
+        let spare = |s: &Manager| s.leaving.as_ref().unwrap().found.as_ref().unwrap().spare.clone();
+        // It comes later, and then it has to be read. An answer that comes twice changes nothing.
+        s.ui.asked = Some((id, Instant::now()));
+        s.looked(Looked::Spare(id + 1, Some(free())));
+        assert!(spare(&s) == Runs::Look && s.ui.asked.is_some());
+        s.looked(Looked::Spare(id, Some(free())));
+        assert!(spare(&s) == on && s.ui.asked.is_none());
+        s.tick_spare();
+        s.looked(Looked::Spare(id, Some(free())));
+        assert_eq!(spare(&s), Runs::Free(free(), false));
+        s.gone();
+        assert_eq!((s.tasks.len(), &s.tasks[0].at), (1, &At::Wait));
     }
     #[test]
     fn several_that_are_taken_back() {
@@ -990,7 +1057,7 @@ pub mod tests {
         let of = |s: &Manager, n: &str| s.stock.find(false, n).unwrap();
         let (a, m) = (of(&s, "alpha"), of(&s, "mine"));
         let ids = |s: &Manager| s.tasks.iter().map(|t| t.id).collect::<Vec<_>>();
-        let plan = |tasks: Vec<u64>, along: &[&str]| Looked::Many(Many { tasks, may: vec![item("alpha"), item("mine"), item("lib")], along: along.iter().map(|n| (*n).to_owned()).collect(), flats: vec![] }, vec![]);
+        let plan = |tasks: Vec<u64>, along: &[&str]| Looked::Many(Many { tasks, may: vec![item("alpha"), item("mine"), item("lib")], along: along.iter().map(|n| (*n).to_owned()).collect(), ..Default::default() }, vec![]);
         // No brings back what was ticked.
         s.chosen = vec![m, a];
         s.many();

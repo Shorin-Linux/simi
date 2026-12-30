@@ -37,7 +37,7 @@ pub enum Work {
     /** A package file, as it was shown. */ File { shown: Shown, gone: Vec<Item> },
     /** An AppImage, which only this user has then, and what has to be installed for it to start. */ Image(Box<Program>, Vec<String>),
     /** Removes a package. What may go with it is what was shown, and these are put into the trash then. */ Drop { name: String, may: Vec<Item>, left: Vec<PathBuf> },
-    /** The same for a program of flatpak's, of this user only or of all. */ Out { id: String, user: bool, left: Vec<PathBuf> },
+    /** The same for a program of flatpak's, of this user only or of all. What it ran on may go too if nobody needs it then: none if the user wasn't asked about that. */ Out { id: String, user: bool, left: Vec<PathBuf>, spare: Option<Vec<String>> },
 }
 impl std::fmt::Debug for Shown { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{} {}", self.name, self.version) } }
 /// pacman's, flatpak's, and what needs neither.
@@ -136,7 +136,11 @@ impl Lanes {
                 return Ok(None);
             }
             Work::Image(i, v) if v.is_empty() => return image(i, &way, 0.0),
-            Work::Out { id, user, left } => { self.flat(&way, || flat::remove(id, *user, &o.stop, &shown, &tell).map_err(none))?; return Ok(self.away(left, log)); }
+            Work::Out { id, user, left, spare } => {
+                let stays = self.flat(&way, || flat::remove(id, *user, spare.as_deref(), &|| self.needs(n), &o.stop, &shown, &tell).map_err(none))?;
+                let v: Vec<&str> = [stays.then_some("运行环境未能卸载"), self.away(left, log).then_some(LEFT)].into_iter().flatten().collect();
+                return Ok((!v.is_empty()).then(|| format!("{}，{}", o.what.done(), v.join("，"))));
+            }
             _ => {}
         }
         // Somebody else's turn: another window, or a terminal.
@@ -206,7 +210,7 @@ impl Lanes {
                     session(root)?;
                     root.as_mut().unwrap().drop(&way, &want, &plan)?;
                 }
-                Ok(self.away(left, log))
+                Ok(self.away(left, log).then(|| format!("{}，{LEFT}", o.what.done())))
             }
             Work::Flat(_) | Work::Flats(_) | Work::Out { .. } => unreachable!("done above"),
         }
@@ -220,8 +224,16 @@ impl Lanes {
             std::thread::sleep(AGAIN);
         }
     }
-    fn away(&self, v: &[PathBuf], log: &Log) -> Option<String> { (!v.is_empty() && left::away(&qingqi::home(), v, &|l| log.note(l)) > 0).then(|| "已卸载，部分残留文件无法移入回收站".into()) }
+    /// True if some of it stays.
+    fn away(&self, v: &[PathBuf], log: &Log) -> bool { !v.is_empty() && left::away(&qingqi::home(), v, &|l| log.note(l)) > 0 }
+    /// What those that wait behind this one say they need.
+    fn needs(&self, n: usize) -> Option<Vec<(String, String)>> {
+        let (mut new, mut ups) = (vec![], vec![]);
+        for o in &self.all.lock().unwrap().lanes[n].queue { match &o.work { Work::Flat(id) => new.push(id.clone()), Work::Flats(v) => ups.extend(v.iter().cloned()), _ => {} } }
+        flat::needs(&new, &ups)
+    }
 }
+const LEFT: &str = "部分残留文件无法移入回收站";
 /// How much of all of it is done once what's needed for building is there, and once it's built. Of what one recipe takes, how much that is once its sources are there.
 const NEEDS: (f32, f32) = (0.02, 0.2);
 const BUILT: f32 = 0.85;

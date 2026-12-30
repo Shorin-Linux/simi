@@ -13,7 +13,7 @@ use crate::find::{self, Answer, Offer};
 use crate::install::{Doing, News, Stop, Why};
 use crate::pacman::{self, Trouble};
 use crate::web::{self, Json};
-use crate::{aur, formats, makers, table};
+use crate::{aur, formats, makers, spare, table};
 use crate::formats::bare;
 
 const ARCH: &str = std::env::consts::ARCH;
@@ -101,17 +101,18 @@ fn speak(c: &mut Command) -> &mut Command {
     if let Some(l) = own { c.env("LANG", l); }
     c.env_remove("LC_ALL").env_remove("LANGUAGE").env("LC_MESSAGES", "C.UTF-8").env("LC_NUMERIC", "C.UTF-8").stdin(Stdio::null())
 }
-struct Said { out: String, err: String, fine: bool }
+pub struct Said { pub out: String, err: String, pub fine: bool }
 /// It ends with the window.
-fn ask(a: &[&str]) -> Said {
-    let mut c = Command::new(program("flatpak"));
-    qingqi::process::die_with_us(speak(c.args(a).stdout(Stdio::piped()).stderr(Stdio::piped())));
+fn ask(a: &[&str]) -> Said { let mut c = Command::new(program("flatpak")); c.args(a); hear(c, LONG) }
+/// The same of any program, which may take so long.
+pub fn hear(mut c: Command, long: Duration) -> Said {
+    qingqi::process::die_with_us(speak(c.stdout(Stdio::piped()).stderr(Stdio::piped())));
     let Ok(mut c) = c.spawn() else { return Said { out: String::new(), err: String::new(), fine: false } };
     let (to, from) = mpsc::channel();
     let all = |r: Option<Box<dyn Read + Send>>| { let to = to.clone(); std::thread::spawn(move || { let mut b = vec![]; if let Some(mut r) = r { r.read_to_end(&mut b).ok(); } to.send(()).ok(); String::from_utf8_lossy(&b).into_owned() }) };
     let (out, err) = (all(c.stdout.take().map(|r| Box::new(r) as _)), all(c.stderr.take().map(|r| Box::new(r) as _)));
     // It has said everything once it's over.
-    let end = Instant::now() + LONG;
+    let end = Instant::now() + long;
     if !(0..2).all(|_| from.recv_timeout(end.saturating_duration_since(Instant::now())).is_ok()) { c.kill().ok(); }
     let fine = c.wait().is_ok_and(|s| s.success());
     Said { out: out.join().unwrap_or_default(), err: err.join().unwrap_or_default(), fine }
@@ -120,6 +121,8 @@ fn ask(a: &[&str]) -> Said {
 thread_local! { /** For a test: a folder with another flatpak in it, and all that one has. */ static STAND: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) }; }
 fn stand() -> Option<PathBuf> { #[cfg(test)] return STAND.with_borrow(Clone::clone); #[cfg(not(test))] None }
 fn program(n: &str) -> PathBuf { stand().unwrap_or("/usr/bin".into()).join(n) }
+/// This program once more, for what only flatpak's library can do. Not by its path: an update may have put another version there.
+pub fn us() -> Command { Command::new(stand().map_or("/proc/self/exe".into(), |d| d.join("simi"))) }
 /// Whether there's a flatpak at all.
 pub fn is_there() -> bool { program("flatpak").exists() }
 
@@ -127,7 +130,7 @@ pub fn is_there() -> bool { program("flatpak").exists() }
 #[derive(Clone, PartialEq, Debug)]
 struct Remote { name: String, /** For this user only. */ user: bool, /** Whose copy of it that is. */ at: Option<String> }
 impl Remote { fn shown(&self) -> String { self.at.as_ref().map_or("Flathub".into(), |h| format!("Flathub • {h}")) } }
-fn side(user: bool) -> &'static str { if user { "--user" } else { "--system" } }
+pub fn side(user: bool) -> &'static str { if user { "--user" } else { "--system" } }
 fn flathub() -> Vec<Remote> { if is_there() { remotes(&ask(&["remotes", "--columns=name,options"]).out, &places().map(|p| p.1)) } else { vec![] } }
 /// By its key, as anybody can take the name. Its own address first, then for all users first, as flatpak has it.
 fn remotes(s: &str, places: &[PathBuf; 2]) -> Vec<Remote> {
@@ -505,6 +508,21 @@ pub fn is_full(s: &str) -> bool { matches!(s.split('/').collect::<Vec<_>>()[..],
 pub fn is_at(full: &str, user: bool, commit: &str) -> bool { !commit.is_empty() && is_full(full) && fs::read_link(places()[usize::from(user)].1.join(full).join("active")).is_ok_and(|l| l.to_str().is_some_and(|l| l.starts_with(commit))) }
 /// Where one is.
 pub fn place_of(full: &str, user: bool) -> PathBuf { places()[usize::from(user)].1.join(full).join("active") }
+/// All of a program that's installed there, by its full names. There may be more than one branch.
+pub fn own(id: &str, user: bool) -> Vec<String> {
+    let inside = |p: PathBuf| fs::read_dir(p).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect::<Vec<_>>();
+    let d = places()[usize::from(user)].1.join("app").join(id);
+    if !is_id(id) { return vec![]; }
+    inside(d.clone()).into_iter().filter(|a| a != "current").flat_map(|a| inside(d.join(&a)).into_iter().map(|b| format!("app/{id}/{a}/{b}")).collect::<Vec<_>>()).filter(|f| is_full(f) && place_of(f, user).exists()).collect()
+}
+/// What's still to be installed or updated, as it says itself what it needs. None if one of them can't be asked.
+pub fn needs(ids: &[String], ups: &[(String, bool)]) -> Option<Vec<(String, String)>> {
+    let says = |at: &str, remote: &str, full: &str| [&["--cached"][..], &[]].iter().find_map(|c| { let s = ask(&[&["remote-info", at, "--show-metadata"][..], c, &[remote, full]].concat()); (s.fine && s.out.contains('[')).then_some(s.out) });
+    let there = if ids.is_empty() { vec![] } else { flathub() };
+    let new = ids.iter().map(|id| { let full = format!("app/{id}/{ARCH}/stable"); there.iter().find_map(|r| says(side(r.user), &r.name, &full)).map(|s| (full.clone(), s)) });
+    let up = ups.iter().map(|(full, user)| { let o = ask(&["info", side(*user), "--show-origin", full]); let o = bare(&o.out); if is_word(o) { says(side(*user), o, full).map(|s| (full.clone(), s)) } else { None } });
+    new.chain(up).collect()
+}
 /// Something newer than what's installed: by its full name, which commit that is, and in which version if anybody says.
 pub struct New { pub full: String, pub commit: String, pub version: String }
 /// So many programs are asked for their version, and so many at once.
@@ -543,27 +561,42 @@ fn is_masked(mask: &str, full: &str) -> bool {
 }
 /// flatpak, but only once it's told to go on, so that it may be allowed something before.
 fn waiting() -> Command { let mut c = Command::new("/bin/sh"); c.args(["-c", "read -r _ && exec \"$@\"", "sh"]).arg(program("flatpak")).env("FLATPAK_FANCY_OUTPUT", "0"); c }
-/// Removes a program, for this user or for all. What it ran on stays, as others may need it, and so does what it has written.
-pub fn remove(id: &str, user: bool, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync), tell: &(dyn Fn(News) + Sync)) -> Result<(), Option<Why>> {
+/// Removes a program, for this user or for all. What it has written stays. `spare` is what may go with it once nobody needs that any more, if the user was asked about it, and `with` says what's still to come. True if something of that couldn't be removed.
+#[allow(clippy::too_many_arguments)]
+pub fn remove(id: &str, user: bool, spare: Option<&[String]>, with: &dyn Fn() -> Option<Vec<(String, String)>>, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync), tell: &(dyn Fn(News) + Sync)) -> Result<bool, Option<Why>> {
     let _one = alone().ok_or(Some(Why::Pacman(Trouble::Locked)))?;
     tell(News::Begun);
     let own = |v: Vec<String>| v.into_iter().filter(|r| r.split('/').next() == Some(id)).map(|r| format!("app/{r}")).collect::<Vec<_>>();
     let all = own(refs(user).ok_or(Some(Why::Flat))?);
     // Somebody else was quicker.
-    if all.is_empty() || !is_id(id) { return Ok(()); }
-    let mut c = waiting();
-    qingqi::process::die_with_us(speak(c.args(["uninstall", side(user), "-y", "--noninteractive"]).args(&all)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()));
+    if all.is_empty() || !is_id(id) { return Ok(false); }
+    let mut c = if spare.is_some() { let mut c = us(); c.args(["--drop", side(user)]); c } else { let mut c = waiting(); c.args(["uninstall", side(user), "-y", "--noninteractive"]); c };
+    qingqi::process::die_with_us(speak(c.args(&all)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()));
     let mut c = c.spawn().map_err(|_| Some(Why::Flat))?;
     if !user && let Err(w) = allow("app-uninstall", c.id(), stop, log) { c.kill().ok(); c.wait().ok(); return Err(w); }
     if stop.is_on() { c.kill().ok(); c.wait().ok(); return Err(None); }
     tell(News::Now(Doing::Install, 0.3, false));
-    c.stdin.take().unwrap().write_all(b"\n").ok();
+    let mut to = c.stdin.take();
+    if let Some(t) = &mut to { t.write_all(b"\n").ok(); }
+    if spare.is_none() { to = None; }
     let mut err = c.stderr.take().unwrap();
     let e = std::thread::spawn(move || { let mut s = vec![]; err.read_to_end(&mut s).ok(); String::from_utf8_lossy(&s).into_owned() });
-    for l in std::io::BufRead::split(std::io::BufReader::new(c.stdout.take().unwrap()), b'\n').map_while(Result::ok) { let l = formats::clean(&crate::tongue::bare(&String::from_utf8_lossy(&l))); if !l.trim().is_empty() { log(&l, true); } }
+    for l in std::io::BufRead::split(std::io::BufReader::new(c.stdout.take().unwrap()), b'\n').map_while(Result::ok) {
+        // Only now it's known what the others need that wait behind it. If one of them can't say, all of it stays.
+        if l == spare::GONE.as_bytes() && let Some(mut t) = to.take() {
+            tell(News::Now(Doing::Install, 0.6, false));
+            let those = spare.unwrap_or_default();
+            if !those.is_empty() && let Some(w) = with() { t.write_all(&spare::told(those, &w)).ok(); }
+            continue;
+        }
+        let l = formats::clean(&crate::tongue::bare(&String::from_utf8_lossy(&l)));
+        if !l.trim().is_empty() { log(&l, true); }
+    }
     let e = e.join().unwrap_or_default();
     for l in e.lines().filter(|l| !l.trim().is_empty()) { log(&formats::clean(&crate::tongue::bare(l)), true); }
-    if c.wait().is_ok_and(|s| s.success()) && refs(user).is_some_and(|v| own(v).is_empty()) { Ok(()) } else { Err(Some(trouble(&e).map_or(Why::Flat, Why::Pacman))) }
+    let fine = c.wait().is_ok_and(|s| s.success());
+    // Whatever became of the rest, it's the program that this is about.
+    if (fine || spare.is_some()) && refs(user).is_some_and(|v| own(v).is_empty()) { Ok(!fine) } else { Err(Some(trouble(&e).map_or(Why::Flat, Why::Pacman))) }
 }
 /// Asks for the password, if it takes one to do that for all users. Flatpak itself never does if it's not to ask anything else either.
 fn allow(what: &str, id: u32, stop: &Stop, log: &dyn Fn(&str, bool)) -> Result<(), Option<Why>> {
@@ -705,7 +738,7 @@ pub mod tests {
         for p in ["user/repo", "system/repo"] { fs::create_dir_all(d.path().join(p)).unwrap(); }
         for p in ["user/refs", "system/refs"] { fs::write(d.path().join(p), "").unwrap(); }
         for (n, t) in files { fs::write(d.path().join(n), t).unwrap(); }
-        for n in ["flatpak", "pkcheck"] { std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/flatpak.sh"), d.path().join(n)).unwrap(); }
+        for n in ["flatpak", "pkcheck", "simi"] { std::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/flatpak.sh"), d.path().join(n)).unwrap(); }
         STAND.set(Some(d.path().into()));
         d
     }
@@ -798,6 +831,36 @@ pub mod tests {
         std::thread::scope(|s| for q in ["Replace? [Y/n]: ", "Replace it with org.example.New? [Y/n]: ", "Which do you want to use (0 to abort)? [0-2]: ", "Open browser? [Y/n]: ", "Username: ", "Password: ", "Proceed with these changes to the user installation? [y/n]: ", "x Do you want to install it? [Y/n]: ", "Do you want to install it? [Y/n]: Really? [Y/n]: ", "?"] {
             s.spawn(move || assert_eq!(run(&[ASKS[0], q]), (Err(Some(Why::Flat)), "y\n".into(), vec![q.trim_end().to_owned()]), "{q}"));
         });
+    }
+    /// It's about the program, whatever becomes of what it ran on.
+    #[test]
+    fn what_goes_with_a_program() {
+        let app = format!("org.example.App/{ARCH}/stable");
+        let base = format!("runtime/org.x.Base/{ARCH}/1");
+        let run = |helps: &str, spare: Option<&[String]>, with: Option<Vec<(String, String)>>, user: bool| {
+            let at = if user { "user/refs" } else { "system/refs" };
+            let d = stand_in(&[("helps", helps), ("asks", "exit 0"), (at, &format!("{app}\n")), ("told", "")]);
+            let r = remove("org.example.App", user, spare, &|| with.clone(), &Stop::default(), &|_, _| {}, &|_| {});
+            let read = |f: &str| fs::read_to_string(d.path().join(f)).unwrap();
+            (r, read("told"), read("asked").matches("--action-id").count(), read(at).is_empty())
+        };
+        let those = [base.clone()];
+        let goes = "read -r _; : > user/refs; : > system/refs; echo gone; cat > told; ";
+        let say = format!("take {base}\n");
+        for user in [true, false] {
+            // The password is asked for once, for all of it.
+            let asked = usize::from(!user);
+            assert_eq!(run(goes, Some(&those), Some(vec![]), user), (Ok(false), say.clone(), asked, true));
+            assert_eq!(run(&format!("{goes}exit 1"), Some(&those), Some(vec![]), user), (Ok(true), say.clone(), asked, true));
+            // One that waits can't say what it needs, or the user wants to keep it.
+            assert_eq!(run(goes, Some(&those), None, user), (Ok(false), String::new(), asked, true));
+            assert_eq!(run(goes, Some(&[]), Some(vec![]), user), (Ok(false), String::new(), asked, true));
+            assert_eq!(run("echo 'error: No space left' >&2; exit 1", Some(&those), Some(vec![]), user), (Err(Some(Why::Pacman(Trouble::Space))), String::new(), asked, false));
+        }
+        assert_eq!(run(goes, Some(&those), Some(vec![("app/x".into(), "[A]".into())]), true).1, format!("{say}with 3 app/x\n[A]"));
+        // Nobody was asked, so flatpak does it alone.
+        assert_eq!(run("exit 1", None, None, true).0, Err(Some(Why::Flat)));
+        STAND.set(None);
     }
     #[test]
     fn what_stays_if_it_fails() {

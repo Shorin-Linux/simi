@@ -38,7 +38,7 @@ pub enum Act {
     Item(u32), /** What the button on its card does. */ Get(u32), Open(u32), Renew(u32), /** Its box in the list. */ Mark(u32),
     /** Those in the details. */ Source, /** Shows the files that would be built, and one of them. */ Read, Sheet(usize), Remove, Install, Start,
     /** The list of jobs: opens it, and goes to one, or to one that's over. */ Tasks, Task(u64), Over(usize), Stop(u64), /** What has to go for it may go. */ Agree(u64), Again(u64), Log(u64),
-    /** Before something is removed. */ Tick(usize), Gone, /** Names all that goes along, or only a few. */ Whole, AllGone,
+    /** Before something is removed. */ Tick(usize), /** The same for what nobody needs any more. */ Spare, Gone, /** Names all that goes along, or only a few. */ Whole, AllGone,
     /** Below the list. */ Unmark(u32), Clear, Full, Many, /** Searches everything instead of what's installed. */ Wider,
     /** In a dialog. */ Close, Aurs, Reviews, /** Something that's filled in there. */ Line(Line), /** The one that was chosen is to look at recipes, and once more at one it couldn't. */ Chosen, Judge(u64), /** Installs the file, or what fits in its place. */ Take, /** Starts it where it is. */ Run, /** An entry of the menu, or of the one beside it. */ Entry(bool, usize),
 }

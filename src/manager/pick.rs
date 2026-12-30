@@ -6,7 +6,7 @@ use super::file::Page;
 use super::pages::folded;
 use super::state::{Act, Dialog, Manager};
 use super::stock::{PARTS, View};
-use super::tasks::{At, Found, Name, What};
+use super::tasks::{At, Found, Name, Runs, What};
 use super::view::Kindly;
 use crate::install::Why;
 
@@ -83,7 +83,9 @@ impl Manager {
         if self.dialog == Some(Dialog::Leave) && let Some((l, f)) = self.leaving.as_ref().and_then(|l| Some((l, l.found.as_ref().filter(|f| f.plan.is_ok())?))) {
             if folded(f.along(&l.name.1).len()) > 0 { v.push(("all".into(), Act::Whole)); }
             v.extend((0..f.left.len()).map(|n| (format!("left-{n}"), Act::Tick(n))));
+            if matches!(f.spare, Runs::Free(..)) { v.push(("spare".into(), Act::Spare)); }
         }
+        if self.dialog == Some(Dialog::Many) && self.many.first().is_some_and(|m| m.spare.is_some()) { v.push(("spare".into(), Act::Spare)); }
         v.extend(self.ask_buttons().into_iter().filter(|d| d.how != Kindly::Off).map(|d| (d.key.into(), d.act)));
         v
     }
@@ -159,7 +161,7 @@ impl Manager {
     pub fn ask_key(&mut self, k: &Key, m: Mods, held: bool) -> (Option<Act>, bool) {
         let v = self.spots();
         let at = self.asked_at(&v);
-        let is_button = |i: usize| !matches!(v[i].1, Act::Whole | Act::Tick(_));
+        let is_button = |i: usize| !matches!(v[i].1, Act::Whole | Act::Tick(_) | Act::Spare);
         let vim = !m.shift;
         // It may have been scrolled out of sight, and it's to be seen what the key does to it.
         if at.is_some_and(|i| !is_button(i)) && (*k == Key::Enter || *k == Key::Text(" ".into())) { self.picks.show = true; }
@@ -297,6 +299,11 @@ mod tests {
         // Nobody has read it yet.
         s.yes();
         assert!(s.dialog.is_some());
+        // What nobody needs then comes after what's left.
+        let free = || crate::spare::Spare { title: "GNOME 51".into(), ..Default::default() };
+        s.leaving.as_mut().unwrap().found.as_mut().unwrap().spare = Runs::Free(free(), true);
+        go(&mut s, &[(Key::Up, NONE, "spare"), (Key::Up, NONE, "left-2"), (Key::Down, NONE, "spare"), (Key::Down, NONE, "gone"), (Key::Tab, SHIFT, "close"), (Key::Tab, SHIFT, "spare"), (Key::Right, NONE, "spare")]);
+        assert_eq!([&space, &Key::Enter].map(|k| s.ask_key(k, NONE, false).0), [Some(Act::Spare), Some(Act::Spare)]);
     }
     #[test]
     fn a_file_can_be_started_by_keys() {
