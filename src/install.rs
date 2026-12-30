@@ -89,8 +89,9 @@ fn free_log(d: &std::path::Path, s: &Shelf) -> Option<(File, PathBuf)> {
 }
 /// How much of a log is kept at most.
 const LARGEST: u64 = if cfg!(test) { 4 << 10 } else { 16 << 20 };
-/// How many lines the window shows, and how long they are at most.
+/// How many lines the window shows, how many 软件管理 has for its own, which may be high, and how long they are at most.
 const LINES: usize = 3;
+pub const MANY: usize = 120;
 const LONG: usize = 200;
 /// What's said in the user's language, by pacman and makepkg and by flatpak. It takes a moment, and the window hasn't got one.
 fn tongue(flat: bool) -> &'static crate::tongue::Tongue {
@@ -100,7 +101,7 @@ fn tongue(flat: bool) -> &'static crate::tongue::Tongue {
 
 /// What pacman, makepkg and flatpak have said about one job. All of it is in a file, which stays locked for as long as this is there. The window only ever has the last lines.
 #[derive(Default)]
-pub struct Log { file: Mutex<Option<(File, PathBuf)>>, /** How much is in it. */ size: AtomicU64, /** As it came, and how many lines it's been. */ said: Mutex<(u64, VecDeque<String>)>, tongue: Mutex<Option<&'static crate::tongue::Tongue>> }
+pub struct Log { /** More of it than the installer shows. */ long: bool, file: Mutex<Option<(File, PathBuf)>>, /** How much is in it. */ size: AtomicU64, /** As it came, and how many lines it's been. */ said: Mutex<(u64, VecDeque<String>)>, tongue: Mutex<Option<&'static crate::tongue::Tongue>> }
 /// The installer's, of the last time only.
 static LOG: OnceLock<Log> = OnceLock::new();
 pub fn log_file() -> PathBuf { LOG.get().and_then(Log::path).unwrap_or_else(|| logs().join("install.log")) }
@@ -108,7 +109,7 @@ pub fn lines(seen: &mut u64) -> Option<Vec<String>> { LOG.get()?.lines(seen) }
 
 impl Log {
     /// For one job of several.
-    pub fn new(flat: bool) -> Self { let l = Log::default(); l.begin(flat, &JOBS); l }
+    pub fn new(flat: bool) -> Self { let l = Log { long: true, ..Log::default() }; l.begin(flat, &JOBS); l }
     fn begin(&self, flat: bool, s: &Shelf) {
         *self.tongue.lock().unwrap() = Some(tongue(flat));
         if let Ok(mut s) = self.said.lock() { s.0 += 1; s.1.clear(); }
@@ -120,11 +121,16 @@ impl Log {
     pub fn path(&self) -> Option<PathBuf> { self.file.lock().ok()?.as_ref().map(|l| l.1.clone()) }
     /// The last lines in the user's language, if there are others than after `seen`.
     pub fn lines(&self, seen: &mut u64) -> Option<Vec<String>> {
-        let v: Vec<String> = { let s = self.said.lock().ok()?; if s.0 == *seen { return None; } *seen = s.0; s.1.iter().cloned().collect() };
-        let tongue = *self.tongue.lock().ok()?;
-        let mut v: Vec<String> = v.iter().map(|l| crate::tongue::bare(l)).filter(|l| !l.trim().is_empty()).map(|l| tongue.map_or(l.clone(), |t| t.say(&l)).chars().take(LONG).collect()).collect();
+        let mut v = self.since(seen, true)?;
         v.drain(..v.len().saturating_sub(LINES));
         Some(v)
+    }
+    /// Only those that have come after `seen`, if there are any.
+    pub fn new_lines(&self, seen: &mut u64) -> Option<Vec<String>> { self.since(seen, false).filter(|v| !v.is_empty()) }
+    fn since(&self, seen: &mut u64, all: bool) -> Option<Vec<String>> {
+        let v: Vec<String> = { let s = self.said.lock().ok()?; if s.0 == *seen { return None; } let new = usize::try_from(s.0 - *seen).unwrap_or(usize::MAX); *seen = s.0; s.1.iter().skip(if all { 0 } else { s.1.len().saturating_sub(new) }).cloned().collect() };
+        let tongue = *self.tongue.lock().ok()?;
+        Some(v.iter().map(|l| crate::tongue::bare(l)).filter(|l| !l.trim().is_empty()).map(|l| tongue.map_or(l.clone(), |t| t.say(&l)).chars().take(LONG).collect()).collect())
     }
     /// Something pacman or makepkg says.
     pub fn add(&self, l: &str) {
@@ -135,7 +141,7 @@ impl Log {
         for l in l.lines().map(|l| ["[Y/n]", "[y/N]"].iter().filter_map(|q| Some(l.rsplit_once(q)?.1.trim_start())).min_by_key(|l| l.len()).unwrap_or(l)).filter(|l| !l.trim().is_empty()) {
             s.0 += 1;
             // Some may turn out to be nothing but colours.
-            if s.1.len() >= LINES * 2 { s.1.pop_front(); }
+            if s.1.len() >= if self.long { MANY } else { LINES * 2 } { s.1.pop_front(); }
             s.1.push_back(l.chars().take(4096).collect());
         }
     }
@@ -454,6 +460,21 @@ mod tests {
         log.add("\u{1b}[0m");
         let v = log.lines(&mut seen).unwrap();
         assert!(v.len() == LINES && v[2].starts_with("4999 xx") && v.iter().all(|l| l.chars().count() == LONG) && log.said.lock().unwrap().1.len() <= LINES * 2, "{v:?}");
+    }
+    #[test]
+    fn more_of_the_last_lines() {
+        let (log, mut seen) = (Log { long: true, ..Log::default() }, 0);
+        assert!(log.new_lines(&mut seen).is_none());
+        log.add("a\n\nb");
+        assert_eq!(log.new_lines(&mut seen).unwrap(), ["a", "b"]);
+        assert!(log.new_lines(&mut seen).is_none());
+        log.add("c\n\u{1b}[0m");
+        assert_eq!(log.new_lines(&mut seen).unwrap(), ["c"]);
+        log.add("\u{1b}[0m");
+        assert!(log.new_lines(&mut seen).is_none());
+        for i in 0..5000 { log.add(&i.to_string()); }
+        let v = log.new_lines(&mut seen).unwrap();
+        assert!(v.len() == MANY && v[MANY - 1] == "4999" && log.said.lock().unwrap().1.len() == MANY);
     }
     #[test]
     fn a_log_has_an_end() {

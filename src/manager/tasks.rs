@@ -20,7 +20,7 @@ use super::viewer::{self, Reading};
 use super::work::Ask;
 use crate::aur::Odd;
 use crate::check::Item;
-use crate::install::{Doing, End, Log, Shown, Why};
+use crate::install::{Doing, End, Log, MANY, Shown, Why};
 use crate::pacman::{self, Trouble};
 use super::shelf::Kind;
 
@@ -70,7 +70,12 @@ impl Task {
     /// It's its turn.
     pub fn has_begun(&self) -> bool { matches!(self.at, At::Run(_) | At::Done(_)) }
     /// The last lines, if there are others.
-    pub fn hear(&mut self) -> bool { if let Some(l) = &self.log && let Some(v) = l.lines(&mut self.seen) { self.lines = v; true } else { false } }
+    pub fn hear(&mut self) -> bool {
+        let Some(v) = self.log.as_ref().and_then(|l| l.new_lines(&mut self.seen)) else { return false };
+        self.lines.extend(v);
+        self.lines.drain(..self.lines.len().saturating_sub(MANY));
+        true
+    }
     /// What will be built once the user agrees.
     pub fn make(&self) -> Option<&Arc<Make>> { if let Some(Work::Make { make, .. }) = &self.ready { Some(make) } else { None } }
     pub fn log_file(&self) -> Option<PathBuf> { self.log.as_ref()?.path() }

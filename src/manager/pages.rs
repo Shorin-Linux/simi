@@ -23,8 +23,11 @@ const OUT: f32 = 5.0;
 pub const NEAR: f32 = 3.0;
 /// The icon in the middle, and what's above it.
 const LARGE: (f32, f32) = (84.0, 20.0);
-/// The last lines of the log: how high all and one of them are, and how many fit.
-const LOG: (f32, f32, usize) = (76.0, 19.8, 3);
+/// The last lines of the log: how high they are together at least, how high one is, and what's above and below them.
+const LOG: (f32, f32, f32) = (76.0, 19.8, 8.0);
+/// What's between the parts of the details, and how high the buttons are.
+const GAP: f32 = 14.0;
+const ENDS: f32 = 38.0;
 /// The list of jobs: how wide it is, how far from the top and from the right, how high one is, what's around them, and what's left free below it.
 const PANEL: (f32, f32, f32) = (340.0, 50.0, 10.0);
 const ONE: f32 = 54.0;
@@ -56,9 +59,16 @@ fn whose(s: &Manager, t: &Task) -> (Option<u32>, String) {
 
 /// What the details show instead of the program, if there's something.
 pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<El> {
-    let e = col().key("side").label("介绍").padding(16.0).gap(14.0).radius(14.0).fill(l.card).scroll(s.ui.side.at).on_press(Act::Nothing);
+    let e = col().key("side").label("介绍").padding(16.0).gap(GAP).radius(14.0).fill(l.card).scroll(s.ui.side.at).on_press(Act::Nothing);
     // The buttons are at the bottom, or below everything if there's more than fits.
-    let mut done = |e: El, act: Vec<El>| { let room = r[3] - e.high(p, k, r[2]) - 14.0 - 38.0; e.child(col().w_full().child(el().h(room.max(4.0))).child(row().w_full().h(38.0).gap(8.0).children(act))) };
+    let mut foot = |e: El, log: &[String], act: Vec<El>| {
+        let room = r[3] - e.high(p, k, r[2]) - GAP;
+        let ends = |act| row().w_full().h(ENDS).gap(8.0).children(act);
+        if log.is_empty() { return e.child(col().w_full().child(el().h((room - ENDS).max(4.0))).child(ends(act))); }
+        // The log takes all that's left.
+        let high = if act.is_empty() { room } else { room - GAP - ENDS };
+        e.child(lines(l, log, high.max(LOG.0))).children((!act.is_empty()).then(|| ends(act)))
+    };
     let one = |key: &str, n: &str, how: Kindly, act: Act| button(s, l, key, n, how, act).grow(1.0);
     if let Some(t) = s.shown_task() {
         return Some(match &t.at {
@@ -66,12 +76,12 @@ pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<E
                 let i = s.stock.find(t.name.0, &t.name.1);
                 let old = go.iter().map(|g| format!("{} {}", g.name, g.version)).collect::<Vec<_>>().join("\n");
                 let e = e.child(head(i.map_or_else(|| cube(s, l, 56.0, 1.1), |i| face(s, l, i, 56.0, 1.1)), l, format!("{} {}？", t.what.verb(), t.title), String::new())).child(facts(l, vec![("替换", said(old, l.ink))]));
-                done(e, vec![one("no", "取消", Kindly::Plain, Act::Stop(t.id)), one("yes", t.what.verb(), Kindly::Main, Act::Agree(t.id))])
+                foot(e, &[], vec![one("no", "取消", Kindly::Plain, Act::Stop(t.id)), one("yes", t.what.verb(), Kindly::Main, Act::Agree(t.id))])
             }
-            At::Review(_) => done(e.child(name(s, l, t)).child(row().gap(8.0).center_y().child(turning(s, l)).child(self::t("正在审查", l.mute).line(LINE))), vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))]),
-            At::Decide(d) => done(decide(s, l, e, t, d), [d.has_failed().then(|| one("again", "重试", Kindly::Plain, Act::Judge(t.id))), Some(if d.is_calm() { one("yes", t.what.verb(), Kindly::Main, Act::Agree(t.id)) } else { one("yes", &format!("仍然{}", t.what.verb()), Kindly::Red, Act::Agree(t.id)) })].into_iter().flatten().collect()),
-            At::Failed(w) => done(middle(s, l, e, t, format!("{} {}", whose(s, t).1, t.what.failed()), crate::view::why(w)), [t.log_file().map(|_| one("log", "查看日志", Kindly::Plain, Act::Log(t.id))), Some(if matches!(w, Why::Never(_)) { one("no", "关闭", Kindly::Plain, Act::Stop(t.id)) } else { one("again", "重试", Kindly::Main, Act::Again(t.id)) })].into_iter().flatten().collect()),
-            _ => done(middle(s, l, e, t, if t.has_begun() { format!("{} {}", t.what.doing(), whose(s, t).1) } else { whose(s, t).1 }, t.phase(false)), if can_stop(t) { vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))] } else { vec![] }),
+            At::Review(_) => foot(e.child(name(s, l, t)).child(row().gap(8.0).center_y().child(turning(s, l)).child(self::t("正在审查", l.mute).line(LINE))), &[], vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))]),
+            At::Decide(d) => foot(decide(s, l, e, t, d), &[], [d.has_failed().then(|| one("again", "重试", Kindly::Plain, Act::Judge(t.id))), Some(if d.is_calm() { one("yes", t.what.verb(), Kindly::Main, Act::Agree(t.id)) } else { one("yes", &format!("仍然{}", t.what.verb()), Kindly::Red, Act::Agree(t.id)) })].into_iter().flatten().collect()),
+            At::Failed(w) => foot(middle(s, l, e, t, format!("{} {}", whose(s, t).1, t.what.failed()), crate::view::why(w)), &t.lines, [t.log_file().map(|_| one("log", "查看日志", Kindly::Plain, Act::Log(t.id))), Some(if matches!(w, Why::Never(_)) { one("no", "关闭", Kindly::Plain, Act::Stop(t.id)) } else { one("again", "重试", Kindly::Main, Act::Again(t.id)) })].into_iter().flatten().collect()),
+            _ => foot(middle(s, l, e, t, if t.has_begun() { format!("{} {}", t.what.doing(), whose(s, t).1) } else { whose(s, t).1 }, t.phase(false)), &t.lines, if can_stop(t) { vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))] } else { vec![] }),
         });
     }
     let v = s.leaving.as_ref()?;
@@ -82,8 +92,8 @@ pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<E
     let mut e = e.child(head(face(s, l, i, 56.0, 1.1), l, if cant { format!("无法卸载 {}", s.stock.title(i)) } else { format!("卸载 {}？", s.stock.title(i)) }, if all > 0 && !cant { join("释放", &state::size(all.min(u64::from(u32::MAX)) as u32)) } else { String::new() }));
     let no = |n| one("no", n, Kindly::Plain, Act::Stay);
     Some(match &v.found {
-        None => done(e.child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在查找残留文件", l.mute).line(LINE))), vec![no("取消"), one("gone", "卸载", Kindly::Red, Act::Nothing)]),
-        Some(Found { plan: Err(w), .. }) => done(e.child(t(crate::view::why(w), l.ink).line(LINE).cut(Cut::Wrap(12)).w_full()), vec![no("关闭")]),
+        None => foot(e.child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在查找残留文件", l.mute).line(LINE))), &[], vec![no("取消"), one("gone", "卸载", Kindly::Red, Act::Nothing)]),
+        Some(Found { plan: Err(w), .. }) => foot(e.child(t(crate::view::why(w), l.ink).line(LINE).cut(Cut::Wrap(12)).w_full()), &[], vec![no("关闭")]),
         Some(Found { left, .. }) => {
             if !along.is_empty() {
                 // Often it's a lot, and what's asked below is to be seen as well.
@@ -102,7 +112,7 @@ pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<E
                     if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) }
                 })));
             }
-            done(e, vec![no("取消"), one("gone", "卸载", Kindly::Red, Act::Gone)])
+            foot(e, &[], vec![no("取消"), one("gone", "卸载", Kindly::Red, Act::Gone)])
         }
     })
 }
@@ -147,14 +157,17 @@ fn names(v: &[String], most: usize, l: &Tone) -> El { t(v.join(" "), l.ink).line
 fn head(icon: El, l: &Tone, title: String, sub: String) -> El {
     row().w_full().gap(14.0).center_y().child(icon).child(col().grow(1.0).child(text(title, HEAD, l.ink).bold().line(21.6).cut(Cut::Wrap(4)).w_full()).children((!sub.is_empty()).then(|| small(sub, l.mute).line(LINE))))
 }
-/// The icon, what's going on with it, and the last lines of the log.
+/// The icon and what's going on with it.
 fn middle(s: &Manager, l: &Tone, e: El, t: &Task, title: String, say: String) -> El {
-    let from = t.lines.len().saturating_sub(LOG.2);
-    let last = t.lines.len().max(1) - 1;
-    let log = col().w_full().h(LOG.0).px(12.0).py(8.0).radius(10.0).fill(l.fill).child(el().grow(1.0)).children(t.lines.iter().enumerate().skip(from).map(|(n, x)| text(&**x, 12.0, if n == last { l.ink } else { crate::look::a(l.ink, f32::from(l.ink[3]) / 255.0 * 0.6) }).mono().line(LOG.1).cut(Cut::End).w_full()));
     e.child(col().w_full().pt(LARGE.1).center_x().child(icon(s, l, t, LARGE.0)))
         .child(col().w_full().child(text(title, HEAD, l.ink).bold().line(21.6).cut(Cut::Wrap(4)).text_center().w_full()).children((!say.is_empty()).then(|| small(say, l.mute).line(LINE).cut(Cut::Wrap(6)).text_center().w_full())))
-        .children((!t.lines.is_empty()).then_some(log))
+}
+/// As many of the last lines of a log as fit, the newest of them bright.
+fn lines(l: &Tone, v: &[String], high: f32) -> El {
+    let n = ((high - LOG.2 * 2.0) / LOG.1 + 0.01) as usize;
+    let old = crate::look::a(l.ink, f32::from(l.ink[3]) / 255.0 * 0.6);
+    let last = v.len() - 1;
+    col().w_full().h(high).px(12.0).pt(LOG.2).radius(10.0).fill(l.fill).children(v.iter().enumerate().skip(v.len().saturating_sub(n)).map(|(i, x)| text(&**x, 12.0, if i == last { l.ink } else { old }).mono().line(LOG.1).cut(Cut::End).w_full()))
 }
 /// There's a button for it, which there never is while something is being removed.
 fn can_stop(t: &Task) -> bool { t.is_on() && t.free && (t.what != What::Remove || !t.has_begun()) }
@@ -203,6 +216,7 @@ pub mod tests {
     use super::super::state::Job;
     use super::super::stock::View;
     use super::super::tasks::Looked;
+    use crate::install::{Doing, MANY};
 
     /// All that can be pressed at the right, and whether there's a log.
     pub fn there(s: &Manager) -> (Vec<String>, bool) {
@@ -211,6 +225,39 @@ pub mod tests {
         let mut v = vec![];
         all(&e, &mut v);
         (v.iter().filter(|e| e.action.is_some() && !matches!(e.action, Some(Act::Nothing))).map(|e| e.label.clone()).collect(), v.iter().any(|e| e.text.as_ref().is_some_and(|t| t.mono)))
+    }
+    #[test]
+    fn the_log_takes_the_room_there_is() {
+        let mut s = manager(View::List);
+        let i = s.stock.find(false, "alpha").unwrap();
+        s.pick(i, i);
+        s.start(Job::Remove(vec![i]));
+        let mut p = Painter::new("sans-serif");
+        // Where the log is, how many lines of it are there and which is the first, how bright the last two are, and where the buttons end.
+        let mut look = |s: &Manager, h: f32| {
+            let mut e = page(s, &mut p, 1.0, &s.tone, [0.0, 0.0, 300.0, h]).unwrap();
+            e.layout(&mut p, 1.0, [0.0, 0.0, 300.0, h]);
+            let is_log = |e: &&El| e.kids.first().is_some_and(|k| k.text.as_ref().is_some_and(|t| t.mono));
+            let log = e.kids.iter().find(is_log).unwrap();
+            let end = e.kids.last().unwrap().rect;
+            (log.rect, log.kids.len(), log.kids[0].rect[1] - log.rect[1], log.kids.last().unwrap().rect, end[1] + end[3])
+        };
+        s.tasks[0].lines = vec!["a".into()];
+        // It can be stopped still, so there's a button below it.
+        let (log, n, top, _, end) = look(&s, 600.0);
+        assert!(n == 1 && (end - 584.0).abs() < 0.1 && (log[1] + log[3] - (584.0 - ENDS - GAP)).abs() < 0.1 && (top - LOG.2).abs() < 0.1, "{log:?} {top} {end}");
+        s.tasks[0].lines = (0..MANY).map(|i| i.to_string()).collect();
+        let (full, n, first, last, _) = look(&s, 600.0);
+        assert!(full == log && first == top && n > 10 && last[1] + last[3] <= log[1] + log[3] - LOG.2 + 0.1, "{n} {last:?}");
+        // Without room there are three, and the button's below them.
+        let (log, n, .., end) = look(&s, 150.0);
+        assert!(log[3] == LOG.0 && n == 3 && end > 150.0);
+        // Once it's begun nothing stops it.
+        (s.tasks[0].at, s.tasks[0].free) = (At::Run(Doing::Install), false);
+        let (log, ..) = look(&s, 600.0);
+        assert!((log[1] + log[3] - 584.0).abs() < 0.1);
+        // More than is kept.
+        assert_eq!(look(&s, 9000.0).1, MANY);
     }
     #[test]
     fn nobody_tries_again_what_cant_be() {
