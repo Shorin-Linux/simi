@@ -7,7 +7,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::time::Duration;
 
-use crate::pictures::{Lib, P, call};
+use qingqi::pictures::{Lib, P, call};
 
 /// How a block is packed.
 pub struct Packing { how: u16, lib: Lib }

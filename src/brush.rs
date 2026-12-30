@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use bowu_ui::paint::Pixels;
+use qingqi::paint::Pixels;
 
 /// A CSS `cubic-bezier`, from 0 to 1.
 pub fn ease([x1, y1, x2, y2]: [f32; 4], t: f32) -> f32 {

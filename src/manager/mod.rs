@@ -47,7 +47,7 @@ pub fn run() {
     unsafe { libc::mallopt(libc::M_ARENA_MAX, HEAPS); }
     let began = std::time::Instant::now();
     // There's no window to wake yet when the list comes.
-    let waker: Arc<Mutex<Option<bowu_ui::window::Waker>>> = Arc::default();
+    let waker: Arc<Mutex<Option<qingqi::window::Waker>>> = Arc::default();
     let w = waker.clone();
     let wake = move || if let Ok(w) = w.lock() && let Some(w) = &*w { w.wake(); };
     let s = state::start(wake.clone());
@@ -57,14 +57,14 @@ pub fn run() {
     let pics = (crate::drawing("--icon", done.clone()), crate::drawing("--pictures", done));
     pics.0.prepare();
     // The very first window has to be right too.
-    if !bowu_core::theme::is_known() { bowu_core::theme::refresh_interface(); }
-    let theme = bowu_core::theme::load();
-    bowu_ui::design::set_motion(bowu_core::theme::motion());
-    bowu_ui::design::set(bowu_ui::design::Design { close: 0.12, close_to: 0.95, close_all: true, ..Default::default() });
+    if !qingqi::theme::is_known() { qingqi::theme::refresh_interface(); }
+    let theme = qingqi::theme::load();
+    qingqi::design::set_motion(qingqi::theme::motion());
+    qingqi::design::set(qingqi::design::Design { close: 0.12, close_to: 0.95, close_all: true, ..Default::default() });
     let family = theme.font.clone();
     let whole = |v: (f32, f32)| (v.0 as i32, v.1 as i32);
     let lanes = s.lanes.clone();
-    let r = bowu_ui::window::run("simi-manager", "软件管理", None, whole(view::SIZE), whole(view::LEAST), &family, |w| {
+    let r = qingqi::window::run("simi-manager", "软件管理", None, whole(view::SIZE), whole(view::LEAST), &family, |w| {
         *waker.lock().unwrap() = Some(w.waker());
         // What was sent before there was one.
         w.waker().wake();

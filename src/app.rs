@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use bowu_core::icons::Icons;
-use bowu_core::theme::{self, Theme};
-use bowu_core::watch::Watcher;
-use bowu_ui::keys::Key;
-use bowu_ui::paint::{Apart, Kind, Painter, Pixels, Quad};
-use bowu_ui::window::{Button, Cursor, Event, Program, Waker, Window};
+use qingqi::icons::Icons;
+use qingqi::theme::{self, Theme};
+use qingqi::watch::Watcher;
+use qingqi::keys::Key;
+use qingqi::paint::{Apart, Kind, Painter, Pixels, Quad};
+use qingqi::window::{Button, Cursor, Event, Program, Waker, Window};
 
 use crate::brush::{Ring, Strip, ease, slope};
 use crate::find::{self, Answer, Case, Offer};
@@ -24,7 +24,7 @@ use crate::home::{self, Kept, No};
 use crate::install::{self, Doing, Job, News, Shown, Stop, Why};
 use crate::look::{Look, look};
 use crate::pacman::{self, Local, Plan, Trouble};
-use crate::pictures::{Got, Pictures, Want};
+use qingqi::pictures::{Got, Pictures, Want};
 use crate::read::{self, Said};
 use crate::stage::{self, Now, Stage};
 use crate::turn::{Press, Turn, mix, press, spots};
@@ -160,7 +160,7 @@ impl App {
             Msg::Picture(g) => if let Some(k) = self.asked.borrow().get(g.id as usize).cloned() { self.came += 1; if g.data.is_empty() { self.bad.insert(k.0.clone()); } self.shown.borrow_mut().insert(k, (!g.data.is_empty()).then(|| Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), /* It moves, and changes its size. */ apart: (self.stage.is_some() && !g.mask).then_some(Apart { row: g.w, solid: false }) }))); },
             Msg::Interface => {
                 let t = theme::load();
-                bowu_ui::design::set_motion(theme::motion());
+                qingqi::design::set_motion(theme::motion());
                 if t == self.theme { return; }
                 if t.icon_theme != self.theme.icon_theme { self.icons = Icons::new(&t.icon_theme); self.shown.borrow_mut().clear(); }
                 (self.theme, self.measured) = (t, None);
@@ -480,10 +480,10 @@ pub fn follow_theme(tell: impl Fn() + Send + Clone + 'static) {
         let (asks, tell) = (asks.clone(), tell.clone());
         std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(250)); asks.store(false, Relaxed); if theme::refresh_interface() { tell(); } });
     });
-    for d in ["gtk-3.0", "dconf"] { on.add(&bowu_core::config_dir().join(d)); }
+    for d in ["gtk-3.0", "dconf"] { on.add(&qingqi::config_dir().join(d)); }
 }
 
-pub fn launch(entry: &std::path::Path) { bowu_core::apps::spawn(std::process::Command::new("gio").arg("launch").arg(entry)).ok(); }
+pub fn launch(entry: &std::path::Path) { qingqi::apps::spawn(std::process::Command::new("gio").arg("launch").arg(entry)).ok(); }
 /// The menu entry of an installed package that's most likely the program itself.
 fn entry(name: &str, version: &str, title: &str) -> Option<(PathBuf, crate::formats::Entry)> {
     let lang = crate::formats::lang();
@@ -527,9 +527,9 @@ fn signed(s: &str) -> Sign {
 /// Gives a file that isn't a package to the program that would have had it.
 fn pass_on(path: &std::path::Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().replace(".pkg.tar", ".tar");
-    let apps = bowu_core::apps::installed();
-    let mime = bowu_core::mime::of_name(&name);
-    bowu_core::apps::for_mime(&apps, mime).into_iter().find(|a| a.id != "simi.desktop" && a.id != "simi-link.desktop").is_some_and(|a| starts(&a.file, path))
+    let apps = qingqi::apps::installed();
+    let mime = qingqi::mime::of_name(&name);
+    qingqi::apps::for_mime(&apps, mime).into_iter().find(|a| a.id != "simi.desktop" && a.id != "simi-link.desktop").is_some_and(|a| starts(&a.file, path))
 }
 /// Whether that program could be started with it. That's known only once `gio` has tried.
 fn starts(entry: &std::path::Path, path: &std::path::Path) -> bool {
@@ -633,7 +633,7 @@ impl Program for App {
     }
     fn draw(&mut self, p: &mut Painter, w: &mut Window, size: (f32, f32), k: f32) {
         self.scale.set(k);
-        if self.family != self.theme.font { if !self.family.is_empty() { p.fonts = bowu_ui::font::Fonts::new(&self.theme.font); p.forget(); } self.family = self.theme.font.clone(); }
+        if self.family != self.theme.font { if !self.family.is_empty() { p.fonts = qingqi::font::Fonts::new(&self.theme.font); p.forget(); } self.family = self.theme.font.clone(); }
         self.fit(p, w);
         if self.stage.is_some() { self.stage_step(); }
         let l = look(&self.theme);

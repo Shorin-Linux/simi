@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use bowu_core::theme::{self, Theme};
-use bowu_ui::edit::TextEdit;
-use bowu_ui::window::{Side, Waker, Window};
+use qingqi::theme::{self, Theme};
+use qingqi::edit::TextEdit;
+use qingqi::window::{Side, Waker, Window};
 
 use super::fetch;
 use super::file::{self, File};
@@ -24,7 +24,7 @@ use super::tasks::{Leaving, Looked, Many, Over, Task};
 use super::tone::{Tone, tone};
 use super::work::{self, Ask, News};
 use super::{seek, shelf};
-use crate::pictures::{Got, Pictures};
+use qingqi::pictures::{Got, Pictures};
 use crate::web::Miss;
 
 /// How often Flathub is asked what's popular, at most.
@@ -109,7 +109,7 @@ impl Manager {
             } } }
             Msg::Interface => {
                 let t = theme::load();
-                bowu_ui::design::set_motion(theme::motion());
+                qingqi::design::set_motion(theme::motion());
                 if t == self.theme { return; }
                 if t.icon_theme != self.theme.icon_theme { self.pics.turn(&t.icon_theme); }
                 (self.tone, self.theme) = (tone(&t), t);
@@ -371,7 +371,7 @@ impl Manager {
 pub fn source(repo: &str) -> &str { if OFFICIAL.contains(&repo) { "官方仓库" } else { repo } }
 /// A size in KiB as it's shown.
 pub fn size(k: u32) -> String { let v = f64::from(k); if k < 1 << 10 { format!("{k} KiB") } else if v < 1024.0 * 1024.0 { format!("{:.1} MiB", v / 1024.0) } else { format!("{:.1} GiB", v / 1024.0 / 1024.0) } }
-fn day(t: i64) -> String { let s = bowu_core::local(std::time::UNIX_EPOCH + Duration::from_secs(t.max(0) as u64), " ", false); s.split(' ').next().unwrap_or_default().into() }
+fn day(t: i64) -> String { let s = qingqi::local(std::time::UNIX_EPOCH + Duration::from_secs(t.max(0) as u64), " ", false); s.split(' ').next().unwrap_or_default().into() }
 
 /// What's needed before there's a window: the settings, the list of last time on its way, and somebody to draw icons.
 pub struct Start { pub prefs: Prefs, pub to: mpsc::Sender<Msg>, pub from: mpsc::Receiver<Msg>, pub work: mpsc::Sender<Ask>, pub lanes: Arc<Lanes>, pub cache: PathBuf }

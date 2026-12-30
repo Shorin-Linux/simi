@@ -4,16 +4,16 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use bowu_ui::edit::{Did, TextEdit};
-use bowu_ui::fade::Fade;
-use bowu_ui::font::Fonts;
-use bowu_ui::hint::{About, Hint};
-use bowu_ui::keys::Key;
-use bowu_ui::font::Style;
-use bowu_ui::paint::{Painter, Pixels};
-use bowu_ui::scroll::Scroll;
-use bowu_ui::way::Way;
-use bowu_ui::window::{AROUND, Button, Cursor, Event, Popup, Program, Side, Window};
+use qingqi::edit::{Did, TextEdit};
+use qingqi::fade::Fade;
+use qingqi::font::Fonts;
+use qingqi::hint::{About, Hint};
+use qingqi::keys::Key;
+use qingqi::font::Style;
+use qingqi::paint::{Painter, Pixels};
+use qingqi::scroll::Scroll;
+use qingqi::way::Way;
+use qingqi::window::{AROUND, Button, Cursor, Event, Popup, Program, Side, Window};
 
 use super::menu::{self, Cmd};
 use super::pics::Pics;
@@ -60,7 +60,7 @@ const RINGS: usize = 48;
 const STEP: f32 = 720.0;
 impl Ui {
     pub fn new(p: &Prefs, began: Instant) -> Self {
-        Ui { hot: String::new(), held: Held::None, mouse: None, tree: bowu_ui::el::el(), menus: vec![], keyed: None, list: Scroll::default(), side: Scroll::default(), chips: Scroll::default(), tabs: Scroll::default(), tasks: Scroll::default(), file: Scroll::default(), names: Scroll::default(), hint: Hint::default(), nav: Way::new(p.side as u8 as f32, SLIDE), find: Way::new(0.0, FIND), fades: Default::default(), tried: false, reveal: false,
+        Ui { hot: String::new(), held: Held::None, mouse: None, tree: qingqi::el::el(), menus: vec![], keyed: None, list: Scroll::default(), side: Scroll::default(), chips: Scroll::default(), tabs: Scroll::default(), tasks: Scroll::default(), file: Scroll::default(), names: Scroll::default(), hint: Hint::default(), nav: Way::new(p.side as u8 as f32, SLIDE), find: Way::new(0.0, FIND), fades: Default::default(), tried: false, reveal: false,
             laid: vec![], of: (0, 0, (0.0, 0.0), View::Cards, Tab::Get(0), false), slides: (HashMap::new(), Way::new(0.0, SLIDE)), room: Room::default(), ground: None, spin: (Instant::now(), Default::default(), Default::default()), family: String::new(), began, came: None, rings: Default::default(), secs: 0 }
     }
     pub fn is_hot(&self, key: &str) -> bool { self.hot == key }
@@ -76,7 +76,7 @@ impl Ui {
         let px = (14.0 * p.scale.get()).round() as u32;
         if v.first().is_none_or(|o| o.w != px) {
             let arc = |from: f32, part: f32| (0..=24).map(|i| { let (y, x) = ((from + part * i as f32 / 24.0) * std::f32::consts::TAU).sin_cos(); [7.0 + 6.0 * x, 7.0 + 6.0 * y] }).collect::<Vec<_>>();
-            *v = std::iter::once((0.0, 1.0)).chain((0..STEPS).map(|n| (n as f32 / STEPS as f32, 0.25))).map(|(a, b)| Rc::new(bowu_ui::widgets::symbol(p.id(), px, 14.0, &[(&arc(a, b), 2.0)]))).collect();
+            *v = std::iter::once((0.0, 1.0)).chain((0..STEPS).map(|n| (n as f32 / STEPS as f32, 0.25))).map(|(a, b)| Rc::new(qingqi::widgets::symbol(p.id(), px, 14.0, &[(&arc(a, b), 2.0)]))).collect();
         }
         let n = (self.spin.0.elapsed().as_millis() * u128::from(STEPS) / TURN.as_millis()) as usize % STEPS as usize;
         (v[0].clone(), v[n + 1].clone())
@@ -466,7 +466,7 @@ impl Program for Manager {
             Event::Data(_, Some(d)) => { if !self.pasted(&String::from_utf8_lossy(&d)) { return; } self.wrote(); }
             Event::DragOver(..) => { if self.dropping { return; } self.menu = None; self.dropping = true; }
             Event::DragLeave => self.dropping = false,
-            Event::Dropped { uris, .. } => { self.dropping = false; if let Some(p) = uris.lines().find_map(|l| bowu_core::from_uri(l.trim())) { self.dropped(p); } }
+            Event::Dropped { uris, .. } => { self.dropping = false; if let Some(p) = uris.lines().find_map(|l| qingqi::from_uri(l.trim())) { self.dropped(p); } }
             Event::Dismissed(id) => if let Some(m) = &mut self.menu { if id == view::menu_id(m, true) { self.menu = None; } else if m.sub.is_some() { m.sub = None; } self.ui.light(None); self.ui.hint.over(None); },
             Event::Close => return w.close(),
             Event::Up { .. } | Event::Mods(_) | Event::Released | Event::Focus(_) | Event::Data(..) | Event::DragEnd => return,
@@ -606,14 +606,14 @@ impl Program for Manager {
     }
     fn draw_popup(&mut self, id: u64, p: &mut Painter, _: &mut Window, place: [f32; 4], k: f32) {
         let whole = self.pics.scale.replace(k);
-        let mut e = self.menu.as_ref().map_or_else(bowu_ui::el::el, |m| view::menu(self, m, id == view::menu_id(m, true)));
+        let mut e = self.menu.as_ref().map_or_else(qingqi::el::el, |m| view::menu(self, m, id == view::menu_id(m, true)));
         e.layout(p, k, [AROUND, AROUND, place[2], place[3]]);
         e.paint(p, k, &self.ui.hot, false);
         match self.ui.menus.iter_mut().find(|n| n.0 == id) { Some(n) => (n.1, n.2) = (place, e), None => self.ui.menus.push((id, place, e)) }
         self.pics.scale.set(whole);
     }
 
-    fn idle(&mut self) { self.pics.trim(0); self.stock.rest(); bowu_core::memory::release(); }
+    fn idle(&mut self) { self.pics.trim(0); self.stock.rest(); qingqi::memory::release(); }
 }
 
 #[cfg(test)]
@@ -627,7 +627,7 @@ pub mod tests {
 
     pub fn manager(v: View) -> Manager {
         let prefs = Prefs { view: v, ..Default::default() };
-        let mut s = Manager::new(crate::view::tests::theme(11.0), prefs, (crate::drawing("--icon", |_| {}), crate::drawing("--pictures", |_| {})), bowu_ui::window::Waker::idle(), mpsc::channel(), (None, None), "/not/there".into(), Instant::now());
+        let mut s = Manager::new(crate::view::tests::theme(11.0), prefs, (crate::drawing("--icon", |_| {}), crate::drawing("--pictures", |_| {})), qingqi::window::Waker::idle(), mpsc::channel(), (None, None), "/not/there".into(), Instant::now());
         s.take(Msg::News(News::Stock(Box::new(stock()), true)));
         s.settle();
         s
@@ -817,7 +817,7 @@ pub mod tests {
     fn what_was_said_about_a_menu_goes_with_it() {
         let mut s = manager(View::Cards);
         let about = || Some(About { key: "entry-true-1".into(), text: "about it".into(), at: [0.0; 4], within: Some([0.0; 4]) });
-        s.ui.menus.push((1, [0.0; 4], bowu_ui::el::el()));
+        s.ui.menus.push((1, [0.0; 4], qingqi::el::el()));
         s.ui.hint.over(about());
         assert!(s.ui.hint.due(s.ui.hint.next().unwrap()));
         s.ui.tidy(true);

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime};
 
-use bowu_core::ops::Progress;
+use qingqi::process::Progress;
 
 use super::jobs::{self, News, Work};
 use super::file::File;
@@ -594,7 +594,7 @@ pub fn may_go(p: &pacman::Plan, names: &[&str], l: &[pacman::Local]) -> Result<V
 }
 
 fn found(n: &Name, no: &AtomicBool) -> Found {
-    let home = bowu_core::home();
+    let home = qingqi::home();
     if n.0 { return Found { plan: Ok(vec![]), left: left::of_flat(&home, &n.1, no).into_iter().map(|l| (l, true)).collect() }; }
     let plan = pacman::removal(std::slice::from_ref(&n.1)).map_err(jobs::stays);
     let left = match &plan {

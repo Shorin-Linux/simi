@@ -10,8 +10,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bowu_core::ops::Progress;
-use bowu_core::process;
+use qingqi::process::Progress;
+use qingqi::process;
 
 use super::fetch::{AUR, VAUR};
 use super::gather::{self, Aur};
@@ -252,7 +252,7 @@ fn find(d: &str, w: &Wish, own: bool) -> Result<Found, Why> {
     }
     Err(miss.filter(|m| *m == Miss::Down).map_or_else(|| Why::Pacman(Trouble::Needs(crate::formats::clean(d))), missed))
 }
-fn escape(n: &str) -> String { bowu_core::escape(n.as_bytes()).replace('+', "%2B") }
+fn escape(n: &str) -> String { qingqi::escape(n.as_bytes()).replace('+', "%2B") }
 /// The names of those that provide it, the one with the most votes first.
 fn providers(b: &[u8], d: &str) -> Vec<String> {
     let Some(j) = Json::read(&String::from_utf8_lossy(b)) else { return vec![] };

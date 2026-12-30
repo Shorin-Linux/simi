@@ -1,11 +1,11 @@
 //! How it looks. The numbers are the design's, in points.
 
-use bowu_ui::edit::TextEdit;
-use bowu_ui::el::{self, Color, Cut, col, el, field, picture, row, text};
-use bowu_ui::font::Style;
-use bowu_ui::paint::Painter;
-use bowu_ui::widgets;
-use bowu_ui::window::AROUND;
+use qingqi::edit::TextEdit;
+use qingqi::el::{self, Color, Cut, col, el, field, picture, row, text};
+use qingqi::font::Style;
+use qingqi::paint::Painter;
+use qingqi::widgets;
+use qingqi::window::AROUND;
 
 use super::file::Page;
 use super::front::CATS;
@@ -501,8 +501,8 @@ pub fn measure(m: &Menu, p: &mut Painter, k: f32) -> [f32; 2] {
     let sub = m.items.iter().find_map(|i| if let Item::Sub { items, .. } = i { Some(items) } else { None });
     [of(&m.items, m.least), sub.map_or(0.0, |v| of(v, 150.0))]
 }
-pub fn popups(m: &Menu, first: Option<&El>) -> Vec<bowu_ui::window::Popup> {
-    use bowu_ui::window::{Popup, Side};
+pub fn popups(m: &Menu, first: Option<&El>) -> Vec<qingqi::window::Popup> {
+    use qingqi::window::{Popup, Side};
     let Some(w) = m.wide else { return vec![] };
     let mut v = vec![Popup { id: menu_id(m, true), at: m.at, side: m.side, size: (w[0], height(&m.items)) }];
     // Its first entry is level with the one it opens from. What's between them is a part of it, on whichever side it opens.

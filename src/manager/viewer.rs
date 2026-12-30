@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bowu_ui::el::{Cut, col, el, row, text};
+use qingqi::el::{Cut, col, el, row, text};
 
 use super::recipe::{File, Recipe};
 use super::state::{Act, Manager, Strip};
@@ -58,7 +58,7 @@ pub fn sheets(v: &[Arc<Recipe>]) -> Vec<Sheet> {
 /// The scripts among what only showed once it was built.
 pub fn scripts(v: &[Odd]) -> Vec<Sheet> { v.iter().filter_map(|o| if let Odd::Script(n, b) = o { Some(Sheet { name: format!("{n}/.INSTALL"), lines: lines(&File { path: String::new(), bytes: b.clone(), runs: false }) }) } else { None }).collect() }
 fn lines(f: &File) -> Vec<String> {
-    let Some(s) = f.text() else { return vec![format!("二进制文件，{}", bowu_core::human_size(f.bytes.len() as u64))] };
+    let Some(s) = f.text() else { return vec![format!("二进制文件，{}", qingqi::human_size(f.bytes.len() as u64))] };
     let mut v: Vec<String> = s.split('\n').take(MOST).map(seen).collect();
     if v.len() == MOST { v.push("…".into()); } else if v.len() > 1 && v.last().is_some_and(String::is_empty) { v.pop(); }
     v

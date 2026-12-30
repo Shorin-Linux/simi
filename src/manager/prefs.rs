@@ -38,7 +38,7 @@ pub struct Prefs { pub view: View, /** Whether there's a sidebar, and how wide. 
 impl Default for Prefs { fn default() -> Self { Prefs { view: View::Cards, side: true, wide: SIDE, get: (Sort::Common, false), has: (Sort::Name, false), aur: Aur::Vaur, ai: None, place: String::new(), model: String::new(), models: vec![], age: Duration::from_secs(u64::from(AGE) * 3600), projects: true, was: String::new() } } }
 
 impl Prefs {
-    fn file() -> std::path::PathBuf { bowu_core::config_dir().join("simi/config") }
+    fn file() -> std::path::PathBuf { qingqi::config_dir().join("simi/config") }
     pub fn load() -> Self { let mut p = Self::read(&std::fs::read_to_string(Self::file()).unwrap_or_default()); p.was = p.text(); p }
     fn read(s: &str) -> Self {
         let mut p = Prefs::default();

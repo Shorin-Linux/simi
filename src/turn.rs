@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use bowu_ui::paint::{Kind, Quad};
+use qingqi::paint::{Kind, Quad};
 
 use crate::app::{Act, OWN};
 use crate::brush::ease;
@@ -81,7 +81,7 @@ pub fn mix(old: &[Quad], new: &[Quad], t: f32, [gone, late, come]: [f32; 3]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bowu_ui::el::{col, el};
+    use qingqi::el::{col, el};
 
     fn q(x: f32, a: u8) -> Quad { Quad { rect: [x, 0.0, 9.0, 9.0], clip: [0.0; 4], uv: [0.0; 4], color: [1, 2, 3, a], radius: 0.0, line: 0.0, kind: Kind::Mask, apart: 0 } }
     #[test]

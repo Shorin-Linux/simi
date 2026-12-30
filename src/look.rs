@@ -1,7 +1,7 @@
 //! The window's colours: the theme's, or our own where it has none.
 
-use bowu_core::theme::{Rgba, Theme};
-use bowu_ui::el::Color;
+use qingqi::theme::{Rgba, Theme};
+use qingqi::el::Color;
 
 pub struct Look {
     /** The background at the top. */ pub a: Color, /** And at the bottom. */ pub b: Color, pub ink: Color, pub dim: Color, /** What something stands on. */ pub card: Color, pub warn: Color,

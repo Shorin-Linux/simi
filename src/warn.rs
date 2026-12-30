@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use bowu_ui::paint::Pixels;
+use qingqi::paint::Pixels;
 
 const ORANGE: [f32; 3] = [242.0, 163.0, 27.0];
 

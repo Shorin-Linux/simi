@@ -105,7 +105,7 @@ struct Said { out: String, err: String, fine: bool }
 /// It ends with the window.
 fn ask(a: &[&str]) -> Said {
     let mut c = Command::new(program("flatpak"));
-    bowu_core::process::die_with_us(speak(c.args(a).stdout(Stdio::piped()).stderr(Stdio::piped())));
+    qingqi::process::die_with_us(speak(c.args(a).stdout(Stdio::piped()).stderr(Stdio::piped())));
     let Ok(mut c) = c.spawn() else { return Said { out: String::new(), err: String::new(), fine: false } };
     let (to, from) = mpsc::channel();
     let all = |r: Option<Box<dyn Read + Send>>| { let to = to.clone(); std::thread::spawn(move || { let mut b = vec![]; if let Some(mut r) = r { r.read_to_end(&mut b).ok(); } to.send(()).ok(); String::from_utf8_lossy(&b).into_owned() }) };
@@ -158,7 +158,7 @@ fn setting<'a>(s: &'a str, name: &str, key: &str) -> Option<&'a str> {
 fn places() -> [(bool, PathBuf); 2] {
     if let Some(d) = stand() { return [(false, d.join("system")), (true, d.join("user"))]; }
     let of = |v: &str| std::env::var_os(v).map(PathBuf::from).filter(|p| p.is_absolute());
-    [(false, of("FLATPAK_SYSTEM_DIR").unwrap_or_else(|| "/var/lib/flatpak".into())), (true, of("FLATPAK_USER_DIR").unwrap_or_else(|| of("XDG_DATA_HOME").unwrap_or_else(|| bowu_core::home().join(".local/share")).join("flatpak")))]
+    [(false, of("FLATPAK_SYSTEM_DIR").unwrap_or_else(|| "/var/lib/flatpak".into())), (true, of("FLATPAK_USER_DIR").unwrap_or_else(|| of("XDG_DATA_HOME").unwrap_or_else(|| qingqi::home().join(".local/share")).join("flatpak")))]
 }
 fn place(id: &str) -> Option<(bool, PathBuf)> { places().into_iter().find(|p| is_id(id) && p.1.join("app").join(id).join("current/active").exists()) }
 /// The version, if it's installed.
@@ -392,7 +392,7 @@ fn carry(args: &[&str], user: bool, may: &str, known: &[Part], answer: fn(&str) 
     let mut c = {
         let mut c = waiting();
         c.args(args);
-        bowu_core::process::die_with_us(speak(&mut c).stdin(its.try_clone().map_err(|_| Some(Why::Flat))?).stdout(its).stderr(Stdio::piped()));
+        qingqi::process::die_with_us(speak(&mut c).stdin(its.try_clone().map_err(|_| Some(Why::Flat))?).stdout(its).stderr(Stdio::piped()));
         c.spawn().map_err(|_| Some(Why::Flat))?
     };
     if !user && let Err(w) = allow(may, c.id(), stop, log) { c.kill().ok(); c.wait().ok(); return Err(w); }
@@ -552,7 +552,7 @@ pub fn remove(id: &str, user: bool, stop: &Stop, log: &(dyn Fn(&str, bool) + Syn
     // Somebody else was quicker.
     if all.is_empty() || !is_id(id) { return Ok(()); }
     let mut c = waiting();
-    bowu_core::process::die_with_us(speak(c.args(["uninstall", side(user), "-y", "--noninteractive"]).args(&all)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()));
+    qingqi::process::die_with_us(speak(c.args(["uninstall", side(user), "-y", "--noninteractive"]).args(&all)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()));
     let mut c = c.spawn().map_err(|_| Some(Why::Flat))?;
     if !user && let Err(w) = allow("app-uninstall", c.id(), stop, log) { c.kill().ok(); c.wait().ok(); return Err(w); }
     if stop.is_on() { c.kill().ok(); c.wait().ok(); return Err(None); }
@@ -568,7 +568,7 @@ pub fn remove(id: &str, user: bool, stop: &Stop, log: &(dyn Fn(&str, bool) + Syn
 /// Asks for the password, if it takes one to do that for all users. Flatpak itself never does if it's not to ask anything else either.
 fn allow(what: &str, id: u32, stop: &Stop, log: &dyn Fn(&str, bool)) -> Result<(), Option<Why>> {
     let mut c = Command::new(program("pkcheck"));
-    bowu_core::process::die_with_us(speak(&mut c).args(["-u", "--action-id", &format!("org.freedesktop.Flatpak.{what}"), "--process", &id.to_string()]).stdout(Stdio::null()).stderr(Stdio::piped()));
+    qingqi::process::die_with_us(speak(&mut c).args(["-u", "--action-id", &format!("org.freedesktop.Flatpak.{what}"), "--process", &id.to_string()]).stdout(Stdio::null()).stderr(Stdio::piped()));
     let mut c = c.spawn().map_err(|_| Some(Why::Flat))?;
     let e = stop.asks(&mut c);
     let s = c.wait().map_err(|_| Some(Why::Flat))?;

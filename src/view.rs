@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use bowu_core::human_size;
-use bowu_ui::el::{Color, Cut, col, el, picture, row, text};
-use bowu_ui::paint::Painter;
+use qingqi::human_size;
+use qingqi::el::{Color, Cut, col, el, picture, row, text};
+use qingqi::paint::Painter;
 
 use crate::app::{Act, App, Page, Sign};
 use crate::brush::Strip;
@@ -13,7 +13,7 @@ use crate::look::{Look, a};
 use crate::pacman::Trouble;
 use crate::warn;
 
-pub type El = bowu_ui::el::El<Act>;
+pub type El = qingqi::el::El<Act>;
 
 /// The mock-up's size, and what's where in it.
 pub const SIZE: (f32, f32) = (500.0, 340.0);
@@ -170,7 +170,7 @@ pub fn at_work(d: Option<&Doing>, since: Duration) -> String {
 
 /// Shows all of the log, or its folder if nothing opens texts.
 pub fn log() { show_log(crate::install::log_file()); }
-pub fn show_log(l: std::path::PathBuf) { std::thread::spawn(move || { if !std::process::Command::new("gio").arg("open").arg(&l).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) && let Some(d) = l.parent() { bowu_core::apps::open(&[d.to_owned()]).ok(); } }); }
+pub fn show_log(l: std::path::PathBuf) { std::thread::spawn(move || { if !std::process::Command::new("gio").arg("open").arg(&l).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) && let Some(d) = l.parent() { qingqi::apps::open(&[d.to_owned()]).ok(); } }); }
 
 /// What a page has in its middle, if that's all there is.
 pub struct Plain { pub face: Face, pub title: String, pub note: String, /** One of them is a file's name. */ pub file: bool }
@@ -318,7 +318,7 @@ pub mod tests {
     use super::*;
     use crate::find::Offer;
     use crate::formats::{Facts, Kind};
-    use bowu_core::theme::Theme;
+    use qingqi::theme::Theme;
     use std::sync::{Arc, Mutex, mpsc};
 
     pub fn theme(font: f32) -> Theme {
@@ -326,7 +326,7 @@ pub mod tests {
         Theme { airy: true, chrome: v, view: v, text: v, accent: v, accent_text: v, menu: v, border: v, selected: v, icon_theme: "none".into(), font: "Noto Sans CJK SC".into(), font_size: font }
     }
     pub fn opened(font: f32, path: &str, link: Option<Option<crate::flat::Ref>>) -> App {
-        App::new(theme(font), (crate::drawing("--pictures", |_| {}), crate::drawing("--icon", |_| {})), bowu_ui::window::Waker::idle(), path.into(), { let (a, b) = mpsc::channel(); (b, a) }, (None, link), Arc::default(), std::time::Instant::now())
+        App::new(theme(font), (crate::drawing("--pictures", |_| {}), crate::drawing("--icon", |_| {})), qingqi::window::Waker::idle(), path.into(), { let (a, b) = mpsc::channel(); (b, a) }, (None, link), Arc::default(), std::time::Instant::now())
     }
     pub fn app(font: f32) -> App {
         let mut s = opened(font, &format!("/x/{}.rpm", "a-very-long-name-".repeat(9)), None);
@@ -353,7 +353,7 @@ pub mod tests {
         for font in [10.0, 14.667, 22.0, 30.0] {
             let mut s = app(font);
             let k = (font / 14.667f32).max(1.0);
-            let dot = std::rc::Rc::new(bowu_ui::paint::Pixels::apart(1, 1, 1, vec![9; 4]));
+            let dot = std::rc::Rc::new(qingqi::paint::Pixels::apart(1, 1, 1, vec![9; 4]));
             for (name, page, open) in pages() { for scale in [1.0, 1.5] { for log in [0, 1, 3] {
                 (s.open, s.lines) = (open, (0..log).map(|i| format!("  -> 第 {i} 行 {}", "long ".repeat(60))).collect());
                 s.page = match &page { Page::Work { doing, part, safe } => Page::Work { doing: doing.clone(), part: *part, safe: *safe }, Page::Match(o) => Page::Match(o.clone()), Page::Done { version, open, bad } => Page::Done { version: version.clone(), open: open.clone(), bad: *bad }, Page::Failed(w) => Page::Failed(w.clone()), Page::Offline(t) => Page::Offline(t.clone()), Page::Bad(t) => Page::Bad(t.clone()), Page::Reading => Page::Reading, Page::Ask => Page::Ask, Page::Search => Page::Search, Page::Nothing => Page::Nothing, Page::Left => Page::Left };

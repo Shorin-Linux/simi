@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
-use bowu_core::process;
+use qingqi::process;
 
 use super::fetch::{self, AUR};
 use super::gather::Fnv;
@@ -299,7 +299,7 @@ fn gits(old: &[Git], lists: &Path) -> Vec<Git> {
 /// The last commits of what a package is made from. One that's `new` can't be anything else until it's made again, so it's only asked what it would be.
 fn project(l: &Local, new: bool) -> Option<String> {
     let base = pacman::said(l, "BASE").filter(|b| is_name(b))?;
-    let s = web::get(&format!("{AUR}/cgit/aur.git/plain/.SRCINFO?h={}", bowu_core::escape(base.as_bytes())), INFO, SHORT.as_secs() as u32).ok()?;
+    let s = web::get(&format!("{AUR}/cgit/aur.git/plain/.SRCINFO?h={}", qingqi::escape(base.as_bytes())), INFO, SHORT.as_secs() as u32).ok()?;
     let mut v = moving(&Info::read(&String::from_utf8_lossy(&s))?, &base);
     if new { if commits(&l.version).next().is_none() { return None; } v.truncate(1); }
     states(&l.version, &v, |(url, at)| head(url, at))

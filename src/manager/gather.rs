@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use bowu_core::xml;
+use qingqi::xml;
 
 use super::front::{self, FLAT};
 use super::shelf::{self, ALONE, COMMON, Draft, Kind, NONE, OLD, Orders, PROGRAM, Rec, Source, UNSEEN, clean};
@@ -66,9 +66,9 @@ impl From {
 fn files(d: &Path) -> Vec<PathBuf> { let mut v: Vec<_> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect(); v.sort(); v }
 /// Where flatpak keeps things, for everybody and for this user.
 pub fn flatpaks() -> [PathBuf; 2] {
-    [std::env::var_os("FLATPAK_SYSTEM_DIR").map_or_else(|| "/var/lib/flatpak".into(), PathBuf::from), std::env::var_os("FLATPAK_USER_DIR").map_or_else(|| bowu_core::data_dir().join("flatpak"), PathBuf::from)]
+    [std::env::var_os("FLATPAK_SYSTEM_DIR").map_or_else(|| "/var/lib/flatpak".into(), PathBuf::from), std::env::var_os("FLATPAK_USER_DIR").map_or_else(|| qingqi::data_dir().join("flatpak"), PathBuf::from)]
 }
-pub fn cache() -> PathBuf { bowu_core::cache_dir().join("simi") }
+pub fn cache() -> PathBuf { qingqi::cache_dir().join("simi") }
 
 /// The same from one start to the next, which the standard one doesn't promise.
 pub(super) struct Fnv(u64);
@@ -539,8 +539,8 @@ unsafe extern "C" { fn strxfrm(to: *mut libc::c_char, from: *const libc::c_char,
 
 /// The helper's side: writes all of it to what it's given as its output.
 pub fn serve(aur: &str) {
-    crate::pictures::confine();
-    crate::shut::shut_in(crate::shut::Needs::Reader);
+    qingqi::pictures::confine();
+    qingqi::shut::shut_in(qingqi::shut::Needs::Reader);
     let f = From::here(Aur::of(aur));
     // Whatever changes while it's read makes it too old, and not the other way round.
     let stamp = f.stamp();

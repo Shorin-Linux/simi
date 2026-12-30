@@ -5,7 +5,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use bowu_core::bus::{Bus, Msg, Took};
+use qingqi::bus::{Bus, Msg, Took};
 
 const DESK: [&std::ffi::CStr; 3] = [c"org.freedesktop.portal.Desktop", c"/org/freedesktop/portal/desktop", c"org.freedesktop.portal.FileChooser"];
 /// What a package may be called.
@@ -19,7 +19,7 @@ struct Asked { at: String, who: String, answer: Option<Option<String>> }
 /// A process of its own asks for it: the portal wants to look at who asks, and nobody may look at this one.
 pub fn file() -> Result<Option<PathBuf>, String> {
     let mut c = Command::new("/proc/self/exe");
-    bowu_core::process::die_with_us(&mut c);
+    qingqi::process::die_with_us(&mut c);
     let o = c.arg("--choose").stdin(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
     if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).trim().into()); }
     Ok(Some(o.stdout).filter(|p| !p.is_empty()).map(|p| std::ffi::OsString::from_vec(p).into()))
@@ -35,7 +35,7 @@ fn asked() -> Result<Option<PathBuf>, String> {
     let mut bus = Bus::new(c"/", Asked { at: String::new(), who: String::new(), answer: None }, took)?;
     let r = ask(&mut bus);
     bus.close();
-    r.map(|u| u.and_then(|u| bowu_core::from_uri(&u)))
+    r.map(|u| u.and_then(|u| qingqi::from_uri(&u)))
 }
 fn took(s: &mut Asked, m: Msg) -> Took {
     // The portal has gone, and nobody will answer any more.

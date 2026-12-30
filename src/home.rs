@@ -16,19 +16,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
-use bowu_core::{data_dir, data_dirs};
+use qingqi::{data_dir, data_dirs};
 
 use crate::entry::{self, Wanted};
 use crate::image::{self, Image};
 use crate::install::{Stamp, stamp};
-use crate::pictures::{Got, Lib, Want, call};
+use qingqi::pictures::{Got, Lib, Want, call};
 
 /// The folder for the programs, in the user's own. `appimages=` in `~/.config/simi/config` names another, which is only set by hand.
 const PLACE: &str = "AppImages";
 pub fn place() -> PathBuf {
-    let s = fs::read_to_string(bowu_core::config_dir().join("simi/config")).unwrap_or_default();
-    let own = s.lines().find_map(|l| l.strip_prefix("appimages=")).map(|v| { let v = v.trim(); v.strip_prefix("~/").map_or(v.into(), |v| bowu_core::home().join(v)) });
-    own.filter(|p: &PathBuf| p.is_absolute()).unwrap_or_else(|| bowu_core::home().join(PLACE))
+    let s = fs::read_to_string(qingqi::config_dir().join("simi/config")).unwrap_or_default();
+    let own = s.lines().find_map(|l| l.strip_prefix("appimages=")).map(|v| { let v = v.trim(); v.strip_prefix("~/").map_or(v.into(), |v| qingqi::home().join(v)) });
+    own.filter(|p: &PathBuf| p.is_absolute()).unwrap_or_else(|| qingqi::home().join(PLACE))
 }
 
 /// Why it can't be done.
@@ -354,7 +354,7 @@ fn bring(n: &New, to: &Path, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<bool> {
         }
     }
     // Another disk, or it's somebody else's.
-    if bowu_core::free_space(to.parent().unwrap_or(to)).is_some_and(|f| f.0 < m.len()) { return Err(No::Space); }
+    if qingqi::free_space(to.parent().unwrap_or(to)).is_some_and(|f| f.0 < m.len()) { return Err(No::Space); }
     let mut out = File::options().write(true).create_new(true).mode(0o755).open(to)?;
     begin(to, &out.metadata()?)?;
     // Some can share what's in it.
@@ -495,14 +495,14 @@ pub fn put(n: &New, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<Kept> {
         k.stamp = marked(now).ok_or(No::Changed)?;
         // From now on there may be something else by that name.
         for r in rest.0.iter_mut().filter(|r| r.0 == new) { r.1 = Some(k.stamp.clone()); }
-        if !bowu_core::is_executable(now) { return Err(No::Still); }
+        if !qingqi::is_executable(now) { return Err(No::Still); }
 
         // The icon keeps its name, so that the user's icon theme can have its own for it.
         let own_icon = entry::get(&n.image.entry, "Icon").map(|i| { let i = i.rsplit('/').next().unwrap_or("").to_owned(); safe([".png", ".svg", ".xpm"].iter().find_map(|e| i.strip_suffix(e)).unwrap_or(&i)) }).unwrap_or_default();
         let had = old.as_ref().filter(|o| o.has_icon());
         let dull = own_icon.is_empty() || ["icon", "app", "appicon", "application", "logo", "default", "electron", "main", "program", "image"].contains(&own_icon.to_ascii_lowercase().as_str());
         let picture = n.icon.and_then(fit);
-        let known = || bowu_core::icons::Icons::new(&bowu_core::theme::load().icon_theme).find(&[&own_icon], 48.0, 48).is_some();
+        let known = || qingqi::icons::Icons::new(&qingqi::theme::load().icon_theme).find(&[&own_icon], 48.0, 48).is_some();
         let mark = match (&picture, had) {
             (Some((d, e, b)), _) => {
                 let there = had.map_or(PathBuf::new(), |o| icons().join(&o.icon));
@@ -523,7 +523,7 @@ pub fn put(n: &New, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<Kept> {
         k.menu = (0..100).map(|i| match i { 0 => format!("{stem}.desktop"), 1 => format!("{stem}-appimage.desktop"), i => format!("{stem}-appimage-{i}.desktop") }).find(free_menu).ok_or(No::Write)?;
         let shown = |e: &str| crate::formats::entry(e, &crate::formats::lang()).map_or(name.clone(), |e| e.name);
         let title = shown(&n.image.entry);
-        let twin = k.menu != format!("{stem}.desktop") || bowu_core::apps::installed().iter().any(|a| a.name == title && !(a.file.parent() == Some(&menus()) && a.file.file_name().and_then(|f| f.to_str()).is_some_and(mine)));
+        let twin = k.menu != format!("{stem}.desktop") || qingqi::apps::installed().iter().any(|a| a.name == title && !(a.file.parent() == Some(&menus()) && a.file.file_name().and_then(|f| f.to_str()).is_some_and(mine)));
         let text = entry::make(&n.image.entry, &Wanted { file: &k.file, name: &name, more: if twin { " (AppImage)" } else { "" }, icon: &mark, class: &stem });
         // What the user has changed in it stays, as long as it starts the right one.
         let edited = state == State::Edited && old.as_ref().is_some_and(|o| o.menu == k.menu && o.file == k.file);
@@ -710,13 +710,13 @@ pub mod tests {
     impl Down {
         fn at(path: PathBuf, version: &str, name: &str, icon: &str) -> Self {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let pic = bowu_core::home().join(format!("icon-{version}.svg"));
+            let pic = qingqi::home().join(format!("icon-{version}.svg"));
             fs::write(&path, text(version, name, icon)).unwrap();
             fs::write(&pic, if icon.is_empty() { "broken".into() } else { format!("<svg>{version}</svg>") }).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
             Down { file: File::open(&path).unwrap(), icon: pic, image: look(&path).unwrap(), path }
         }
-        fn new(version: &str) -> Self { Self::at(bowu_core::home().join(format!("down/Foo-{version}.AppImage")), version, "Foo", "foo") }
+        fn new(version: &str) -> Self { Self::at(qingqi::home().join(format!("down/Foo-{version}.AppImage")), version, "Foo", "foo") }
         fn put(&self) -> R<Kept> { put(&New { file: &self.file, path: &self.path, stamp: stamp(&self.file).unwrap(), image: &self.image, icon: Some(&self.icon) }, &AtomicBool::new(false), &|_| ()) }
     }
     /// Everything there, but for what other programs make.
@@ -730,7 +730,7 @@ pub mod tests {
     fn trash() -> Vec<String> { let mut v: Vec<String> = within(data_dir().join("Trash/files")).map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect(); v.sort(); v }
     /// What we have in the user's folders for desktops, and our notes.
     fn rest() -> Vec<String> { tree(&data_dir()).into_iter().filter(|f| !f.starts_with("Trash/")).collect() }
-    fn empty() { for d in [data_dir(), place(), bowu_core::home().join("down")] { fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).ok(); fs::remove_dir_all(&d).ok(); fs::create_dir_all(d).unwrap(); } }
+    fn empty() { for d in [data_dir(), place(), qingqi::home().join("down")] { fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).ok(); fs::remove_dir_all(&d).ok(); fs::create_dir_all(d).unwrap(); } }
     const NO: AtomicBool = AtomicBool::new(false);
     const WHOLE: [&str; 4] = ["applications/org.foo.Foo.desktop", "icons/hicolor/scalable/apps/foo.svg", "simi/.lock", "simi/Foo.note"];
 
@@ -775,13 +775,13 @@ pub mod tests {
         // What the user has changed in the entry stays. One that can't be drawn doesn't take the place of an icon.
         let mine = fs::read_to_string(k.menu()).unwrap().replace("Name=Foo", "Name=Mine");
         fs::write(k.menu(), &mine).unwrap();
-        let mut three = Down::at(bowu_core::home().join("down/Foo-3.0.AppImage"), "3.0", "Foo", "");
+        let mut three = Down::at(qingqi::home().join("down/Foo-3.0.AppImage"), "3.0", "Foo", "");
         three.image.stem = "foo".into();
         let k = three.put().unwrap();
         assert!(fs::read_to_string(k.menu()).unwrap() == mine && k.is_whole() && fs::read(icons().join(&k.icon)).unwrap() == b"<svg>2.0</svg>");
         // With its settings beside it, a file stays where it is.
         let mut four = Down::new("4.0");
-        fs::create_dir(bowu_core::home().join("down/Foo-4.0.AppImage.home")).unwrap();
+        fs::create_dir(qingqi::home().join("down/Foo-4.0.AppImage.home")).unwrap();
         four.image.stem = "foo".into();
         let k = four.put().unwrap();
         assert!(four.path.exists() && fs::read_to_string(k.file()).unwrap() == text("4.0", "Foo", "foo"));
@@ -840,9 +840,9 @@ pub mod tests {
         for (step, to) in [(0, ""), (1, "AppImages/mine.AppImage"), (2, "down/back.AppImage")] {
             let k = Down::new("1.0").put().unwrap();
             let d = if to.is_empty() { fs::remove_file(k.file()).unwrap(); Down::new("1.0") } else {
-                let to = bowu_core::home().join(to);
+                let to = qingqi::home().join(to);
                 fs::rename(k.file(), &to).unwrap();
-                Down { file: File::open(&to).unwrap(), image: look(&to).unwrap(), icon: bowu_core::home().join("icon-1.0.svg"), path: to }
+                Down { file: File::open(&to).unwrap(), image: look(&to).unwrap(), icon: qingqi::home().join("icon-1.0.svg"), path: to }
             };
             assert!(!k.is_whole() && of(&d.image, &d.path).is_none());
             let k = d.put().unwrap();
@@ -882,7 +882,7 @@ pub mod tests {
         let d = Down::at(place().join("Foo 2.0 x86.AppImage"), "2.0", "Foo", "foo");
         let k = d.put().unwrap();
         assert_eq!((k.file(), tree(&place()), trash(), rest()), (d.path.clone(), vec!["Foo 2.0 x86.AppImage".to_owned()], vec!["Foo.AppImage".to_owned()], WHOLE.map(str::to_owned).to_vec()));
-        assert!(bowu_core::is_executable(&d.path) && of(&d.image, &d.path) == Some(k.clone()) && old.id == k.id);
+        assert!(qingqi::is_executable(&d.path) && of(&d.image, &d.path) == Some(k.clone()) && old.id == k.id);
         // The next one isn't that version any more.
         let k = Down::new("3.0").put().unwrap();
         assert_eq!((k.file(), trash()), (place().join("Foo.AppImage"), ["Foo 2.0 x86.AppImage", "Foo.AppImage"].map(str::to_owned).to_vec()));
@@ -914,7 +914,7 @@ pub mod tests {
 
     /// Everything is as before then. That's also so with an older version there.
     fn when_it_fails() {
-        let both = || [data_dir(), place(), bowu_core::home().join("down")].iter().flat_map(|d| tree(d).into_iter().map(|p| (p.clone(), fs::read(d.join(&p)).unwrap())).collect::<Vec<_>>()).filter(|f| !f.0.ends_with(".lock")).collect::<Vec<_>>();
+        let both = || [data_dir(), place(), qingqi::home().join("down")].iter().flat_map(|d| tree(d).into_iter().map(|p| (p.clone(), fs::read(d.join(&p)).unwrap())).collect::<Vec<_>>()).filter(|f| !f.0.ends_with(".lock")).collect::<Vec<_>>();
         for old in [false, true] {
             if old { Down::new("6.0").put().unwrap(); }
             let d = Down::new("7.0");
@@ -967,7 +967,7 @@ pub mod tests {
 
     /// Wherever it ends, it's either finished or never was, and nothing's left lying about.
     fn cut_off() {
-        let down = bowu_core::home().join("down");
+        let down = qingqi::home().join("down");
         let put_ = |p: &Path, b: &[u8]| { fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(p, b).unwrap(); };
         let begin_ = |p: &Path| { fs::create_dir_all(shelf()).unwrap(); begin(p, &p.metadata().unwrap()).unwrap() };
         // The first one, one in place of another, one that was in the folder already, and one with other names for everything.
@@ -1050,7 +1050,7 @@ pub mod tests {
         assert!(theirs.iter().chain([&menus().join(".simi-Foo")]).all(|f| fs::read(f).unwrap() == b"x"));
         empty();
         // It never leads to anything else.
-        for f in ["AppImages/Foo.AppImage", "down/x"] { let f = bowu_core::home().join(f); put_(&f, b"x"); begin_(&f); tidy(); assert!(f.exists()); }
+        for f in ["AppImages/Foo.AppImage", "down/x"] { let f = qingqi::home().join(f); put_(&f, b"x"); begin_(&f); tidy(); assert!(f.exists()); }
         empty();
     }
 
@@ -1077,8 +1077,8 @@ pub mod tests {
             let is = { let mut k = was.clone(); k.version = "2.0".into(); k };
             let (hidden, old) = (place().join(".simi-Foo-1f"), place().join("Foo-1.0.AppImage"));
             let said = |v: &str| if v.starts_with(|c: char| c.is_ascii_digit()) { text(v, "Foo", "foo") } else { v.to_owned() };
-            let one = { let p = bowu_core::home().join("down/2"); fs::write(&p, said("2.0")).unwrap(); p };
-            let first = bowu_core::home().join("down/1");
+            let one = { let p = qingqi::home().join("down/2"); fs::write(&p, said("2.0")).unwrap(); p };
+            let first = qingqi::home().join("down/1");
             fs::rename(was.file(), &first).unwrap();
             for (f, v) in [(&was.file(), at), (&hidden, temp), (&old, aside)] { match v { Some("1.0") => fs::rename(&first, f).unwrap(), Some("2.0") => fs::rename(&one, f).unwrap(), Some(v) => fs::write(f, said(v)).unwrap(), None => {} } }
             let new = Kept { stamp: [&was.file(), &hidden, &one].into_iter().find(|f| fs::read_to_string(f).is_ok_and(|t| t == said("2.0"))).and_then(|f| marked(f)).unwrap(), ..is };
@@ -1161,9 +1161,9 @@ pub mod tests {
             let k = Down::new("1.0").put().unwrap();
             fs::hard_link(k.file(), home.join("down/extra")).unwrap();
             fs::remove_file(k.menu()).unwrap();
-            fs::create_dir_all(bowu_core::config_dir().join("simi")).unwrap();
+            fs::create_dir_all(qingqi::config_dir().join("simi")).unwrap();
             let to = if d == "Two" { fs::remove_file(home.join("Two")).ok(); std::os::unix::fs::symlink(place(), home.join("Two")).unwrap(); home.join("Two") } else { home.join("down/../AppImages") };
-            fs::write(bowu_core::config_dir().join("simi/config"), format!("appimages={}\n", to.display())).unwrap();
+            fs::write(qingqi::config_dir().join("simi/config"), format!("appimages={}\n", to.display())).unwrap();
             let f = place().join("Foo.AppImage");
             let d = Down { file: File::open(&f).unwrap(), image: look(&f).unwrap(), icon: home.join("icon-1.0.svg"), path: f };
             let k = d.put().unwrap();
@@ -1172,12 +1172,12 @@ pub mod tests {
             fs::hard_link(&d.path, d.path.with_file_name("x.AppImage")).unwrap();
             unname(&d.path.with_file_name("x.AppImage"), &home.join("AppImages/Foo.AppImage"));
             assert_eq!(tree(&home.join("AppImages")), ["Foo.AppImage"]);
-            fs::remove_file(bowu_core::config_dir().join("simi/config")).unwrap();
+            fs::remove_file(qingqi::config_dir().join("simi/config")).unwrap();
         }
         empty();
         // Where its user wants it.
-        fs::create_dir_all(bowu_core::config_dir().join("simi")).unwrap();
-        for (s, want) in [("appimages=~/Apps\n", home.join("Apps")), ("x=1\nappimages=/opt/a b\n", "/opt/a b".into()), ("appimages=\n", home.join("AppImages")), ("appimages=a/b\n", home.join("AppImages"))] { fs::write(bowu_core::config_dir().join("simi/config"), s).unwrap(); assert_eq!(place(), want); }
+        fs::create_dir_all(qingqi::config_dir().join("simi")).unwrap();
+        for (s, want) in [("appimages=~/Apps\n", home.join("Apps")), ("x=1\nappimages=/opt/a b\n", "/opt/a b".into()), ("appimages=\n", home.join("AppImages")), ("appimages=a/b\n", home.join("AppImages"))] { fs::write(qingqi::config_dir().join("simi/config"), s).unwrap(); assert_eq!(place(), want); }
     }
 
     #[test]

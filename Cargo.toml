@@ -15,8 +15,8 @@ path = "src/root/main.rs"
 
 [dependencies]
 bowu-core = { path = "../core" }
-bowu-ui = { path = "../ui" }
 libc = "0.2"
+qingqi.workspace = true
 
 [dev-dependencies]
 tempfile = "3.27.0"

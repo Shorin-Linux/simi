@@ -40,10 +40,10 @@ impl Sign {
         }
     }
     /// `px` pixels across. `width` is that of its lines in the area's units, or 0 for the usual one.
-    pub fn draw(self, id: u32, px: u32, width: f32) -> bowu_ui::paint::Pixels {
+    pub fn draw(self, id: u32, px: u32, width: f32) -> qingqi::paint::Pixels {
         let width = if width > 0.0 { width } else if self == Sign::More { DOTS } else { LINE };
-        let v = bowu_ui::widgets::path(self.lines());
-        bowu_ui::widgets::symbol(id, px, 24.0, &v.iter().map(|l| (&l[..], width)).collect::<Vec<_>>())
+        let v = qingqi::widgets::path(self.lines());
+        qingqi::widgets::symbol(id, px, 24.0, &v.iter().map(|l| (&l[..], width)).collect::<Vec<_>>())
     }
 }
 const LINE: f32 = 1.8;
@@ -57,7 +57,7 @@ mod tests {
     #[test]
     fn they_stay_within_their_area() {
         for s in [Sign::Cube, Sign::Flame, Sign::Has, Sign::More, Sign::Find, Sign::Ups, Sign::Grid, Sign::Rows, Sign::Close, Sign::Below, Sign::Beside, Sign::Open, Sign::Get, Sign::Info, Sign::Remove, Sign::Renew, Sign::Copy, Sign::Web, Sign::File, Sign::Set, Sign::Sort, Sign::Tick, Sign::Mark, Sign::Side].into_iter().chain(KINDS) {
-            let v = bowu_ui::widgets::path(s.lines());
+            let v = qingqi::widgets::path(s.lines());
             assert!(!v.is_empty() && v.iter().flatten().flatten().all(|c| (2.0..=22.0).contains(c)), "{s:?}: {v:?}");
             // Everything in it was understood.
             assert!(v.len() >= s.lines().matches('M').count(), "{s:?}");

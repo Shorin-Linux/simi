@@ -24,7 +24,7 @@ fn bounded(c: &mut Command, most: usize) -> &mut Command {
 pub fn get(url: &str, most: usize, seconds: u32) -> Result<Vec<u8>, Miss> {
     let mut c = curl(true);
     // It ends with the window.
-    bowu_core::process::die_with_us(&mut c);
+    qingqi::process::die_with_us(&mut c);
     let o = c.args(["-A", "simi", "--max-time", &seconds.to_string(), "--max-filesize", &most.to_string(), "-w", "%{stderr}%{http_code}", "--url", url]).stderr(Stdio::piped()).output().map_err(|_| Miss::Down)?;
     if o.status.success() && o.stdout.len() <= most { return Ok(o.stdout); }
     Err(missed(&String::from_utf8_lossy(&o.stderr)))
@@ -32,7 +32,7 @@ pub fn get(url: &str, most: usize, seconds: u32) -> Result<Vec<u8>, Miss> {
 /// Something larger, into a file. With `seen` it comes only if it's another than the one that's noted there, and otherwise nothing does. Which one it is goes into `tag`.
 pub fn list(url: &str, to: &Path, most: usize, seconds: u32, seen: Option<&Path>, tag: Option<&Path>) -> Result<(), Miss> {
     let mut c = curl(true);
-    bowu_core::process::die_with_us(&mut c);
+    qingqi::process::die_with_us(&mut c);
     if let Some(s) = seen { c.arg("--etag-compare").arg(s); }
     if let Some(t) = tag { c.arg("--etag-save").arg(t); }
     bounded(&mut c, most);
@@ -43,7 +43,7 @@ pub fn list(url: &str, to: &Path, most: usize, seconds: u32, seen: Option<&Path>
 /// Several small ones at once over one connection, each into its own file. All of them or an error.
 pub fn several(all: &[(String, std::path::PathBuf)], most: usize, seconds: u32) -> Result<(), Miss> {
     let mut c = curl(true);
-    bowu_core::process::die_with_us(&mut c);
+    qingqi::process::die_with_us(&mut c);
     c.args(["--compressed", "-A", "simi", "--parallel", "--parallel-max", "5", "--fail-early", "--max-time", &seconds.to_string(), "--max-filesize", &most.to_string(), "-w", "%{stderr}%{http_code}"]);
     for (url, to) in all { c.arg("-o").arg(to).args(["--url", url]); }
     bounded(&mut c, most);
@@ -53,7 +53,7 @@ pub fn several(all: &[(String, std::path::PathBuf)], most: usize, seconds: u32) 
 /// How large a file is, without fetching it. That's all some servers say about whether it's still the same.
 pub fn size(url: &str, seconds: u32) -> Option<u64> {
     let mut c = curl(true);
-    bowu_core::process::die_with_us(&mut c);
+    qingqi::process::die_with_us(&mut c);
     // It gives up as soon as the server has said that it's more than nothing.
     let o = c.args(["-A", "simi", "--max-time", &seconds.to_string(), "--max-filesize", "1", "-D", "-", "-o", "/dev/null", "--url", url]).stderr(Stdio::null()).output().ok()?;
     long(&String::from_utf8_lossy(&o.stdout))
@@ -62,7 +62,7 @@ pub fn size(url: &str, seconds: u32) -> Option<u64> {
 pub fn ask(url: &str, values: &[(&str, &str)], most: usize, seconds: u32) -> Result<Vec<u8>, Miss> {
     use std::io::Write;
     let mut c = curl(true);
-    bowu_core::process::die_with_us(&mut c);
+    qingqi::process::die_with_us(&mut c);
     let mut p = c.args(["-A", "simi", "--max-time", &seconds.to_string(), "--max-filesize", &most.to_string(), "-w", "%{stderr}%{http_code}", "--data-binary", "@-", "--url", url]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|_| Miss::Down)?;
     let plain = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
     let body = values.iter().map(|(k, v)| format!("{}={}", plain(k), plain(v))).collect::<Vec<_>>().join("&");

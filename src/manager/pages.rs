@@ -1,8 +1,8 @@
 //! What there's to see of the jobs: how far one is, what's asked before it, why it failed, and the list of all of them.
 
-use bowu_ui::el::{Cut, col, el, picture, row, text};
-use bowu_ui::paint::Painter;
-use bowu_ui::widgets;
+use qingqi::el::{Cut, col, el, picture, row, text};
+use qingqi::paint::Painter;
+use qingqi::widgets;
 
 use super::pics::Icon;
 use super::review::{Kind, Level, Verdict};
@@ -93,12 +93,12 @@ pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<E
                 e = e.child(facts(l, vec![("一同卸载", col().grow(1.0).child(names(some, 99, l)).children(more))]));
             }
             if !left.is_empty() {
-                let home = bowu_core::home();
+                let home = qingqi::home();
                 e = e.child(t("同时将残留文件移入回收站", l.ink).line(LINE)).child(col().w_full().px(12.0).py(2.0).radius(10.0).fill(l.fill).children(left.iter().enumerate().map(|(n, (f, on))| {
                     let name = super::left::shown(&home, &f.path);
                     let tick = on.then(|| s.pics.sign(Sign::Tick, 12.0, 3.4));
                     let mark = if *on { row().size(16.0, 16.0).radius(5.0).center().fill(l.accent).child(picture(tick, 12.0, l.on)) } else { widgets::check(None, 16.0, l.accent, l.full, l.on).radius(5.0) };
-                    let one = row().key(format!("left-{n}")).label(&*name).w_full().py(7.5).gap(14.0).center_y().on_press(Act::Tick(n)).child(mark).child(t(name, l.ink).line(LINE).cut(Cut::Wrap(6)).grow(1.0)).child(small(bowu_core::human_size(f.size), l.mute));
+                    let one = row().key(format!("left-{n}")).label(&*name).w_full().py(7.5).gap(14.0).center_y().on_press(Act::Tick(n)).child(mark).child(t(name, l.ink).line(LINE).cut(Cut::Wrap(6)).grow(1.0)).child(small(qingqi::human_size(f.size), l.mute));
                     if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) }
                 })));
             }

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use bowu_core::ops::Progress;
+use qingqi::process::Progress;
 
 use super::ai::{self, Who};
 use super::{inert, picture};

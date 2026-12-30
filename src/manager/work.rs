@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use bowu_core::watch::Watcher;
+use qingqi::watch::Watcher;
 
 use super::fetch;
 use super::fresh::{self, Fresh};
@@ -139,7 +139,7 @@ impl<F: Fn(News)> Worker<F> {
 
 /// Takes away what was only half done when its window was closed. The name says whose it was.
 fn sweep(cache: &Path) {
-    bowu_core::process::TempDir::sweep(cache);
+    qingqi::process::TempDir::sweep(cache);
     for e in std::fs::read_dir(cache).into_iter().flatten().flatten() {
         let name = e.file_name();
         let whose = name.to_str().and_then(|n| n.strip_suffix(".part")?.rsplit_once('.')?.1.parse::<u32>().ok());
@@ -169,7 +169,7 @@ pub fn watch(changed: impl Fn() + Send + 'static) -> Watcher {
 pub fn popular(cache: PathBuf, tell: impl FnOnce(Result<Vec<super::stock::Liked>, Miss>) + Send + 'static) { std::thread::spawn(move || tell(fetch::popular_now(&cache))); }
 
 /// Opens a page or a file with whatever the user has for it.
-pub fn show(what: &str) { bowu_core::apps::spawn(Command::new("gio").args(["open", what])).ok(); }
+pub fn show(what: &str) { qingqi::apps::spawn(Command::new("gio").args(["open", what])).ok(); }
 
 #[cfg(test)]
 mod tests {

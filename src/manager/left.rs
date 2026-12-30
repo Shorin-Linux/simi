@@ -5,7 +5,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use bowu_core::ops::Progress;
 
 use crate::pacman::Local;
 
@@ -156,7 +155,7 @@ pub fn away(home: &Path, v: &[PathBuf], log: &dyn Fn(&str)) -> usize {
     v.iter().filter(|p| {
         // Gone already is as good.
         if p.symlink_metadata().is_err() { return false; }
-        let r = if is_fair(home, p) && is_whole(p, &mounts(), &AtomicBool::new(false)) { bowu_core::trash::delete(p, &Progress::default()).map(|_| ()).map_err(|e| e.to_string()) } else { Err("?".into()) };
+        let r = if is_fair(home, p) && is_whole(p, &mounts(), &AtomicBool::new(false)) { bowu_core::trash::delete(p, &Default::default()).map(|_| ()).map_err(|e| e.to_string()) } else { Err("?".into()) };
         log(&crate::formats::clean(&format!("trash: {}{}", p.display(), r.as_ref().err().map_or(String::new(), |e| format!(": {e}")))));
         r.is_err()
     }).count()

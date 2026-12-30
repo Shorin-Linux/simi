@@ -16,7 +16,7 @@ pub fn us(what: &str) -> Command {
     #[cfg(test)]
     let own = std::env::var_os("SIMI").unwrap_or(own);
     let mut c = Command::new::<std::ffi::OsString>(own);
-    bowu_core::process::die_with_us(c.arg(what).stdin(Stdio::null()).stderr(Stdio::null()));
+    qingqi::process::die_with_us(c.arg(what).stdin(Stdio::null()).stderr(Stdio::null()));
     c
 }
 
@@ -45,7 +45,7 @@ pub fn begins(c: Command, most: usize, limit: Duration) -> Option<Vec<u8>> { hea
 fn hear(mut c: Command, most: usize, limit: Duration) -> Option<(Vec<u8>, bool)> {
     let end = Instant::now() + limit;
     let mut c = c.stdout(Stdio::piped()).spawn().ok()?;
-    let mut from = crate::pictures::Timed::new(c.stdout.take()?);
+    let mut from = qingqi::pictures::Timed::new(c.stdout.take()?);
     from.start(limit, None);
     let mut v = vec![];
     let fine = from.take(most as u64 + 1).read_to_end(&mut v).is_ok() && v.len() <= most;

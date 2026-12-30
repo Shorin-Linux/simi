@@ -4,8 +4,8 @@
 //! the words of the description, the category, the source, and what Chinese names sound like. Of several words each has to
 //! fit. Only when there's nothing at all are loose letters looked for, as fzf does.
 
-use bowu_core::pinyin::{self, Fits};
-use bowu_ui::edit::TextEdit;
+use crate::pinyin::{self, Fits};
+use qingqi::edit::TextEdit;
 
 use super::front::CATS;
 use super::shelf::{Kind, PROGRAM, Rec, Shelf, UNSEEN};

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::mpsc;
 
-use crate::pictures::{Got, Lib, Want};
+use qingqi::pictures::{Got, Lib, Want};
 use crate::read::{Said, read};
 
 /// So long it may take in all, in seconds. What's still running then ends with it.

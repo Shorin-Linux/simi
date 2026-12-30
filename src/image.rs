@@ -6,7 +6,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::formats::{self, clean};
-use crate::pictures::Lib;
+use qingqi::pictures::Lib;
 use crate::squash::{self, Limit, Squash, Tree};
 use crate::unpack::{Archive, Broken};
 

@@ -220,7 +220,7 @@ impl Lanes {
             std::thread::sleep(AGAIN);
         }
     }
-    fn away(&self, v: &[PathBuf], log: &Log) -> Option<String> { (!v.is_empty() && left::away(&bowu_core::home(), v, &|l| log.note(l)) > 0).then(|| "已卸载，部分残留文件无法移入回收站".into()) }
+    fn away(&self, v: &[PathBuf], log: &Log) -> Option<String> { (!v.is_empty() && left::away(&qingqi::home(), v, &|l| log.note(l)) > 0).then(|| "已卸载，部分残留文件无法移入回收站".into()) }
 }
 /// How much of all of it is done once what's needed for building is there, and once it's built. Of what one recipe takes, how much that is once its sources are there.
 const NEEDS: (f32, f32) = (0.02, 0.2);

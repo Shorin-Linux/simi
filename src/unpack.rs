@@ -5,7 +5,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::ptr::null_mut;
 
-use crate::pictures::{Lib, P, call};
+use qingqi::pictures::{Lib, P, call};
 
 /// Part of the file, handed on piece by piece.
 struct Range<'a> { file: &'a File, from: u64, at: u64, end: u64, buf: Vec<u8> }

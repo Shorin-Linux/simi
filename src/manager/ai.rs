@@ -9,8 +9,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use bowu_core::ops::Progress;
-use bowu_core::process;
+use qingqi::process::Progress;
+use qingqi::process;
 
 use super::prefs::Review;
 use crate::formats::{clean, clean_lines};
@@ -42,7 +42,7 @@ fn is_place(s: &str) -> bool { s.bytes().all(|b| b.is_ascii_graphic()) && s.stri
 /// Where a tool is, by its name. A desktop doesn't always know about the folder that some of them install themselves to.
 fn tool(r: Review) -> Option<PathBuf> {
     let n = match r { Review::Claude => "claude", Review::Codex => "codex", Review::Miyu => "litemiyu", _ => return None };
-    let own = bowu_core::home().join(".local/bin");
+    let own = qingqi::home().join(".local/bin");
     std::env::var_os("PATH").iter().flat_map(std::env::split_paths).chain([own]).filter(|d| d.is_absolute()).map(|d| d.join(n)).find(|p| { use std::os::unix::fs::PermissionsExt; p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) })
 }
 /// Whether it can be chosen here.
@@ -51,7 +51,7 @@ pub fn is_there(r: Review) -> bool { matches!(r, Review::DeepSeek | Review::Own 
 /// An empty folder for a tool to run in. Some send along where that is, so its path says nothing about the user.
 fn nowhere() -> std::io::Result<process::TempDir> {
     use std::os::unix::fs::PermissionsExt;
-    let own = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && !d.starts_with(bowu_core::home()) && d.is_dir());
+    let own = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && !d.starts_with(qingqi::home()) && d.is_dir());
     let d = own.and_then(|d| process::TempDir::new(&d).ok()).map_or_else(|| process::TempDir::new(Path::new("/tmp")), Ok)?;
     std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700))?;
     Ok(d)
@@ -259,7 +259,7 @@ mod tests {
     fn where_it_runs_says_nothing() {
         let d = nowhere().unwrap();
         let p = d.path().to_owned();
-        assert!(!p.starts_with(bowu_core::home()) && std::fs::read_dir(&p).unwrap().next().is_none() && std::os::unix::fs::MetadataExt::mode(&p.metadata().unwrap()) & 0o777 == 0o700, "{p:?}");
+        assert!(!p.starts_with(qingqi::home()) && std::fs::read_dir(&p).unwrap().next().is_none() && std::os::unix::fs::MetadataExt::mode(&p.metadata().unwrap()) & 0o777 == 0o700, "{p:?}");
         drop(d);
         assert!(!p.exists());
     }

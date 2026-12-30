@@ -8,8 +8,8 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
-use bowu_core::ops::Progress;
-use bowu_core::process::{self, TempDir};
+use qingqi::process::Progress;
+use qingqi::process::{self, TempDir};
 
 use crate::{audit, makers, pacman};
 use crate::formats::{bare, has_control, lines};
@@ -36,7 +36,7 @@ pub const FETCHERS: [&str; 13] = ["npm", "pnpm", "yarn", "nodejs", "corepack", "
 pub struct Listed { pub name: String, pub base: String, pub url: String, pub keeper: String, /** Only VAUR says. */ pub score: Option<f64> }
 
 pub fn ask(place: Place, names: &[String]) -> Result<Vec<Listed>, Miss> {
-    let q: Vec<String> = names.iter().filter(|n| crate::check::is_name(n)).map(|n| format!("arg[]={}", bowu_core::escape(n.as_bytes()).replace('+', "%2B"))).collect();
+    let q: Vec<String> = names.iter().filter(|n| crate::check::is_name(n)).map(|n| format!("arg[]={}", qingqi::escape(n.as_bytes()).replace('+', "%2B"))).collect();
     if q.is_empty() { return Ok(vec![]); }
     let b = web::get(&format!("{}/rpc/v5/info?{}", place.url(), q.join("&")), SMALL, 15)?;
     listed(&String::from_utf8_lossy(&b)).ok_or(Miss::Server)
@@ -200,7 +200,7 @@ pub fn sum_by(program: &str, b: &[u8]) -> Option<String> {
 }
 
 /// Fetches a recipe and looks it over. None if it isn't one to be offered.
-pub fn fetch(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed) -> Result<Option<Recipe>, Miss> { fetch_by(place, l, names, allowed, &|n| web::get(&format!("{}/cgit/aur.git/plain/{}?h={}", place.url(), bowu_core::escape(n.as_bytes()), l.base), SMALL, 20)) }
+pub fn fetch(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed) -> Result<Option<Recipe>, Miss> { fetch_by(place, l, names, allowed, &|n| web::get(&format!("{}/cgit/aur.git/plain/{}?h={}", place.url(), qingqi::escape(n.as_bytes()), l.base), SMALL, 20)) }
 /// `file` gets one of its files.
 pub fn fetch_by(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed, file: &(dyn Fn(&str) -> Result<Vec<u8>, Miss> + Sync)) -> Result<Option<Recipe>, Miss> {
     let no = |why: &str| { if cfg!(test) { println!("  {} {}: {why}", place.name(), l.base); } Ok(None) };
@@ -269,7 +269,7 @@ pub fn wants_browser(build: &str) -> bool { lines(build).any(|l| bare(l).starts_
 
 /// A folder to work in, on the disk, which goes away again.
 pub fn room() -> std::io::Result<TempDir> {
-    let d = bowu_core::cache_dir().join("simi");
+    let d = qingqi::cache_dir().join("simi");
     fs::create_dir_all(&d)?;
     // Whatever was left behind by one that was killed.
     TempDir::sweep(&d);

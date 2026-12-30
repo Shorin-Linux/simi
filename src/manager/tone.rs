@@ -1,7 +1,7 @@
 //! The colours of 软件管理: the design's where the theme has none of its own, and otherwise what follows from the theme's.
 
-use bowu_core::theme::Theme;
-use bowu_ui::el::Color;
+use qingqi::theme::Theme;
+use qingqi::el::Color;
 
 use crate::look::{a, light, look, mix};
 
@@ -34,7 +34,7 @@ pub fn tone(t: &Theme) -> Tone {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bowu_core::theme::Rgba;
+    use qingqi::theme::Rgba;
     #[test]
     fn as_in_the_design() {
         let hex = |s: &str| -> Rgba { std::array::from_fn(|i| if i == 3 { 1.0 } else { f32::from(u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()) / 255.0 }) };

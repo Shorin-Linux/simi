@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use bowu_core::ops::Progress;
+use qingqi::process::Progress;
 
 use crate::aur;
 use crate::check::{self, Item, Lock};
@@ -69,7 +69,7 @@ impl Stop {
     pub fn is_on(&self) -> bool { self.now.cancel.load(Relaxed) }
 }
 
-pub fn logs() -> PathBuf { std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| bowu_core::home().join(".local/state")).join("simi") }
+pub fn logs() -> PathBuf { std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| qingqi::home().join(".local/state")).join("simi") }
 /// Under which name there's one for somebody, and how many of them there may be at once.
 struct Shelf { name: &'static str, most: u32 }
 const OWN: Shelf = Shelf { name: "install", most: 9 };

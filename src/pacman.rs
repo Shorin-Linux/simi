@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-use bowu_core::process::TempDir;
+use qingqi::process::TempDir;
 
 use crate::check::{self, Item};
 use crate::versions;
@@ -156,7 +156,7 @@ fn pacman_with(args: &[&str], file: Option<&File>, more: Vec<i32>) -> Result<Str
 /// By other lists of what the repositories have than pacman's own, if there's a folder with some.
 fn pacman_at(db: Option<&Path>, args: &[&str], file: Option<&File>, more: Vec<i32>) -> Result<String, String> {
     let mut c = Command::new(PACMAN);
-    let tidy = tidied(Path::new(LOCAL), &db.map_or(Path::new(LOCAL).with_file_name("sync"), |d| d.join("sync")), &bowu_core::cache_dir().join("simi"));
+    let tidy = tidied(Path::new(LOCAL), &db.map_or(Path::new(LOCAL).with_file_name("sync"), |d| d.join("sync")), &qingqi::cache_dir().join("simi"));
     if let Some(d) = tidy.as_ref().map(TempDir::path).or(db) { c.arg("-b").arg(d); }
     c.args(args).env("LC_ALL", "C").stdin(match file.and_then(|f| f.try_clone().ok()) { Some(f) => f.into(), None => Stdio::null() });
     // SAFETY: only system calls, on descriptors that stay open until it has started.

@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use bowu_ui::el::{Cut, col, el};
-use bowu_ui::paint::{Painter, Pixels, Quad};
-use bowu_ui::window::Window;
+use qingqi::el::{Cut, col, el};
+use qingqi::paint::{Painter, Pixels, Quad};
+use qingqi::window::Window;
 
 use crate::app::{Act, App, Moves, Msg, What, launch, put, same};
 use crate::brush::{arrow, ease, halo};
@@ -86,9 +86,9 @@ pub fn allow(f: &File) { if let Ok(m) = f.metadata() && m.permissions().mode() &
 /// Starts it as its menu entry says. Why it can't be started, if it can't.
 pub fn run(file: &Path, i: &Image, name: &str) -> Result<(), String> {
     let start = entry::start(&entry::get(&i.entry, "Exec").unwrap_or_default());
-    if !bowu_core::is_executable(file) { return Err(if file.exists() { "此位置的文件不能运行" } else { "文件不存在" }.into()); }
-    let mut p = if entry::get(&i.entry, "Terminal").as_deref() == Some("true") { bowu_core::actions::in_terminal(&start.words(file, name)) } else { Some(start.command(file, name)) };
-    p.as_mut().map_or(Err("没有找到终端程序".into()), |p| bowu_core::apps::spawn(p.current_dir(bowu_core::home())).map(|_| ()).map_err(|_| "系统无法启动此文件".into()))
+    if !qingqi::is_executable(file) { return Err(if file.exists() { "此位置的文件不能运行" } else { "文件不存在" }.into()); }
+    let mut p = if entry::get(&i.entry, "Terminal").as_deref() == Some("true") { qingqi::apps::in_terminal(&start.words(file, name)) } else { Some(start.command(file, name)) };
+    p.as_mut().map_or(Err("没有找到终端程序".into()), |p| qingqi::apps::spawn(p.current_dir(qingqi::home())).map(|_| ()).map_err(|_| "系统无法启动此文件".into()))
 }
 /// Why it couldn't be put into its place, or taken away.
 pub fn reason(n: No) -> String {
@@ -248,7 +248,7 @@ impl App {
         let (aim, name) = (s.aim, s.name.clone());
         match r {
             Ok(_) if aim == Aim::Remove => self.show(Scene::Gone),
-            Ok(k) => { s.now = Now::This(k); self.icons = bowu_core::icons::Icons::new(&self.theme.icon_theme); self.show(Scene::Here(true)); }
+            Ok(k) => { s.now = Now::This(k); self.icons = qingqi::icons::Icons::new(&self.theme.icon_theme); self.show(Scene::Here(true)); }
             Err(No::Running) => self.show(Scene::Quit),
             Err(No::Stopped) => self.show(Scene::Ask),
             Err(n) => {

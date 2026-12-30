@@ -10,8 +10,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use bowu_core::ops::Progress;
-use bowu_core::process;
+use qingqi::process::Progress;
+use qingqi::process;
 
 use crate::door::{self, Door};
 
@@ -51,7 +51,7 @@ pub fn online(mut c: Command) -> Command {
     c.arg("--share-net");
     for f in ["/etc/resolv.conf", "/etc/hosts", "/etc/gai.conf"] { c.args(["--ro-bind-try", f, f]); }
     for k in ["http_proxy", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] { if let Some(v) = std::env::var_os(k) { c.args(["--setenv", k]).arg(v); } }
-    crate::shut::apart(&mut c);
+    qingqi::shut::apart(&mut c);
     c
 }
 

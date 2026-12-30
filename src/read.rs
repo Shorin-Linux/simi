@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use crate::formats::{self, Entry, Facts, Kind, SMALL};
 use crate::image::{self, Fuse, Image};
-use crate::pictures::{Lib, Timed};
+use qingqi::pictures::{Lib, Timed};
 use crate::unpack::{self, Archive, Broken, Part, Sort};
 
 #[derive(Clone, PartialEq, Debug)]
@@ -98,8 +98,8 @@ fn unpacked(b: &[u8]) -> Option<Part> {
 }
 /// The helper's side of it.
 pub fn serve_list() {
-    crate::pictures::confine();
-    crate::shut::shut_in(crate::shut::Needs::Nothing);
+    qingqi::pictures::confine();
+    qingqi::shut::shut_in(qingqi::shut::Needs::Nothing);
     if let Some(f) = given() { Out(Box::new(std::io::stdout())).list(&f); }
 }
 fn given() -> Option<File> { std::io::stdin().as_fd().try_clone_to_owned().ok().map(File::from) }
@@ -203,11 +203,11 @@ impl Out {
 
 /// The helper's side.
 pub fn serve(name: &str) {
-    crate::pictures::confine();
+    qingqi::pictures::confine();
     let most = libc::rlimit { rlim_cur: 1200, rlim_max: 1200 };
     // SAFETY: only tells the kernel.
     unsafe { libc::setrlimit(libc::RLIMIT_CPU, &most); }
-    crate::shut::shut_in(crate::shut::Needs::Nothing);
+    qingqi::shut::shut_in(qingqi::shut::Needs::Nothing);
     if let Some(f) = given() { Out(Box::new(std::io::stdout())).whole(&f, name); }
 }
 

@@ -20,6 +20,7 @@ mod makers;
 mod manager;
 mod pacman;
 mod pick;
+mod pinyin;
 mod plain;
 mod read;
 mod squash;
@@ -33,13 +34,8 @@ mod versions;
 mod view;
 mod warn;
 mod web;
-// bowu's own, so what they guard against is guarded against in one place.
-#[path = "../../app/src/pictures.rs"]
-#[allow(dead_code)]
-mod pictures;
-#[path = "../../app/src/shut.rs"]
-#[allow(dead_code)]
-mod shut;
+
+use qingqi::{pictures, shut};
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
@@ -58,6 +54,7 @@ fn drawing(how: &'static str, done: impl Fn(pictures::Got) + Send + 'static) -> 
 }
 
 fn main() {
+    qingqi::set_name("simi");
     let Some(a) = std::env::args_os().nth(1) else { return manager::run() };
     match a.to_str() {
         Some("--read") => return read::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
@@ -65,9 +62,9 @@ fn main() {
         Some("--gather") => return manager::gather::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
         Some("--sift") => return manager::fetch::sift(),
         Some("--choose") => return manager::choose::serve(),
-        Some("--pictures") => return pictures::serve(true),
+        Some("--pictures") => return pictures::serve(true, |_| None),
         // One that can't even start programs, which only the rarest pictures take.
-        Some("--icon") => { shut::shut_in(shut::Needs::Nothing); return pictures::serve(true) }
+        Some("--icon") => { shut::shut_in(shut::Needs::Nothing); return pictures::serve(true, |_| None) }
         Some("--thumbnail") => std::process::exit(thumb::make(std::env::args_os().skip(2)).map_or(1, |()| 0)),
         Some("--version") => return println!("simi {}", option_env!("BOWU_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))),
         _ => {}
@@ -75,7 +72,7 @@ fn main() {
     let link = flat::link(&a.to_string_lossy());
     // Kept to the end, whatever is still going on without a window.
     let _place = if link.is_some() { let Some(p) = flat::place_for(&a.to_string_lossy()) else { return }; p } else { None };
-    let path = a.to_str().and_then(bowu_core::from_uri).unwrap_or_else(|| PathBuf::from(&a));
+    let path = a.to_str().and_then(qingqi::from_uri).unwrap_or_else(|| PathBuf::from(&a));
     let path = if link.is_some() { path } else { std::path::absolute(&path).unwrap_or(path) };
     // Nobody else of this user's may look over our shoulder, or into the pipe that leads to root.
     // SAFETY: only tells the kernel.
@@ -83,7 +80,7 @@ fn main() {
     let began = std::time::Instant::now();
     let (to, from) = mpsc::channel();
     // There's no window to wake yet when the first answers come.
-    let waker: Arc<Mutex<Option<bowu_ui::window::Waker>>> = Arc::default();
+    let waker: Arc<Mutex<Option<qingqi::window::Waker>>> = Arc::default();
     let w = waker.clone();
     let wake = move || if let Ok(w) = w.lock() && let Some(w) = &*w { w.wake(); };
     let (t, k) = (to.clone(), wake.clone());
@@ -95,15 +92,15 @@ fn main() {
     pics.prepare();
     let file = match &link { Some(r) => { app::follow(r.clone(), &to, wake); None } None => app::begin(&path, &to, wake) };
     // The very first window has to be right too.
-    if !bowu_core::theme::is_known() { bowu_core::theme::refresh_interface(); }
-    let theme = bowu_core::theme::load();
-    bowu_ui::design::set_motion(bowu_core::theme::motion());
+    if !qingqi::theme::is_known() { qingqi::theme::refresh_interface(); }
+    let theme = qingqi::theme::load();
+    qingqi::design::set_motion(qingqi::theme::motion());
     // These pages were agreed on with corners that are circles.
-    bowu_ui::design::set(bowu_ui::design::Design { smoothing: 0.0, ..Default::default() });
+    qingqi::design::set(qingqi::design::Design { smoothing: 0.0, ..Default::default() });
     let family = theme.font.clone();
     let running = app::Running::default();
     let (path, job) = (path.clone(), running.clone());
-    let r = bowu_ui::window::run("simi", "安装软件包", None, START, START, &family, |w| {
+    let r = qingqi::window::run("simi", "安装软件包", None, START, START, &family, |w| {
         *waker.lock().unwrap() = Some(w.waker());
         w.wake_after(app::LATEST.saturating_sub(began.elapsed()));
         app::App::new(theme, (pics, own), w.waker(), path, (from, to), (file, link), job, began)

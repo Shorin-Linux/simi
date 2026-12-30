@@ -4,7 +4,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use bowu_ui::edit::TextEdit;
+use qingqi::edit::TextEdit;
 
 use super::ai::Who;
 use super::prefs::{Prefs, Review};
@@ -59,7 +59,7 @@ pub fn who(p: &Prefs) -> Option<Who> {
 }
 
 // Tests have no business with anybody's keys.
-fn file() -> Option<PathBuf> { (!cfg!(test)).then(|| bowu_core::config_dir().join("simi/keys")) }
+fn file() -> Option<PathBuf> { (!cfg!(test)).then(|| qingqi::config_dir().join("simi/keys")) }
 fn key(r: Review) -> String { if cfg!(test) { return "test".into(); } file().map_or(String::new(), |f| read(&f, r.key())) }
 fn put_key(r: Review, key: &str) { if let Some(f) = file() && let Err(e) = write(&f, r.key(), key) { eprintln!("simi: {}: {e}", f.display()); } }
 fn read(f: &Path, who: &str) -> String { std::fs::read_to_string(f).ok().and_then(|s| s.lines().find_map(|l| l.split_once('=').filter(|(k, _)| k.trim() == who).map(|(_, v)| v.trim().to_owned()))).unwrap_or_default() }
@@ -82,7 +82,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     #[test]
     fn only_the_user_reads_the_keys() {
-        let d = bowu_core::process::TempDir::new(&std::env::temp_dir()).unwrap();
+        let d = qingqi::process::TempDir::new(&std::env::temp_dir()).unwrap();
         let f = d.path().join("simi/keys");
         write(&f, "own", "a=b c").unwrap();
         // Whatever it was before.

@@ -1,6 +1,6 @@
 //! What the menus offer.
 
-use bowu_ui::window::Side;
+use qingqi::window::Side;
 
 use super::gather::Aur;
 use super::prefs::Review;

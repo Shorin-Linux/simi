@@ -74,8 +74,8 @@ fn sifted(files: &[&Path]) -> Option<Vec<u8>> { let mut c = helper::us("--sift")
 fn is_whole(p: &Path) -> bool { p.metadata().is_ok_and(|m| m.len() > 0) && sifted(&[p]).is_some() }
 /// The helper's side. Of one packed file it only says whether it's whole. Of VAUR's two lists and all names there are it writes which of those are in neither, one in each line.
 pub fn sift() {
-    crate::pictures::confine();
-    crate::shut::shut_in(crate::shut::Needs::Reader);
+    qingqi::pictures::confine();
+    qingqi::shut::shut_in(qingqi::shut::Needs::Reader);
     let a: Vec<PathBuf> = std::env::args_os().skip(2).map(PathBuf::from).collect();
     let r = match a.as_slice() { [one] => through(one, |o| { std::io::copy(o, &mut std::io::sink()).ok(); }).then(String::new), [safe, bad, names] => others(safe, bad, names), _ => None };
     if r.is_none_or(|s| std::io::stdout().write_all(s.as_bytes()).is_err()) { std::process::exit(1); }

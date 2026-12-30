@@ -8,13 +8,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use bowu_core::icons::Icons;
-use bowu_ui::paint::Pixels;
+use qingqi::icons::Icons;
+use qingqi::paint::Pixels;
 
 use super::shelf::{COMMON, PROGRAM};
 use super::signs::Sign;
 use super::stock::Stock;
-use crate::pictures::{Got, Pictures, Want};
+use qingqi::pictures::{Got, Pictures, Want};
 
 /// Those that come with this program, by the package's name.
 const OURS: &str = "/usr/share/simi/apps";
