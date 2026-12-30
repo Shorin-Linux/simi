@@ -142,6 +142,8 @@ pub fn flat(s: &Manager, l: &Tone, key: &str, label: &str, g: Sign, n: Option<us
     let e = row().key(key).label(label).hint(label).h(34.0).px(8.0).gap(6.0).radius(10.0).center().fill(if on { l.pick } else { [0; 4] }).on_press(act).child(sign(s, g, 18.0, c)).children(n.map(|n| t(n.to_string(), c).bold()));
     if on { e } else { e.hover(l.hover) }
 }
+/// The same while it can't be used, with nothing to say about itself.
+pub fn flat_off(s: &Manager, l: &Tone, key: &str, label: &str, g: Sign) -> El { row().key(key).label(label).h(34.0).px(8.0).center().on_press(Act::Nothing).child(sign(s, g, 18.0, l.mute)) }
 
 /// The whole window. `p` is only there to measure texts.
 pub fn view(s: &Manager, p: &mut Painter, k: f32, (w, h): (f32, f32), room: &Room, bar: Option<(El, f32)>) -> El {

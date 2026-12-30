@@ -10,7 +10,7 @@ use super::signs::Sign;
 use super::state::{self, Act, Manager, Strip};
 use super::tasks::{At, Decide, Found, Said, Task, What};
 use super::tone::Tone;
-use super::view::{ASK, El, HEAD, Kindly, LINE, Rect, SAFE, button, alarm, danger, ends, face, facts, files, flat, said, scroll_bar, sign, small, t, title, turning};
+use super::view::{ASK, El, HEAD, Kindly, LINE, Rect, SAFE, button, alarm, danger, ends, face, facts, files, flat, flat_off, said, scroll_bar, sign, small, t, title, turning};
 use crate::aur::Odd;
 use crate::install::Why;
 use crate::view::join;
@@ -82,7 +82,7 @@ pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<E
             At::Review(_) => foot(e.child(name(s, l, t)).child(row().gap(8.0).center_y().child(turning(s, l)).child(self::t("正在审查", l.mute).line(LINE))), &[], vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))]),
             At::Decide(d) => foot(decide(s, l, e, t, d), &[], [d.has_failed().then(|| one("again", "重试", Kindly::Plain, Act::Judge(t.id))), Some(if d.is_calm() { one("yes", t.what.verb(), Kindly::Main, Act::Agree(t.id)) } else { one("yes", &format!("仍然{}", t.what.verb()), Kindly::Red, Act::Agree(t.id)) })].into_iter().flatten().collect()),
             At::Failed(w) => foot(middle(s, l, e, t, format!("{} {}", whose(s, t).1, t.what.failed()), crate::view::why(w)), &t.lines, [t.log_file().map(|_| one("log", "查看日志", Kindly::Plain, Act::Log(t.id))), Some(if matches!(w, Why::Never(_)) { one("no", "关闭", Kindly::Plain, Act::Stop(t.id)) } else { one("again", "重试", Kindly::Main, Act::Again(t.id)) })].into_iter().flatten().collect()),
-            _ => foot(middle(s, l, e, t, if t.has_begun() { format!("{} {}", t.what.doing(), whose(s, t).1) } else { whose(s, t).1 }, t.phase(false)), &t.lines, if can_stop(t) { vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))] } else { vec![] }),
+            _ => foot(middle(s, l, e, t, if t.has_begun() { format!("{} {}", t.what.doing(), whose(s, t).1) } else { whose(s, t).1 }, t.phase(false)), &t.lines, vec![if can_stop(t) { one("stop", "取消", Kindly::Plain, Act::Stop(t.id)) } else { one("stop", "取消", Kindly::Off, Act::Nothing) }]),
         });
     }
     None
@@ -140,7 +140,7 @@ fn lines(l: &Tone, v: &[String], high: f32) -> El {
     let last = v.len() - 1;
     col().w_full().h(high).px(12.0).pt(LOG.2).radius(10.0).fill(l.fill).children(v.iter().enumerate().skip(v.len().saturating_sub(n)).map(|(i, x)| text(&**x, 12.0, if i == last { l.ink } else { old }).mono().line(LOG.1).cut(Cut::End).w_full()))
 }
-/// There's a button for it, which there never is while something is being removed.
+/// Its button can be pressed. It's there all the time, so that nothing moves, but nothing stops pacman once it writes, nor what's being removed.
 fn can_stop(t: &Task) -> bool { t.is_on() && t.free && (t.what != What::Remove || !t.has_begun()) }
 
 /// What opens the list of jobs.
@@ -162,16 +162,16 @@ pub fn ask_icons(s: &Manager, h: f32) {
 }
 pub fn panel(s: &Manager, l: &Tone, (w, h): (f32, f32)) -> El {
     let (wide, high) = (PANEL.0.min(w - PANEL.2 * 2.0), panel_high(s, h).1);
-    let line = |key: String, icon: El, one: String, two: String, red: bool, act: Act, stop: Option<u64>| {
+    let line = |key: String, icon: El, one: String, two: String, red: bool, act: Act, stop: Option<(u64, bool)>| {
         let label = one.clone();
-        let hot = s.ui.is_hot(&key) || stop.is_some_and(|i| s.ui.is_hot(&format!("stop-{i}")));
+        let hot = s.ui.is_hot(&key) || stop.is_some_and(|(i, _)| s.ui.is_hot(&format!("stop-{i}")));
         row().key(key).label(label).h(ONE).w_full().pl(12.0).pr(6.0).gap(14.0).center_y().radius(10.0).fill(if hot { l.hover } else { [0; 4] }).on_press(act).child(icon)
             .child(col().grow(1.0).child(t(one, l.ink).line(LINE).cut(Cut::End).w_full()).children((!two.is_empty()).then(|| small(two, if red { l.red } else { l.mute }).line(18.0).cut(Cut::End).w_full())))
-            .children(stop.map(|i| flat(s, l, &format!("stop-{i}"), "取消", Sign::Close, None, false, Act::Stop(i))))
+            .children(stop.map(|(i, can)| { let key = format!("stop-{i}"); if can { flat(s, l, &key, "取消", Sign::Close, None, false, Act::Stop(i)) } else { flat_off(s, l, &key, "取消", Sign::Close) } }))
     };
     let on = s.tasks.iter().map(|t| {
         let (one, two) = if let At::Failed(w) = &t.at { (format!("{} {}", t.title, t.what.failed()), crate::view::why(w)) } else { (if t.has_begun() { format!("{} {}", t.what.doing(), t.title) } else { t.title.clone() }, t.phase(false)) };
-        line(format!("task-{}", t.id), icon(s, l, t, SMALL_ICON), one, two, !t.is_on(), Act::Task(t.id), can_stop(t).then_some(t.id))
+        line(format!("task-{}", t.id), icon(s, l, t, SMALL_ICON), one, two, !t.is_on(), Act::Task(t.id), t.is_on().then(|| (t.id, can_stop(t))))
     });
     let old = s.over.iter().enumerate().map(|(n, o)| line(format!("over-{n}"), s.stock.find(o.name.0, &o.name.1).map_or_else(|| cube(s, l, SMALL_ICON, 1.1), |i| face(s, l, i, SMALL_ICON, 1.1)), o.title.clone(), o.say.clone(), false, Act::Over(n), None));
     let at = s.ui.tasks.at;
@@ -270,12 +270,46 @@ pub mod tests {
         // Without room there are three, and the button's below them.
         let (log, n, .., end) = look(&s, 150.0);
         assert!(log[3] == LOG.0 && n == 3 && end > 150.0);
-        // Once it's begun nothing stops it.
-        (s.tasks[0].at, s.tasks[0].free) = (At::Run(Doing::Install), false);
-        let (log, ..) = look(&s, 600.0);
-        assert!((log[1] + log[3] - 584.0).abs() < 0.1);
+        // Once it's begun nothing stops it, and the log ends where it did. So it does when it fails.
+        for at in [At::Run(Doing::Install), At::Failed(Why::Say("x".into()))] {
+            (s.tasks[0].at, s.tasks[0].free) = (at, false);
+            let (log, .., end) = look(&s, 600.0);
+            assert!((log[1] + log[3] - full[1] - full[3]).abs() < 0.1 && (end - 584.0).abs() < 0.1);
+        }
+        s.tasks[0].at = At::Run(Doing::Install);
         // More than is kept.
         assert_eq!(look(&s, 9000.0).1, MANY);
+    }
+    #[test]
+    fn the_button_that_stops_it_stays_where_it_is() {
+        use super::super::jobs::News;
+        let mut p = Painter::new("sans-serif");
+        // Both of them: that of the details and the small one in the list. Where they are, and whether they do something.
+        let mut look = |s: &Manager| {
+            let mut v = vec![];
+            for (mut e, r, key) in [(page(s, &mut Painter::new("sans-serif"), 1.0, &s.tone, [0.0, 0.0, 300.0, 600.0]).unwrap(), [0.0, 0.0, 300.0, 600.0], "stop".to_owned()), (panel(s, &s.tone, (1000.0, 700.0)), [0.0, 0.0, 340.0, 66.0], format!("stop-{}", s.tasks[0].id))] {
+                e.layout(&mut p, 1.0, r);
+                let b = e.find(&|e| e.key == key).unwrap();
+                v.push((b.rect, b.action == Some(Act::Stop(s.tasks[0].id))));
+                assert!(v.last().unwrap().1 || b.action == Some(Act::Nothing) && b.hint.is_none());
+            }
+            assert_eq!(v[0].1, v[1].1);
+            ([v[0].0, v[1].0], v[0].1)
+        };
+        for (job, begun) in [(Job::Install as fn(Vec<u32>) -> Job, true), (Job::Remove, false)] {
+            let mut s = manager(View::List);
+            let i = s.stock.find(false, if begun { "beta" } else { "alpha" }).unwrap();
+            s.pick(i, i);
+            s.start(job(vec![i]));
+            let id = s.tasks[0].id;
+            s.tasks[0].at = At::Wait;
+            let (was, on) = look(&s);
+            assert!(on);
+            for (n, want) in [(News::Password, true), (News::Now(Doing::Prepare, 0.0, true), begun), (News::Now(Doing::Install, 0.5, false), false), (News::Now(Doing::Load(1, None, 1), 0.5, true), begun), (News::Now(Doing::Install, 0.5, false), false), (News::Over(Ok(None)), false)] {
+                s.job_news(id, n);
+                assert_eq!(look(&s), (was, want));
+            }
+        }
     }
     #[test]
     fn nobody_tries_again_what_cant_be() {

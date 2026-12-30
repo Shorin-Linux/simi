@@ -273,7 +273,7 @@ impl Manager {
         self.ui.keyed = None;
         let e = self.ui.under(x, y, &|e| e.action.is_some());
         let (key, act) = e.map_or((String::new(), None), |e| (e.key.clone(), e.action.clone()));
-        w.set_cursor(match act { None | Some(Act::Nothing | Act::Side | Act::Blank | Act::Bar(_)) => Cursor::Default, Some(Act::Close) if key == "over" => Cursor::Default, Some(Act::Field | Act::Line(_)) => Cursor::Text, Some(Act::Grip) => Cursor::ColResize, _ => Cursor::Pointer });
+        w.set_cursor(cursor(&key, act.as_ref()));
         // The one beside it opens under the pointer, and goes once that's on another entry.
         if let Some(Act::Entry(true, i)) = act && let Some(m) = &mut self.menu { m.sub = m.is_sub(i).then_some(i); }
         let about = self.ui.about(x, y);
@@ -585,6 +585,8 @@ impl Program for Manager {
                 tree = view::view(self, p, k, points, &room, bar);
                 tree.layout(p, k, [0.0, 0.0, points.0, points.1]);
             }
+            // The same button may do nothing any more.
+            if self.ui.keyed.is_none() { let e = tree.hit(x, y, &|e| e.action.is_some()); w.set_cursor(cursor(&self.ui.hot, e.and_then(|e| e.action.as_ref()))); }
         }
         // How much there is of what isn't laid out by hand.
         let find = |key: &str| tree.find(&|e| e.key == key).map(|e| (e.rect[3], e.content, e.rect[2]));
@@ -643,6 +645,9 @@ impl Program for Manager {
 
     fn idle(&mut self) { self.pics.trim(0); self.stock.rest(); qingqi::memory::release(); }
 }
+
+/// How the pointer looks over that.
+fn cursor(key: &str, act: Option<&Act>) -> Cursor { match act { None | Some(Act::Nothing | Act::Side | Act::Blank | Act::Bar(_)) => Cursor::Default, Some(Act::Close) if key == "over" => Cursor::Default, Some(Act::Field | Act::Line(_)) => Cursor::Text, Some(Act::Grip) => Cursor::ColResize, _ => Cursor::Pointer } }
 
 #[cfg(test)]
 pub mod tests {
