@@ -38,21 +38,21 @@ pub enum Act {
     Item(u32), /** What the button on its card does. */ Get(u32), Open(u32), Renew(u32), /** Its box in the list. */ Mark(u32),
     /** Those in the details. */ Source, /** Shows the files that would be built, and one of them. */ Read, Sheet(usize), Remove, Install, Start,
     /** The list of jobs: opens it, and goes to one, or to one that's over. */ Tasks, Task(u64), Over(usize), Stop(u64), /** What has to go for it may go. */ Agree(u64), Again(u64), Log(u64),
-    /** Before something is removed. */ Tick(usize), Stay, Gone, /** Names all that goes along, or only a few. */ Whole, AllGone,
+    /** Before something is removed. */ Tick(usize), Gone, /** Names all that goes along, or only a few. */ Whole, AllGone,
     /** Below the list. */ Unmark(u32), Clear, Full, Many, /** Searches everything instead of what's installed. */ Wider,
     /** In a dialog. */ Close, Aurs, Reviews, /** Something that's filled in there. */ Line(Line), /** The one that was chosen is to look at recipes, and once more at one it couldn't. */ Chosen, Judge(u64), /** Installs the file, or what fits in its place. */ Take, /** Starts it where it is. */ Run, /** An entry of the menu, or of the one beside it. */ Entry(bool, usize),
 }
 /// What scrolls.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum Strip { List, Details, Chips, Tasks, File }
-impl Strip { pub fn key(self) -> &'static str { match self { Strip::List => "bar-list", Strip::Details => "bar-side", Strip::Chips => "bar-chips", Strip::Tasks => "bar-tasks", Strip::File => "bar-file" } } }
+pub enum Strip { List, Details, Chips, Tasks, File, /** What goes with a program, in the dialog that asks. */ Leave }
+impl Strip { pub fn key(self) -> &'static str { match self { Strip::List => "bar-list", Strip::Details => "bar-side", Strip::Chips => "bar-chips", Strip::Tasks => "bar-tasks", Strip::File => "bar-file", Strip::Leave => "bar-leave" } } }
 
 /// What's to be done to the system. Everything that asks for it ends in `Manager::work`.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Job { Install(Vec<u32>), Remove(Vec<u32>), /** What isn't from the repositories. */ Renew(Vec<u32>), /** Updates everything that's safe. */ All, /** A file, or what it stands for if that isn't in any list. */ File(PathBuf) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Dialog { Settings, /** Who's to look at recipes, once there's one that needs it. */ Review, File, /** Whether several go, with what goes along. */ Many, /** What would be built. */ Files }
+pub enum Dialog { Settings, /** Who's to look at recipes, once there's one that needs it. */ Review, File, /** Whether one goes, with what goes along and what it leaves behind. */ Leave, /** Whether several go, with what goes along. */ Many, /** What would be built. */ Files }
 
 pub enum Msg { News(News), Popular(Result<Vec<Liked>, Miss>), Picture(Got), /** The file somebody has chosen, or that nobody could be asked. */ Chosen(Result<Option<PathBuf>, String>), Interface, /** Something may have been installed or removed. */ Changed, /** How far a job is. */ Job(u64, jobs::News), /** What was looked at before one begins. */ Looked(Looked) }
 
@@ -125,6 +125,8 @@ impl Manager {
         self.picked = self.picked.iter().filter_map(|(a, b)| Some((again(a)?, again(b)?))).collect();
         (self.blank, self.bare, self.stale) = (false, bare, true);
         self.pics.forget();
+        // Somebody else may have removed what's asked about.
+        if self.leaving.as_ref().is_some_and(|l| self.stock.find(l.name.0, &l.name.1).is_none_or(|i| self.stock.has(i).is_none())) { self.stay(); }
         // A menu is about something that may be another now.
         if self.menu.as_ref().is_some_and(|m| m.items.iter().any(|i| matches!(i, Item::Do { cmd: Cmd::Source(_), .. }))) { self.menu = None; }
         if self.tab == Tab::Hot { self.warm(); } else { self.hot.clear(); }
@@ -147,7 +149,7 @@ impl Manager {
         let (sort, down) = self.prefs.sort(self.tab);
         self.items = if self.is_early() { vec![] } else if self.sought.is_empty() { self.stock.list(self.prefs.view, self.tab, sort, down, &self.hot) } else { self.stock.search(self.prefs.view, self.tab, &self.sought) };
         self.turns = self.turns.wrapping_add(1);
-        if !self.at.is_some_and(|a| self.items.contains(&a)) { self.at = self.items.first().copied(); self.leaving = None; }
+        if !self.at.is_some_and(|a| self.items.contains(&a)) { self.at = self.items.first().copied(); }
     }
     pub fn title(&self) -> &'static str {
         match self.tab { Tab::Has => "已安装", _ if self.is_searching() => "全部", Tab::Up => "更新", Tab::Hot => "热门", Tab::Get(0) => "全部", Tab::Get(c) => super::front::CATS.get(c as usize - 1).copied().unwrap_or("全部") }
@@ -206,7 +208,7 @@ impl Manager {
     pub fn go(&mut self, t: Tab) {
         self.tab = t;
         self.forget_shown();
-        self.shut();
+        self.close();
         (self.at, self.finding, self.stale, self.top) = (None, false, true, true);
         self.chosen.clear();
         self.words = seek::field();
@@ -227,7 +229,7 @@ impl Manager {
         // The same program goes on being shown.
         self.at = self.now().map(|i| if v == View::Cards { self.stock.main(i) } else { i });
         self.prefs.view = v;
-        self.shut();
+        self.close();
         self.stale = true;
         self.chosen.clear();
         self.ui.reveal = true;
@@ -237,7 +239,7 @@ impl Manager {
     pub fn typed(&mut self) {
         if !self.is_searching() && !self.words.text.is_empty() && self.words.preedit.is_empty() { self.words = seek::field(); }
         self.forget_shown();
-        self.shut();
+        self.close();
         (self.at, self.finding, self.stale, self.top) = (None, true, true, true);
     }
     pub fn stop_finding(&mut self) {
@@ -245,7 +247,7 @@ impl Manager {
         (self.words, self.finding) = (seek::field(), false);
     }
     pub fn mark(&mut self, i: u32) { if let Some(n) = self.chosen.iter().position(|c| *c == i) { self.chosen.remove(n); } else if self.can_mark(i) { self.chosen.push(i); } }
-    pub fn aim(&mut self, i: u32) { if self.at != Some(i) || self.loose.is_some() { self.forget_shown(); self.leaving = None; self.at = Some(i); self.ui.side.to(0.0); self.ui.side.bar.turn(); } }
+    pub fn aim(&mut self, i: u32) { if self.at != Some(i) || self.loose.is_some() { self.forget_shown(); self.stay(); self.at = Some(i); self.ui.side.to(0.0); self.ui.side.bar.turn(); } }
 
     pub fn work(&mut self, j: Job) {
         // What asks for nothing, or for what must not be done like this, ends here.
@@ -305,9 +307,8 @@ impl Manager {
     }
     fn sorted(&mut self) { (self.at, self.stale, self.top) = (None, true, true); self.prefs.save(); }
     pub fn remove(&mut self) { if let Some(i) = self.now() { self.leave(i); } }
-    /// Closes whatever is asking something.
-    pub fn shut(&mut self) { self.leaving = None; self.close(); }
-    pub fn close(&mut self) { match self.dialog.take() { Some(Dialog::Review) => self.none_chosen(), Some(Dialog::Many) => self.none_gone(), _ => {} } }
+    /// Closes whatever is asking something, which means no.
+    pub fn close(&mut self) { match self.dialog.take() { Some(Dialog::Leave) => self.leaving = None, Some(Dialog::Review) => self.none_chosen(), Some(Dialog::Many) => self.none_gone(), _ => {} } }
     fn set_aur(&mut self, a: Aur) {
         if self.prefs.aur == a { return; }
         self.prefs.aur = a;
@@ -328,7 +329,7 @@ impl Manager {
     pub fn dropped(&mut self, p: PathBuf) {
         let w = self.waker.clone();
         self.file = Some(File::new(p, std::sync::Arc::new(move || w.wake())));
-        self.shut();
+        self.close();
         self.panel(false, None);
         self.dialog = Some(Dialog::File);
         self.menu = None;

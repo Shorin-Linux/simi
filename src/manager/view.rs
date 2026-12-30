@@ -118,22 +118,23 @@ pub fn face(s: &Manager, l: &Tone, i: u32, size: f32, line: f32) -> El {
     }
 }
 
-/// How a button looks: 安装 and the like, 卸载, everything else, and those on cards.
+/// How a button looks: 安装 and the like, 卸载, the same where it's really done, everything else, and those on cards.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Kindly { Main, Red, Plain, /** On a card, in the accent's colour. */ Card, /** On a card, and quiet. */ Quiet, /** Something is missing first. */ Off }
+pub enum Kindly { Main, Red, Gone, Plain, /** On a card, in the accent's colour. */ Card, /** On a card, and quiet. */ Quiet, /** Something is missing first. */ Off }
 pub fn button(s: &Manager, l: &Tone, key: &str, label: &str, how: Kindly, act: Act) -> El {
     let hot = s.ui.is_hot(key);
     let on = matches!(how, Kindly::Card | Kindly::Quiet);
     let (back, ink) = match how {
         Kindly::Main => (l.accent, l.on),
+        Kindly::Gone => (l.red, l.over),
         Kindly::Quiet => (if hot { l.hover } else { [0; 4] }, if hot { l.ink } else { l.mute }),
         Kindly::Off => (l.fill, l.mute),
         _ => (if hot { l.full } else { l.fill }, match how { Kindly::Red => l.red, Kindly::Card => l.accent, _ => l.ink }),
     };
-    let label_ = if matches!(how, Kindly::Main | Kindly::Card) { t(label, ink).bold() } else { t(label, ink) };
+    let label_ = if matches!(how, Kindly::Main | Kindly::Gone | Kindly::Card) { t(label, ink).bold() } else { t(label, ink) };
     let e = row().key(key).label(label).h(if on { 32.0 } else { 38.0 }).px(if on { 13.0 } else { 16.0 }).radius(if on { 10.0 } else { 12.0 }).center().gap(7.0).fill(back).on_press(act).child(label_);
     // A coloured one gets a little lighter.
-    if how == Kindly::Main { e.hover([255, 255, 255, 18]) } else { e }
+    if matches!(how, Kindly::Main | Kindly::Gone) { e.hover([255, 255, 255, 18]) } else { e }
 }
 /// One of those in the bar: only a sign, or a sign and a number.
 pub fn flat(s: &Manager, l: &Tone, key: &str, label: &str, g: Sign, n: Option<usize>, on: bool, act: Act) -> El {
@@ -160,7 +161,7 @@ pub fn view(s: &Manager, p: &mut Painter, k: f32, (w, h): (f32, f32), room: &Roo
         e = e.child(at(el().key("grip").on_press(Act::Grip), [room.nav[2] - 4.0, TOP, 9.0, h - TOP]).children(lit.then(|| el().pin(Some(4.0), Some(8.0), None, Some(12.0)).w(1.0).fill(a(l.accent, 0.7)))));
     }
     let f = &s.ui.fades;
-    if let Some(d) = s.dialog { e = e.child(dialog(s, l, d, (w, h)).shown(f.0.shown())); }
+    if let Some(d) = s.dialog { e = e.child(dialog(s, p, k, l, d, (w, h)).shown(f.0.shown())); }
     e = e.children(f.0.old());
     // It's there at once, and only takes a moment to go.
     if s.panel { e = e.child(super::pages::panel(s, l, (w, h))); } else { super::pages::ask_icons(s, h); }
@@ -428,13 +429,17 @@ fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
 // What's over everything else
 
 fn over((w, h): (f32, f32), key: &str, e: El) -> El { row().key(key).pin(Some(0.0), Some(0.0), None, None).size(w, h).center().fill([0, 0, 0, 0x55]).on_press(Act::Close).child(e) }
-fn dialog(s: &Manager, l: &Tone, d: Dialog, size: (f32, f32)) -> El {
-    let c = col().key("dialog").w(420f32.min(size.0 - 32.0)).padding(22.0).gap(16.0).radius(16.0).fill(l.top).border(l.edge).shadow(40.0).on_press(Act::Nothing);
+/// A dialog: how wide it is at most, what's left free around it, and what's around and between what it has.
+pub const ASK: (f32, f32, f32, f32) = (420.0, 32.0, 22.0, 16.0);
+fn dialog(s: &Manager, p: &mut Painter, k: f32, l: &Tone, d: Dialog, size: (f32, f32)) -> El {
+    let c = col().key("dialog").w(ASK.0.min(size.0 - ASK.1)).padding(ASK.2).gap(ASK.3).radius(16.0).fill(l.top).border(l.edge).shadow(40.0).on_press(Act::Nothing);
     let c = match d {
         Dialog::Settings => c.child(text("设置", HEAD, l.ink).bold().line(21.6)).child(sets(s, l, true)).child(ends(s, l, vec![("close", "关闭", Kindly::Plain, Act::Close)])),
         Dialog::Review => c.child(text("软件包未经审查", HEAD, l.ink).bold().line(21.6)).child(t("请选择用于审查构建文件的 AI。", l.ink).line(LINE).cut(Cut::Wrap(4)).w_full()).child(sets(s, l, false))
             .child(ends(s, l, vec![("close", "取消", Kindly::Plain, Act::Close), ("go", "继续", if s.is_set() { Kindly::Main } else { Kindly::Off }, Act::Chosen)])),
         Dialog::File => file(s, l, c),
+        // The window is dark at once. What's asked comes a moment later.
+        Dialog::Leave => if s.holds().is_some() { el() } else { super::pages::leave(s, p, k, l, size, c).shown(s.ui.card.now()) },
         Dialog::Many => super::pages::many(s, l, size.1, c),
         Dialog::Files => super::viewer::page(s, l, size, c),
     };

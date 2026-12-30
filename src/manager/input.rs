@@ -21,7 +21,7 @@ use super::prefs::{Prefs, SIDE, SIDES};
 use super::setup::Line;
 use super::state::{Act, Dialog, Job, Manager, Strip};
 use super::stock::{Tab, View};
-use super::view::{self, El, Room};
+use super::view::{self, El, LINE, Room};
 use super::viewer;
 use super::tasks::{At, Task};
 use crate::brush::{Ring, slope};
@@ -32,6 +32,8 @@ const SLIDE: f32 = 0.2;
 const FIND: f32 = 0.18;
 /// Cards from further away than this come at once.
 const FAR: f32 = 900.0;
+/// Nobody has read a question that has only been there for so long. A yes before that was meant for something else.
+const READ: Duration = Duration::from_millis(400);
 /// Half a page of cards, and of lines.
 const HALF: [usize; 2] = [3, 8];
 /// How long the first picture waits for the list, and for icons once that's there.
@@ -46,8 +48,8 @@ const STEPS: u32 = 24;
 pub enum Held { #[default] None, /** Something that does what it does once it's let go. */ On(String), /** The sidebar's edge: where that was, and how wide it was. */ Grip(f32, f32), Bar(Strip, f32), /** Text is being selected. */ Text }
 
 pub struct Ui {
-    pub hot: String, pub held: Held, mouse: Option<(f32, f32)>, tree: El, /** The open menus with their numbers and places. */ menus: Vec<(u64, [f32; 4], El)>, /** The keys have moved the light, and the pointer has been here since. */ keyed: Option<(f32, f32)>,
-    pub list: Scroll, pub side: Scroll, pub chips: Scroll, pub tabs: Scroll, pub tasks: Scroll, /** The text of a recipe, and the names of its files. */ pub file: Scroll, pub names: Scroll, hint: Hint,
+    pub hot: String, pub held: Held, /** The dialog that was open at the first of several quick presses. */ first: Option<Dialog>, /** What's asked before something goes, and since when that can be seen. */ asked: Option<(u64, Instant)>, mouse: Option<(f32, f32)>, tree: El, /** The open menus with their numbers and places. */ menus: Vec<(u64, [f32; 4], El)>, /** The keys have moved the light, and the pointer has been here since. */ keyed: Option<(f32, f32)>,
+    pub list: Scroll, pub side: Scroll, pub chips: Scroll, pub tabs: Scroll, pub tasks: Scroll, /** The text of a recipe, and the names of its files. */ pub file: Scroll, pub names: Scroll, /** What goes with a program, and how much of that dialog is there. */ pub leave: Scroll, pub card: Way, hint: Hint,
     /** How much of the sidebar and of the search is there. */ pub nav: Way, pub find: Way, /** What was searched for, while the search goes. */ pub said: TextEdit, /** The dialog, what's held over the window, and the list of jobs. */ pub fades: (Fade<Act>, Fade<Act>, Fade<Act>), /** The dialog that's fading in or was there last. */
     /** What's popular has been asked for since the page was opened. */ pub tried: bool, /** The chosen one is to be in sight. */ pub reveal: bool,
     /** Where cards were in the last frame, and of which list, in a window of which size. */ laid: Vec<(u32, [f32; 2])>, of: (u32, usize, (f32, f32), View, Tab, bool), slides: (HashMap<u32, [f32; 2]>, Way),
@@ -60,13 +62,15 @@ const RINGS: usize = 48;
 const STEP: f32 = 720.0;
 impl Ui {
     pub fn new(p: &Prefs, began: Instant) -> Self {
-        Ui { hot: String::new(), held: Held::None, mouse: None, tree: qingqi::el::el(), menus: vec![], keyed: None, list: Scroll::default(), side: Scroll::default(), chips: Scroll::default(), tabs: Scroll::default(), tasks: Scroll::default(), file: Scroll::default(), names: Scroll::default(), hint: Hint::default(), nav: Way::new(p.side as u8 as f32, SLIDE), find: Way::new(0.0, FIND), said: TextEdit::default(), fades: Default::default(), tried: false, reveal: false,
+        Ui { hot: String::new(), held: Held::None, first: None, asked: None, mouse: None, tree: qingqi::el::el(), menus: vec![], keyed: None, list: Scroll::default(), side: Scroll::default(), chips: Scroll::default(), tabs: Scroll::default(), tasks: Scroll::default(), file: Scroll::default(), names: Scroll::default(), leave: Scroll::default(), card: Way::new(0.0, FIND), hint: Hint::default(), nav: Way::new(p.side as u8 as f32, SLIDE), find: Way::new(0.0, FIND), said: TextEdit::default(), fades: Default::default(), tried: false, reveal: false,
             laid: vec![], of: (0, 0, (0.0, 0.0), View::Cards, Tab::Get(0), false), slides: (HashMap::new(), Way::new(0.0, SLIDE)), room: Room::default(), ground: None, spin: (Instant::now(), Default::default(), Default::default()), family: String::new(), began, came: None, rings: Default::default(), secs: 0 }
     }
+    /// Whether a press belongs to one before it that was made while another dialog was open, or none.
+    fn is_late(&mut self, clicks: u32, now: Option<Dialog>) -> bool { if clicks < 2 { self.first = now; } self.first != now }
     pub fn is_hot(&self, key: &str) -> bool { self.hot == key }
     pub fn grips(&self) -> bool { matches!(self.held, Held::Grip(..)) }
-    pub fn strip(&self, s: Strip) -> &Scroll { match s { Strip::List => &self.list, Strip::Details => &self.side, Strip::Chips => &self.chips, Strip::Tasks => &self.tasks, Strip::File => &self.file } }
-    fn strip_mut(&mut self, s: Strip) -> &mut Scroll { match s { Strip::List => &mut self.list, Strip::Details => &mut self.side, Strip::Chips => &mut self.chips, Strip::Tasks => &mut self.tasks, Strip::File => &mut self.file } }
+    pub fn strip(&self, s: Strip) -> &Scroll { match s { Strip::List => &self.list, Strip::Details => &self.side, Strip::Chips => &self.chips, Strip::Tasks => &self.tasks, Strip::File => &self.file, Strip::Leave => &self.leave } }
+    fn strip_mut(&mut self, s: Strip) -> &mut Scroll { match s { Strip::List => &mut self.list, Strip::Details => &mut self.side, Strip::Chips => &mut self.chips, Strip::Tasks => &mut self.tasks, Strip::File => &mut self.file, Strip::Leave => &mut self.leave } }
     /// How far a card still is from its place.
     pub fn slid(&self, i: u32) -> (f32, f32) { if !self.slides.1.moving() { return (0.0, 0.0); } let left = self.slides.1.now(); self.slides.0.get(&i).map_or((0.0, 0.0), |d| (d[0] * left, d[1] * left)) }
     /// The ring that turns while something goes on, and the part of it that's lit. Seeing it keeps the frames coming.
@@ -147,7 +151,7 @@ impl Manager {
             Act::Task(id) => self.show_task(id), Act::Over(n) => self.show_over(n),
             Act::Stop(id) => self.stop_task(id), Act::Agree(id) => self.agree_task(id), Act::Again(id) => self.again(id),
             Act::Log(id) => if let Some(f) = self.task_mut(id).and_then(|t| t.log_file()) { crate::view::show_log(f); },
-            Act::Tick(n) => self.tick(n), Act::Stay => self.leaving = None, Act::Whole => if let Some(l) = &mut self.leaving { l.all ^= true; }, Act::Gone => self.gone(), Act::AllGone => self.all_gone(),
+            Act::Tick(n) => self.tick(n), Act::Whole => if let Some(l) = &mut self.leaving { l.all ^= true; }, Act::Gone | Act::AllGone => self.yes(),
             Act::Take => self.take_file(),
             Act::Run => if let Some(f) = &mut self.file { match f.run() { Ok(()) => self.dialog = None, Err(e) => f.page = super::file::Page::Bad(e) } },
             Act::Line(_) => {}
@@ -164,7 +168,8 @@ impl Manager {
     /// The text that's being written, and what it's called in the window.
     fn edit(&mut self) -> Option<(&mut TextEdit, &'static str)> {
         if self.dialog.is_none() { return Some((&mut self.words, "words")); }
-        let s = self.setup.as_mut()?;
+        // Only those two have something to write in.
+        let s = self.setup.as_mut().filter(|_| matches!(self.dialog, Some(Dialog::Settings | Dialog::Review)))?;
         s.on.map(|l| (s.line_mut(l), l.key()))
     }
     /// It has changed.
@@ -213,6 +218,8 @@ impl Manager {
     }
 
     fn down(&mut self, b: Button, x: f32, y: f32, clicks: u32, w: &mut Window) {
+        // The second press of a double click was meant for what was there at the first, not for a dialog that has come or gone since.
+        if self.ui.is_late(clicks, self.dialog) { return; }
         self.ui.hint.enough();
         // Beside an open menu a press only closes that. The right button goes on to open another one there.
         if self.menu.is_some() && self.ui.menu_at(x, y).is_none() { self.menu = None; self.ui.menus.clear(); if b != Button::Right { return; } }
@@ -233,6 +240,8 @@ impl Manager {
             }
             // What's only shown doesn't have to wait for the button to be let go.
             Act::Item(_) | Act::More | Act::Tasks | Act::Source | Act::Aurs | Act::Reviews | Act::Blank => self.act(act, w),
+            // It may be something else by the time the button is let go.
+            Act::Nothing => {}
             _ => self.ui.held = Held::On(key),
         }
     }
@@ -288,7 +297,8 @@ impl Manager {
     fn later(&self, w: &mut Window) {
         let u = &self.ui;
         if self.tasks.iter().any(Task::has_begun) { w.wake_after(super::tasks::LINES); }
-        for t in [u.hint.next(), u.list.bar.next(), u.side.bar.next(), u.chips.bar.next(), u.tasks.bar.next(), u.file.bar.next()].into_iter().flatten() { w.wake_after(t.saturating_duration_since(Instant::now())); }
+        if let Some(d) = self.holds() { w.wake_after(d); }
+        for t in [u.hint.next(), u.list.bar.next(), u.side.bar.next(), u.chips.bar.next(), u.tasks.bar.next(), u.file.bar.next(), u.leave.bar.next()].into_iter().flatten() { w.wake_after(t.saturating_duration_since(Instant::now())); }
     }
 
     fn wheel(&mut self, (dx, dy): (f32, f32), wheel: bool, end: bool, w: &mut Window) {
@@ -300,6 +310,7 @@ impl Manager {
             if names { self.ui.names.wheel(dy, wheel, end); } else { self.ui.file.wheel(dy, wheel, end); }
             return w.redraw();
         }
+        if self.dialog == Some(Dialog::Leave) { self.ui.leave.wheel(dy, wheel, end); return w.redraw(); }
         if self.dialog.is_some() { return; }
         let r = self.ui.room;
         let chips = self.full && self.ui.tree.find(&|e| e.key == "chips").is_some_and(|e| on(e.rect));
@@ -328,12 +339,16 @@ impl Manager {
         if k == Key::Escape { if !w.is_repeat() { self.back(); } return; }
         if self.dialog == Some(Dialog::Files) { return self.read_key(&k); }
         if let Some(d) = self.dialog {
+            let page = (self.ui.leave.view - LINE).max(LINE);
+            if d == Dialog::Leave && let Some(by) = match k { Key::Down => Some(LINE * 3.0), Key::Up => Some(LINE * -3.0), Key::PageDown => Some(page), Key::PageUp => Some(-page), Key::Home => Some(-1e9), Key::End => Some(1e9), _ => None } {
+                let s = &mut self.ui.leave;
+                return s.to((s.at + by).clamp(0.0, (s.total - s.view).max(0.0)));
+            }
             match k { Key::Enter => if !w.is_repeat() { self.agree(d); }, Key::Tab => { let r = self.prefs.ai; if let Some(s) = &mut self.setup { s.next(r, m.shift); } } _ => self.write_key(&k, w) }
             return;
         }
         // What's asked there comes first.
         if k == Key::Enter && !w.is_repeat() {
-            if self.leaving.is_some() { return self.gone(); }
             if let Some((id, ask)) = self.shown_task().and_then(|t| match &t.at { At::Ask(_) => Some((t.id, true)), At::Decide(d) => d.is_calm().then_some((t.id, true)), At::Failed(_) => Some((t.id, false)), _ => None }) { return if ask { self.agree_task(id) } else { self.again(id) }; }
         }
         let vim = !m.shift && plain;
@@ -384,10 +399,17 @@ impl Manager {
     fn pasted(&mut self, t: &str) -> bool { let t = t.lines().next().unwrap_or("").trim(); let Some((e, _)) = self.edit().filter(|_| !t.is_empty()) else { return false }; e.insert(t); true }
     /// One step back: out of the dialog, the search, what's chosen, and to all programs.
     fn back(&mut self) {
-        if self.panel { self.panel(false, None); } else if self.dialog.is_some() { self.close(); } else if self.leaving.is_some() { self.leaving = None; } else if let Some(id) = self.shown_task().filter(|t| matches!(t.at, At::Ask(_) | At::Decide(_) | At::Review(_))).map(|t| t.id) { self.stop_task(id); } else if self.finding { self.stop_finding(); } else if !self.chosen.is_empty() { self.chosen.clear(); self.full = false; } else if self.tab != Tab::Get(0) { self.go(Tab::Get(0)); }
+        if self.panel { self.panel(false, None); } else if self.dialog.is_some() { self.close(); } else if let Some(id) = self.shown_task().filter(|t| matches!(t.at, At::Ask(_) | At::Decide(_) | At::Review(_))).map(|t| t.id) { self.stop_task(id); } else if self.finding { self.stop_finding(); } else if !self.chosen.is_empty() { self.chosen.clear(); self.full = false; } else if self.tab != Tab::Get(0) { self.go(Tab::Get(0)); }
     }
+    /// What's asked about goes, if there was time to read that.
+    fn yes(&mut self) {
+        if self.question().is_none() || self.ui.asked.is_none_or(|a| Some(a.0) != self.question() || a.1.elapsed() < READ) { return; }
+        if self.dialog == Some(Dialog::Many) { self.all_gone(); } else { self.gone(); }
+    }
+    /// A frame shows what's asked.
+    fn asks(&mut self) { let q = self.question(); if self.ui.asked.map(|a| a.0) != q { self.ui.asked = q.map(|q| (q, Instant::now())); } }
     /// Enter in a dialog.
-    fn agree(&mut self, d: Dialog) { match d { Dialog::Settings | Dialog::Files => {} Dialog::Review => self.chosen_ai(), Dialog::File => self.take_file(), Dialog::Many => self.all_gone() } }
+    fn agree(&mut self, d: Dialog) { match d { Dialog::Settings | Dialog::Files => {} Dialog::Review => self.chosen_ai(), Dialog::File => self.take_file(), Dialog::Leave | Dialog::Many => self.yes() } }
 
     /// Arrows move the light in a menu, and Enter chooses. False if it means nothing there.
     fn menu_key(&mut self, k: &Key, w: &mut Window) -> bool {
@@ -441,10 +463,10 @@ impl Program for Manager {
             Event::Wake => { while let Ok(m) = self.from.try_recv() { self.take(m); } self.heard(); }
             Event::Timer => {
                 let now = Instant::now();
-                let news = self.hear_tasks();
+                let news = self.hear_tasks() | (self.leaving.is_some() && self.holds().is_none() && self.ui.card.end() == 0.0);
                 let u = &mut self.ui;
                 // Each says so only once.
-                let due = [u.hint.due(now), u.list.bar.due(now), u.side.bar.due(now), u.chips.bar.due(now), u.tasks.bar.due(now), u.file.bar.due(now), news].contains(&true);
+                let due = [u.hint.due(now), u.list.bar.due(now), u.side.bar.due(now), u.chips.bar.due(now), u.tasks.bar.due(now), u.file.bar.due(now), u.leave.bar.due(now), news].contains(&true);
                 self.later(w);
                 if !due && !w.is_early() { return; }
             }
@@ -535,11 +557,15 @@ impl Program for Manager {
             let (seen, all) = viewer::names(points, n);
             u.names.fit(seen, all);
         }
-        for s in [&mut u.list, &mut u.side, &mut u.chips, &mut u.tabs, &mut u.tasks, &mut u.file, &mut u.names] { again |= s.glide(); }
+        for s in [&mut u.list, &mut u.side, &mut u.chips, &mut u.tabs, &mut u.tasks, &mut u.file, &mut u.names, &mut u.leave] { again |= s.glide(); }
         let on = |k: Strip| matches!(&u.held, Held::Bar(h, _) if *h == k) || u.held == Held::None && u.hot == k.key();
-        let held = [on(Strip::List), on(Strip::Details), on(Strip::Chips), on(Strip::Tasks), on(Strip::File)];
-        for (s, h) in [&mut u.list, &mut u.side, &mut u.chips, &mut u.tasks, &mut u.file].into_iter().zip(held) { let at = s.at; s.bar.update(at, h); again |= s.bar.moving(); }
+        let held = [on(Strip::List), on(Strip::Details), on(Strip::Chips), on(Strip::Tasks), on(Strip::File), on(Strip::Leave)];
+        // More goes than can be seen, and that shows.
+        let held = { let mut v = held; v[5] |= self.dialog == Some(Dialog::Leave) && u.leave.handle().is_some(); v };
+        for (s, h) in [&mut u.list, &mut u.side, &mut u.chips, &mut u.tasks, &mut u.file, &mut u.leave].into_iter().zip(held) { let at = s.at; s.bar.update(at, h); again |= s.bar.moving(); }
         u.spin.2.set(false);
+        if self.leaving.is_some() && self.holds().is_none() { self.ui.card.go(1.0); }
+        self.asks();
         self.slide(&room, size);
         self.ui.room = room;
         let u = &mut self.ui;
@@ -562,13 +588,14 @@ impl Program for Manager {
         }
         // How much there is of what isn't laid out by hand.
         let find = |key: &str| tree.find(&|e| e.key == key).map(|e| (e.rect[3], e.content, e.rect[2]));
-        let (side, chips, all) = (find("side"), find("chips"), find("nav-all"));
+        let (side, chips, all, leave) = (find("side"), find("chips"), find("nav-all"), find("leave"));
         let row = tree.find(&|e| e.key == "nav").and_then(|e| e.kids.first()).map_or(0.0, |e| e.rect[2]);
-        let before = (self.ui.side.at, self.ui.side.total, self.ui.chips.total);
+        let before = (self.ui.side.at, self.ui.side.total, self.ui.chips.total, self.ui.leave.at, self.ui.leave.total);
         self.ui.side.fit(side.map_or(0.0, |s| s.0), side.map_or(0.0, |s| s.1));
         self.ui.chips.fit(chips.map_or(0.0, |s| s.0), if self.full { chips.map_or(0.0, |s| s.1) } else { 0.0 });
         self.ui.tabs.fit(if room.low { room.nav[2] - 16.0 } else { room.nav[3] }, if room.low { row } else { all.map_or(0.0, |a| a.0) });
-        again |= before != (self.ui.side.at, self.ui.side.total, self.ui.chips.total);
+        self.ui.leave.fit(leave.map_or(0.0, |s| s.0), leave.map_or(0.0, |s| s.1));
+        again |= before != (self.ui.side.at, self.ui.side.total, self.ui.chips.total, self.ui.leave.at, self.ui.leave.total);
 
         let colours = [self.tone.top, self.tone.end];
         if self.ui.ground.as_ref().is_none_or(|g| g.1 != colours) { self.ui.ground = Some((slope(self.pics.id(), colours[0], colours[1]), colours)); }
@@ -596,7 +623,7 @@ impl Program for Manager {
         w.set_ime(caret.filter(|_| on.is_some_and(|k| k != Line::Key.key())));
         self.ui.tree = tree;
         let u = &self.ui;
-        if again || u.nav.moving() || u.find.moving() || u.slides.1.moving() { w.redraw(); } else if u.hint.moving() || u.spin.2.get() { w.redraw_briefly(); }
+        if again || u.nav.moving() || u.find.moving() || u.card.moving() || u.slides.1.moving() { w.redraw(); } else if u.hint.moving() || u.spin.2.get() { w.redraw_briefly(); }
         self.later(w);
     }
 
@@ -854,6 +881,80 @@ pub mod tests {
         s.ui.tidy(false);
         // It isn't wanted any more, and doesn't come again for the same.
         assert!(s.ui.menus.is_empty() && s.ui.hint.text().is_none() && !s.ui.hint.over(about()) && s.ui.hint.next().is_none());
+    }
+    #[test]
+    fn whether_it_goes_is_asked_in_a_dialog() {
+        let mut p = Painter::new("sans-serif");
+        let mut draw = |s: &Manager, w: f32, h: f32| { let mut t = view::view(s, &mut p, 1.0, (w, h), &Room::of(w, h, s), None); t.layout(&mut p, 1.0, [0.0, 0.0, w, h]); t };
+        let of = |t: &El, k: &str| t.find(&|e| e.key == k).map(|e| (e.rect, e.action.clone()));
+        let mut s = manager(View::List);
+        let i = s.stock.find(false, "alpha").unwrap();
+        s.go(Tab::Has);
+        s.settle();
+        s.aim(i);
+        let was = of(&draw(&s, 1100.0, 680.0), "remove").unwrap();
+        s.remove();
+        // The details stay as they are, and nothing goes before it's known what.
+        let t = draw(&s, 1100.0, 680.0);
+        assert_eq!((s.dialog, of(&t, "remove").unwrap(), of(&t, "gone")), (Some(Dialog::Leave), was, None));
+        std::thread::sleep(s.holds().unwrap());
+        assert_eq!(of(&draw(&s, 1100.0, 680.0), "gone").unwrap().1, Some(Act::Nothing));
+        let many = |s: &mut Manager| { super::super::tasks::tests::takes(s, 300); s.leaving.as_mut().unwrap().all = true; };
+        many(&mut s);
+        // The question and its buttons are in sight, however much goes along and however small the window is.
+        for (w, h) in [(1100.0, 680.0), (view::LEAST.0, view::LEAST.1)] {
+            let t = draw(&s, w, h);
+            let (d, b, e) = (of(&t, "dialog").unwrap().0, of(&t, "gone").unwrap(), t.find(&|e| e.key == "leave").unwrap());
+            assert!(b.1 == Some(Act::Gone) && d[1] >= 16.0 && d[1] + d[3] <= h - 16.0 + 0.01 && b.0[1] + b.0[3] <= d[1] + d[3] && e.content > e.rect[3] && e.rect[1] + e.rect[3] < b.0[1], "{d:?} {b:?}");
+        }
+        s.back();
+        assert!(s.dialog.is_none() && s.leaving.is_none() && s.tasks.is_empty());
+        // Enter there means yes.
+        s.remove();
+        many(&mut s);
+        s.asks();
+        s.agree(Dialog::Leave);
+        assert!(s.tasks.is_empty() && s.leaving.is_some());
+        std::thread::sleep(READ);
+        s.agree(Dialog::Leave);
+        assert!(s.dialog.is_none() && s.leaving.is_none() && s.tasks.len() == 1);
+        // Once it's gone some other way there's nothing to ask.
+        s.tasks.clear();
+        s.remove();
+        s.take(Msg::News(News::Stock(Box::new(Stock::new(nothing(), vec![], Default::default())), true)));
+        assert!(s.dialog.is_none() && s.leaving.is_none());
+    }
+    /// One question right after the other is another one, though the dialog is the same.
+    #[test]
+    fn each_question_is_to_be_read() {
+        let mut s = manager(View::List);
+        let of = |s: &Manager, n: &str| s.stock.find(false, n).unwrap();
+        for n in ["alpha", "mine"] { let i = of(&s, n); s.start(Job::Remove(vec![i])); super::super::tasks::tests::takes_many(&mut s); }
+        s.ask_next();
+        s.asks();
+        std::thread::sleep(READ);
+        s.yes();
+        s.ask_next();
+        assert_eq!((s.dialog, s.many.len()), (Some(Dialog::Many), 1));
+        s.yes();
+        s.asks();
+        s.yes();
+        assert_eq!(s.many.len(), 1);
+        std::thread::sleep(READ);
+        s.yes();
+        assert!(s.dialog.is_none() && s.many.is_empty());
+    }
+    #[test]
+    fn a_double_click_agrees_to_nothing() {
+        let mut s = manager(View::Cards);
+        let (none, one) = (None, Some(Dialog::Leave));
+        // The first opens the dialog, and the second comes before anybody has read it.
+        assert_eq!([(1, none), (2, one), (3, one), (1, one), (2, none), (1, none), (2, none)].map(|(n, d)| s.ui.is_late(n, d)), [false, true, true, false, true, false, false]);
+        // What was filled in in the settings before isn't written to from here.
+        s.set(Dialog::Settings);
+        if let Some(e) = &mut s.setup { e.on = Some(Line::Key); }
+        s.dialog = one;
+        assert!(s.edit().is_none());
     }
     #[test]
     fn a_file_that_is_none() {

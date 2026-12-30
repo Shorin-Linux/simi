@@ -8,7 +8,7 @@ use crate::look::{a, light, look, mix};
 #[derive(Clone, PartialEq, Debug)]
 pub struct Tone {
     /** The background at the top, which menus and dialogs have as well. */ pub top: Color, /** And at the bottom. */ pub end: Color, /** Text, and what's less important. */ pub ink: Color, pub mute: Color,
-    pub accent: Color, /** What's written on that. */ pub on: Color, pub red: Color, pub green: Color, pub amber: Color,
+    pub accent: Color, /** What's written on that. */ pub on: Color, pub red: Color, /** What's written on that. */ pub over: Color, pub green: Color, pub amber: Color,
     /** Where packages are from. */ pub repo: Color, pub aur: Color, pub flat: Color,
     /** What cards are on. */ pub card: Color, /** The search field. */ pub field: Color,
     /** Lines between things, and around what's on top. */ pub line: Color, pub edge: Color, /** What the pointer is on. */ pub hover: Color, /** Buttons, and under the pointer. */ pub fill: Color, pub full: Color, /** What's chosen. */ pub pick: Color, /** Text that's selected. */ pub select: Color,
@@ -28,7 +28,7 @@ pub fn tone(t: &Theme) -> Tone {
     let deep = mix(end, BLACK, 0.16);
     let (card, field) = if dark { (a(deep, 0.6), deep) } else { ([255, 255, 255, 0xb0], if t.airy { [0xe2, 0xe8, 0xf0, 255] } else { mix(top, ink, 0.11) }) };
     let [red, green, amber, repo, aur, flat] = HUES[dark as usize];
-    Tone { top, end, ink, mute, accent, on, red, green, amber, repo, aur, flat, card, field, line: a(ink, 0.09), edge: a(ink, 0.12), hover: a(ink, 0.1), fill: a(ink, 0.09), full: a(ink, 0.15), pick: a(accent, 0.26), select: a(accent, 0.35) }
+    Tone { top, end, ink, mute, accent, on, red, over: if dark { deep } else { [255; 4] }, green, amber, repo, aur, flat, card, field, line: a(ink, 0.09), edge: a(ink, 0.12), hover: a(ink, 0.1), fill: a(ink, 0.09), full: a(ink, 0.15), pick: a(accent, 0.26), select: a(accent, 0.35) }
 }
 
 #[cfg(test)]

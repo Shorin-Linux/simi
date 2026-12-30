@@ -39,6 +39,8 @@ impl What {
     pub fn done(self) -> &'static str { match self { What::Install => "已安装", What::Renew => "已更新", What::Remove => "已卸载" } }
     pub fn failed(self) -> &'static str { match self { What::Install => "安装失败", What::Renew => "更新失败", What::Remove => "卸载失败" } }
 }
+/// Before the question is there at all it waits so long for what's asked, most of the time long enough. Otherwise it would grow at once.
+const HOLD: Duration = Duration::from_millis(300);
 /// What the job is called that updates all that the repositories have. No package can be called so.
 const WHOLE: &str = "*";
 /// So many from the AUR are looked up at once.
@@ -96,7 +98,7 @@ impl Task {
 pub struct Over { pub name: Name, pub title: String, pub say: String }
 
 /// What's asked before a program is removed.
-pub struct Leaving { pub name: Name, id: u64, /** Once that's known. */ pub found: Option<Found>, /** All that goes along is named. */ pub all: bool, #[allow(dead_code)] quit: Quit }
+pub struct Leaving { pub name: Name, id: u64, since: Instant, /** Once that's known. */ pub found: Option<Found>, /** All that goes along is named. */ pub all: bool, #[allow(dead_code)] quit: Quit }
 /// Whoever is looking for something stops once this is gone.
 pub struct Quit(Arc<Progress>);
 impl Quit { pub fn new() -> (Self, Arc<Progress>) { let p = Arc::new(Progress::default()); (Quit(p.clone()), p) } }
@@ -286,13 +288,25 @@ impl Manager {
         let id = self.next_id();
         self.forget(&name);
         let (quit, p) = Quit::new();
-        self.leaving = Some(Leaving { name: name.clone(), id, found: None, all: false, quit });
+        self.leaving = Some(Leaving { name: name.clone(), id, since: Instant::now(), found: None, all: false, quit });
+        self.panel(false, None);
+        self.dialog = Some(Dialog::Leave);
+        self.ui.leave.to(0.0);
+        self.ui.leave.bar.turn();
+        self.ui.card.put(0.0);
         self.look(move || Looked::Leave(id, found(&name, &p.cancel)));
     }
+    /// How long the question still waits before it's there.
+    pub fn holds(&self) -> Option<Duration> { self.leaving.as_ref().filter(|l| l.found.is_none()).and_then(|l| HOLD.checked_sub(l.since.elapsed())).filter(|d| !d.is_zero()) }
+    /// The question that's asked just now, once it says all that goes.
+    pub fn question(&self) -> Option<u64> { match self.dialog? { Dialog::Leave => self.leaving.as_ref().filter(|l| l.found.is_some()).map(|l| l.id), Dialog::Many => self.many.first().and_then(|m| m.tasks.first().copied().or(m.flats.first().map(|f| f.0))), _ => None } }
+    /// It isn't asked any more whether that one goes.
+    pub fn stay(&mut self) { self.leaving = None; self.dialog.take_if(|d| *d == Dialog::Leave); }
     pub fn tick(&mut self, n: usize) { if let Some(l) = self.leaving.as_mut().and_then(|l| l.found.as_mut()?.left.get_mut(n)) { l.1 ^= true; } }
     /// The user has said that it's to go, with what's shown.
     pub fn gone(&mut self) {
         let Some(Leaving { name, found: Some(Found { plan: Ok(may), left }), .. }) = self.leaving.take_if(|l| l.found.as_ref().is_some_and(|f| f.plan.is_ok())) else { return };
+        self.stay();
         let left: Vec<PathBuf> = left.into_iter().filter(|l| l.1).map(|l| l.0.path).collect();
         let i = self.stock.find(name.0, &name.1);
         let title = i.map_or_else(|| name.1.clone(), |i| self.stock.title(i).to_owned());
@@ -436,7 +450,7 @@ impl Manager {
                         let whole = t.name.1 == WHOLE;
                         (t.ready, t.at) = (Some(w), At::Ask(go));
                         // It's about all of them, so it's asked whatever is shown.
-                        if whole && self.leaving.is_none() { self.loose = Some(id); }
+                        if whole { self.loose = Some(id); }
                     }
                 }
             }
@@ -503,7 +517,6 @@ impl Manager {
             if self.loose == Some(t.id) { self.loose = None; if let Some(i) = self.stock.find(t.name.0, &t.name.1) { self.show(i); } }
             self.over.insert(0, Over { name: t.name, title: t.title, say: say.unwrap_or_else(|| t.what.done().into()) });
         }
-        if self.leaving.as_ref().is_some_and(|l| self.stock.find(l.name.0, &l.name.1).is_none_or(|i| self.stock.has(i).is_none())) { self.leaving = None; }
     }
 
     /// The list of jobs, open or closed. What's over has been seen once it closes, but for the one that's gone to and the one that's shown.
@@ -522,7 +535,7 @@ impl Manager {
         let Some(i) = self.stock.find(n.0, &n.1) else { return false };
         let a = if self.prefs.view == View::Cards { self.stock.main(i) } else { i };
         self.settle();
-        self.shut();
+        self.close();
         if self.now() != Some(i) { if self.items.contains(&a) { self.forget_shown(); self.pick(a, i); } else { self.show(i); } }
         self.loose = None;
         true
@@ -651,7 +664,7 @@ fn needed_by(n: &str, go: &[String], l: &[pacman::Local]) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use super::super::input::tests::manager;
     use super::super::stock::tests::{outdated, stock};
@@ -665,6 +678,10 @@ mod tests {
     fn verdict(level: Level) -> Verdict { Verdict { level, says: "x".into(), found: vec![] } }
     fn list(s: &mut Manager) { s.take(Msg::News(work::News::Stock(Box::new(stock()), true))); s.settle(); }
     fn item(n: &str) -> Item { Item { repo: "local".into(), name: n.into(), version: "1-1".into() } }
+    /// The last job takes another package along.
+    pub fn takes_many(s: &mut Manager) { let t = s.tasks.last().unwrap(); let m = Many { tasks: vec![t.id], may: vec![item(&t.name.1), item("lib")], along: vec!["lib".into()], flats: vec![] }; s.looked(Looked::Many(m, vec![])); }
+    /// It's known what goes: so many others.
+    pub fn takes(s: &mut Manager, n: usize) { let l = s.leaving.as_ref().unwrap(); let f = Found { plan: Ok(std::iter::once(item(&l.name.1)).chain((0..n).map(|n| item(&format!("library-{n}")))).collect()), left: vec![] }; let id = l.id; s.looked(Looked::Leave(id, f)); }
 
     #[test]
     fn all_of_the_repositories_is_one_job() {
@@ -957,7 +974,7 @@ mod tests {
         assert_eq!(begin(&["lib"], false), (Some(Dialog::Many), vec!["准备中".into(), "准备中".into(), "准备中".into()]));
         assert_eq!(s.many[0].count(), 3);
         // No is no for all of them.
-        s.shut();
+        s.close();
         assert!(s.tasks.is_empty() && s.many.is_empty() && s.dialog.is_none());
         // Yes is yes for all, and without any package there's nothing to ask.
         s.start(Job::Remove(vec![flat]));

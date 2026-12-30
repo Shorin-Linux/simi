@@ -10,7 +10,7 @@ use super::signs::Sign;
 use super::state::{self, Act, Manager, Strip};
 use super::tasks::{At, Decide, Found, Said, Task, What};
 use super::tone::Tone;
-use super::view::{El, HEAD, Kindly, LINE, Rect, SAFE, button, alarm, danger, ends, face, facts, files, flat, said, scroll_bar, sign, small, t, title, turning};
+use super::view::{ASK, El, HEAD, Kindly, LINE, Rect, SAFE, button, alarm, danger, ends, face, facts, files, flat, said, scroll_bar, sign, small, t, title, turning};
 use crate::aur::Odd;
 use crate::install::Why;
 use crate::view::join;
@@ -85,37 +85,7 @@ pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<E
             _ => foot(middle(s, l, e, t, if t.has_begun() { format!("{} {}", t.what.doing(), whose(s, t).1) } else { whose(s, t).1 }, t.phase(false)), &t.lines, if can_stop(t) { vec![one("stop", "取消", Kindly::Plain, Act::Stop(t.id))] } else { vec![] }),
         });
     }
-    let v = s.leaving.as_ref()?;
-    let i = s.stock.find(v.name.0, &v.name.1)?;
-    let along = v.found.as_ref().map_or(vec![], |f| f.along(&v.name.1));
-    let all = std::iter::once(i).chain(along.iter().filter_map(|n| s.stock.find(false, n))).map(|i| u64::from(s.stock.size(i))).sum::<u64>();
-    let cant = v.found.as_ref().is_some_and(|f| f.plan.is_err());
-    let mut e = e.child(head(face(s, l, i, 56.0, 1.1), l, if cant { format!("无法卸载 {}", s.stock.title(i)) } else { format!("卸载 {}？", s.stock.title(i)) }, if all > 0 && !cant { join("释放", &state::size(all.min(u64::from(u32::MAX)) as u32)) } else { String::new() }));
-    let no = |n| one("no", n, Kindly::Plain, Act::Stay);
-    Some(match &v.found {
-        None => foot(e.child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在查找残留文件", l.mute).line(LINE))), &[], vec![no("取消"), one("gone", "卸载", Kindly::Red, Act::Nothing)]),
-        Some(Found { plan: Err(w), .. }) => foot(e.child(t(crate::view::why(w), l.ink).line(LINE).cut(Cut::Wrap(12)).w_full()), &[], vec![no("关闭")]),
-        Some(Found { left, .. }) => {
-            if !along.is_empty() {
-                // Often it's a lot, and what's asked below is to be seen as well.
-                let (rest, hot) = (along.len().saturating_sub(FEW), s.ui.is_hot("all"));
-                let some = if v.all || rest <= 1 { &along[..] } else { &along[..FEW] };
-                let more = (rest > 1).then(|| row().w_full().child(el().grow(1.0)).child(row().key("all").h(26.0).px(8.0).radius(7.0).center_y().fill(if hot { l.hover } else { [0; 4] }).on_press(Act::Whole).child(small(if v.all { "收起".into() } else { format!("还有 {rest} 个") }, if hot { l.ink } else { l.mute })).pin(None, Some(0.0), Some(-8.0), None)).h(LINE));
-                e = e.child(facts(l, vec![("一同卸载", col().grow(1.0).child(names(some, 99, l)).children(more))]));
-            }
-            if !left.is_empty() {
-                let home = qingqi::home();
-                e = e.child(t("同时将残留文件移入回收站", l.ink).line(LINE)).child(col().w_full().px(12.0).py(2.0).radius(10.0).fill(l.fill).children(left.iter().enumerate().map(|(n, (f, on))| {
-                    let name = super::left::shown(&home, &f.path);
-                    let tick = on.then(|| s.pics.sign(Sign::Tick, 12.0, 3.4));
-                    let mark = if *on { row().size(16.0, 16.0).radius(5.0).center().fill(l.accent).child(picture(tick, 12.0, l.on)) } else { widgets::check(None, 16.0, l.accent, l.full, l.on).radius(5.0) };
-                    let one = row().key(format!("left-{n}")).label(&*name).w_full().py(7.5).gap(14.0).center_y().on_press(Act::Tick(n)).child(mark).child(t(name, l.ink).line(LINE).cut(Cut::Wrap(6)).grow(1.0)).child(small(qingqi::human_size(f.size), l.mute));
-                    if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) }
-                })));
-            }
-            foot(e, &[], vec![no("取消"), one("gone", "卸载", Kindly::Red, Act::Gone)])
-        }
-    })
+    None
 }
 /// What's said about the recipes a program takes, before one of them is built.
 fn decide(s: &Manager, l: &Tone, e: El, k: &Task, d: &Decide) -> El {
@@ -210,10 +180,51 @@ pub fn panel(s: &Manager, l: &Tone, (w, h): (f32, f32)) -> El {
         .child(scroll_bar(l, Strip::Tasks, [0.0, PAD, wide, high], s))
 }
 
+/// One is to go: what goes along, and what it leaves behind.
+pub fn leave(s: &Manager, p: &mut Painter, k: f32, l: &Tone, (w, h): (f32, f32), c: El) -> El {
+    let Some((v, i)) = s.leaving.as_ref().and_then(|v| Some((v, s.stock.find(v.name.0, &v.name.1)?))) else { return c };
+    let along = v.found.as_ref().map_or(vec![], |f| f.along(&v.name.1));
+    let all = std::iter::once(i).chain(along.iter().filter_map(|n| s.stock.find(false, n))).map(|i| u64::from(s.stock.size(i))).sum::<u64>();
+    let cant = v.found.as_ref().is_some_and(|f| f.plan.is_err());
+    let head = head(face(s, l, i, 56.0, 1.1), l, if cant { format!("无法卸载 {}", s.stock.title(i)) } else { format!("卸载 {}？", s.stock.title(i)) }, if all > 0 && !cant { join("释放", &state::size(all.min(u64::from(u32::MAX)) as u32)) } else { String::new() });
+    let no = |n| ("close", n, Kindly::Plain, Act::Close);
+    let mut e = col().key("leave").w_full().gap(14.0).scroll(s.ui.leave.at);
+    let act = match &v.found {
+        None => { e = e.child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在查找残留文件", l.mute).line(LINE))); vec![no("取消"), ("gone", "卸载", Kindly::Off, Act::Nothing)] }
+        Some(Found { plan: Err(w), .. }) => { e = e.child(t(crate::view::why(w), l.ink).line(LINE).cut(Cut::Wrap(12)).w_full()); vec![no("关闭")] }
+        Some(Found { left, .. }) => {
+            if !along.is_empty() {
+                // Often it's a lot, and what's asked below is to be seen as well.
+                let (rest, hot) = (along.len().saturating_sub(FEW), s.ui.is_hot("all"));
+                let some = if v.all || rest <= 1 { &along[..] } else { &along[..FEW] };
+                let more = (rest > 1).then(|| row().w_full().child(el().grow(1.0)).child(row().key("all").h(26.0).px(8.0).radius(7.0).center_y().fill(if hot { l.hover } else { [0; 4] }).on_press(Act::Whole).child(small(if v.all { "收起".into() } else { format!("还有 {rest} 个") }, if hot { l.ink } else { l.mute })).pin(None, Some(0.0), Some(-8.0), None)).h(LINE));
+                e = e.child(facts(l, vec![("一同卸载", col().grow(1.0).child(names(some, 99, l)).children(more))]));
+            }
+            if !left.is_empty() {
+                let home = qingqi::home();
+                e = e.child(t("同时将残留文件移入回收站", l.ink).line(LINE)).child(col().w_full().px(12.0).py(2.0).radius(10.0).fill(l.fill).children(left.iter().enumerate().map(|(n, (f, on))| {
+                    let name = super::left::shown(&home, &f.path);
+                    let tick = on.then(|| s.pics.sign(Sign::Tick, 12.0, 3.4));
+                    let mark = if *on { row().size(16.0, 16.0).radius(5.0).center().fill(l.accent).child(picture(tick, 12.0, l.on)) } else { widgets::check(None, 16.0, l.accent, l.full, l.on).radius(5.0) };
+                    let one = row().key(format!("left-{n}")).label(&*name).w_full().py(7.5).gap(14.0).center_y().on_press(Act::Tick(n)).child(mark).child(t(name, l.ink).line(LINE).cut(Cut::Wrap(6)).grow(1.0)).child(small(qingqi::human_size(f.size), l.mute));
+                    if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) }
+                })));
+            }
+            vec![no("取消"), ("gone", "卸载", Kindly::Gone, Act::Gone)]
+        }
+    };
+    let act = ends(s, l, act);
+    if e.kids.is_empty() { return c.child(head).child(act); }
+    // What's in between scrolls if there's more than fits. The question and the buttons are always there.
+    let wide = ASK.0.min(w - ASK.1);
+    let (high, over) = (e.high(p, k, wide - ASK.2 * 2.0), head.high(p, k, wide - ASK.2 * 2.0));
+    let room = high.min(h - ASK.1 - (ASK.2 + ASK.3) * 2.0 - over - act.high(p, k, wide - ASK.2 * 2.0)).max(LINE);
+    c.child(head).child(e.h(room)).child(act).child(scroll_bar(l, Strip::Leave, [0.0, ASK.2 + over + ASK.3, wide, room], s))
+}
 /// Several are to go, and take others along.
 pub fn many(s: &Manager, l: &Tone, h: f32, c: El) -> El {
     let Some(m) = s.many.first() else { return c };
-    c.child(text(format!("卸载 {} 个软件？", m.count()), HEAD, l.ink).bold().line(21.6)).child(facts(l, vec![("一同卸载", names(&m.along, (((h - REST) / LINE) as usize).max(3), l).grow(1.0))])).child(ends(s, l, vec![("close", "取消", Kindly::Plain, Act::Close), ("gone", "卸载", Kindly::Red, Act::AllGone)]))
+    c.child(text(format!("卸载 {} 个软件？", m.count()), HEAD, l.ink).bold().line(21.6)).child(facts(l, vec![("一同卸载", names(&m.along, (((h - REST) / LINE) as usize).max(3), l).grow(1.0))])).child(ends(s, l, vec![("close", "取消", Kindly::Plain, Act::Close), ("gone", "卸载", Kindly::Gone, Act::AllGone)]))
 }
 
 #[cfg(test)]
@@ -279,7 +290,7 @@ pub mod tests {
             // Enter does the same as the button.
             s.again(id);
             assert!(s.tasks.is_empty());
-            s.shut();
+            s.close();
         }
     }
 }
