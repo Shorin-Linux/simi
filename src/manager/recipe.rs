@@ -104,7 +104,11 @@ pub fn resolve(w: &Wish, p: &Progress) -> Result<(Make, Vec<Item>), Why> {
     if !not.is_empty() { return Err(Why::Pacman(Trouble::Conflict(not.into_iter().map(|g| g.name.clone()).collect()))); }
     let go = go.into_iter().map(|g| Item { repo: "local".into(), name: g.name.clone(), version: g.version.clone() }).collect();
     let parts = plan.aur.iter().map(|a| { let names: Vec<String> = a.packages.iter().map(|p| p.0.clone()).collect(); let (known, strict) = known(&a.recipe, &names, w); Part { recipe: a.recipe.clone(), names, known, strict } }).collect();
-    Ok((Make { name: w.names[0].clone(), plan, with: o, parts, renew: w.renew, built: Mutex::default() }, go))
+    let m = Make { name: w.names[0].clone(), plan, with: o, parts, renew: w.renew, built: Mutex::default() };
+    // Nobody is asked about something that then can't be done, like one that needs the system updated first.
+    let (near, l) = (m.near(true), pacman::locals());
+    if !near.is_empty() && let Some(t) = crate::find::but(&pacman::plan(&near, &l).map_err(Why::Pacman)?, &super::jobs::names(&near), &l) { return Err(Why::Pacman(t)); }
+    Ok((m, go))
 }
 /// The recipe of one program, to read it.
 pub fn read(name: &str, from: Aur, cache: &std::path::Path, p: &Progress) -> Result<Arc<Recipe>, Why> {
