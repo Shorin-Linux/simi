@@ -101,16 +101,27 @@ fn speak(c: &mut Command) -> &mut Command {
     if let Some(l) = own { c.env("LANG", l); }
     c.env_remove("LC_ALL").env_remove("LANGUAGE").env("LC_MESSAGES", "C.UTF-8").env("LC_NUMERIC", "C.UTF-8").stdin(Stdio::null())
 }
-pub struct Said { pub out: String, err: String, pub fine: bool }
+pub struct Said { out: String, err: String, fine: bool }
 /// It ends with the window.
 fn ask(a: &[&str]) -> Said { let mut c = Command::new(program("flatpak")); c.args(a); hear(c, LONG) }
-/// The same of any program, which may take so long.
-pub fn hear(mut c: Command, long: Duration) -> Said {
+fn hear(c: Command, long: Duration) -> Said { listen(c, long, |_| {}) }
+/// The same of any program, which may take so long. Each line is told once it's there.
+pub fn listen(mut c: Command, long: Duration, mut tell: impl FnMut(&str) + Send + 'static) -> Said {
     qingqi::process::die_with_us(speak(c.stdout(Stdio::piped()).stderr(Stdio::piped())));
     let Ok(mut c) = c.spawn() else { return Said { out: String::new(), err: String::new(), fine: false } };
     let (to, from) = mpsc::channel();
-    let all = |r: Option<Box<dyn Read + Send>>| { let to = to.clone(); std::thread::spawn(move || { let mut b = vec![]; if let Some(mut r) = r { r.read_to_end(&mut b).ok(); } to.send(()).ok(); String::from_utf8_lossy(&b).into_owned() }) };
-    let (out, err) = (all(c.stdout.take().map(|r| Box::new(r) as _)), all(c.stderr.take().map(|r| Box::new(r) as _)));
+    let (o, e, done) = (c.stdout.take(), c.stderr.take(), to.clone());
+    let out = std::thread::spawn(move || {
+        let (mut b, mut from) = (vec![], o.map(std::io::BufReader::new));
+        while let Some(r) = &mut from {
+            let n = b.len();
+            if std::io::BufRead::read_until(r, b'\n', &mut b).unwrap_or(0) == 0 { break; }
+            if b.ends_with(b"\n") { tell(&String::from_utf8_lossy(&b[n..b.len() - 1])); }
+        }
+        done.send(()).ok();
+        String::from_utf8_lossy(&b).into_owned()
+    });
+    let err = std::thread::spawn(move || { let mut b = vec![]; if let Some(mut r) = e { r.read_to_end(&mut b).ok(); } to.send(()).ok(); String::from_utf8_lossy(&b).into_owned() });
     // It has said everything once it's over.
     let end = Instant::now() + long;
     if !(0..2).all(|_| from.recv_timeout(end.saturating_duration_since(Instant::now())).is_ok()) { c.kill().ok(); }
@@ -508,13 +519,20 @@ pub fn is_full(s: &str) -> bool { matches!(s.split('/').collect::<Vec<_>>()[..],
 pub fn is_at(full: &str, user: bool, commit: &str) -> bool { !commit.is_empty() && is_full(full) && fs::read_link(places()[usize::from(user)].1.join(full).join("active")).is_ok_and(|l| l.to_str().is_some_and(|l| l.starts_with(commit))) }
 /// Where one is.
 pub fn place_of(full: &str, user: bool) -> PathBuf { places()[usize::from(user)].1.join(full).join("active") }
+/// What it says about itself.
+pub fn says(full: &str, user: bool) -> String { fs::read_to_string(place_of(full, user).join("metadata")).unwrap_or_default() }
+fn inside(p: PathBuf) -> Vec<String> { fs::read_dir(p).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect() }
 /// All of a program that's installed there, by its full names. There may be more than one branch.
-pub fn own(id: &str, user: bool) -> Vec<String> {
-    let inside = |p: PathBuf| fs::read_dir(p).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect::<Vec<_>>();
-    let d = places()[usize::from(user)].1.join("app").join(id);
-    if !is_id(id) { return vec![]; }
-    inside(d.clone()).into_iter().filter(|a| a != "current").flat_map(|a| inside(d.join(&a)).into_iter().map(|b| format!("app/{id}/{a}/{b}")).collect::<Vec<_>>()).filter(|f| is_full(f) && place_of(f, user).exists()).collect()
+pub fn own(id: &str, user: bool) -> Vec<String> { if is_id(id) { all_of("app", id, user) } else { vec![] } }
+fn all_of(kind: &str, id: &str, user: bool) -> Vec<String> {
+    let d = places()[usize::from(user)].1.join(kind).join(id);
+    inside(d.clone()).into_iter().filter(|a| a != "current").flat_map(|a| inside(d.join(&a)).into_iter().map(|b| format!("{kind}/{id}/{a}/{b}")).collect::<Vec<_>>()).filter(|f| is_full(f) && place_of(f, user).exists()).collect()
 }
+/// All that's installed there.
+pub fn all(user: bool) -> Vec<String> { ["app", "runtime"].into_iter().flat_map(|k| inside(places()[usize::from(user)].1.join(k)).into_iter().flat_map(move |id| all_of(k, &id, user))).collect() }
+/// What became of what a program ran on, once that's gone.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Rest { /** All is as it should be. */ Fine, /** It stays, as one that waits can't say whether it needs it. */ Kept, /** It couldn't be removed. */ Failed }
 /// What's still to be installed or updated, as it says itself what it needs. None if one of them can't be asked.
 pub fn needs(ids: &[String], ups: &[(String, bool)]) -> Option<Vec<(String, String)>> {
     let says = |at: &str, remote: &str, full: &str| [&["--cached"][..], &[]].iter().find_map(|c| { let s = ask(&[&["remote-info", at, "--show-metadata"][..], c, &[remote, full]].concat()); (s.fine && s.out.contains('[')).then_some(s.out) });
@@ -561,15 +579,15 @@ fn is_masked(mask: &str, full: &str) -> bool {
 }
 /// flatpak, but only once it's told to go on, so that it may be allowed something before.
 fn waiting() -> Command { let mut c = Command::new("/bin/sh"); c.args(["-c", "read -r _ && exec \"$@\"", "sh"]).arg(program("flatpak")).env("FLATPAK_FANCY_OUTPUT", "0"); c }
-/// Removes a program, for this user or for all. What it has written stays. `spare` is what may go with it once nobody needs that any more, if the user was asked about it, and `with` says what's still to come. True if something of that couldn't be removed.
+/// Removes a program, for this user or for all. What it has written stays. `spare` is what may go with it once nobody needs that any more, if the user was asked about it, and `with` says what's still to come.
 #[allow(clippy::too_many_arguments)]
-pub fn remove(id: &str, user: bool, spare: Option<&[String]>, with: &dyn Fn() -> Option<Vec<(String, String)>>, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync), tell: &(dyn Fn(News) + Sync)) -> Result<bool, Option<Why>> {
+pub fn remove(id: &str, user: bool, spare: Option<&[String]>, with: &dyn Fn() -> Option<Vec<(String, String)>>, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync), tell: &(dyn Fn(News) + Sync)) -> Result<Rest, Option<Why>> {
     let _one = alone().ok_or(Some(Why::Pacman(Trouble::Locked)))?;
     tell(News::Begun);
     let own = |v: Vec<String>| v.into_iter().filter(|r| r.split('/').next() == Some(id)).map(|r| format!("app/{r}")).collect::<Vec<_>>();
     let all = own(refs(user).ok_or(Some(Why::Flat))?);
     // Somebody else was quicker.
-    if all.is_empty() || !is_id(id) { return Ok(false); }
+    if all.is_empty() || !is_id(id) { return Ok(Rest::Fine); }
     let mut c = if spare.is_some() { let mut c = us(); c.args(["--drop", side(user)]); c } else { let mut c = waiting(); c.args(["uninstall", side(user), "-y", "--noninteractive"]); c };
     qingqi::process::die_with_us(speak(c.args(&all)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()));
     let mut c = c.spawn().map_err(|_| Some(Why::Flat))?;
@@ -580,13 +598,14 @@ pub fn remove(id: &str, user: bool, spare: Option<&[String]>, with: &dyn Fn() ->
     if let Some(t) = &mut to { t.write_all(b"\n").ok(); }
     if spare.is_none() { to = None; }
     let mut err = c.stderr.take().unwrap();
+    let mut kept = false;
+    let those = spare.unwrap_or_default();
     let e = std::thread::spawn(move || { let mut s = vec![]; err.read_to_end(&mut s).ok(); String::from_utf8_lossy(&s).into_owned() });
     for l in std::io::BufRead::split(std::io::BufReader::new(c.stdout.take().unwrap()), b'\n').map_while(Result::ok) {
         // Only now it's known what the others need that wait behind it. If one of them can't say, all of it stays.
         if l == spare::GONE.as_bytes() && let Some(mut t) = to.take() {
             tell(News::Now(Doing::Install, 0.6, false));
-            let those = spare.unwrap_or_default();
-            if !those.is_empty() && let Some(w) = with() { t.write_all(&spare::told(those, &w)).ok(); }
+            if !those.is_empty() { match with() { Some(w) => { t.write_all(&spare::told(those, &w)).ok(); } None => kept = true } }
             continue;
         }
         let l = formats::clean(&crate::tongue::bare(&String::from_utf8_lossy(&l)));
@@ -596,7 +615,7 @@ pub fn remove(id: &str, user: bool, spare: Option<&[String]>, with: &dyn Fn() ->
     for l in e.lines().filter(|l| !l.trim().is_empty()) { log(&formats::clean(&crate::tongue::bare(l)), true); }
     let fine = c.wait().is_ok_and(|s| s.success());
     // Whatever became of the rest, it's the program that this is about.
-    if (fine || spare.is_some()) && refs(user).is_some_and(|v| own(v).is_empty()) { Ok(!fine) } else { Err(Some(trouble(&e).map_or(Why::Flat, Why::Pacman))) }
+    if (fine || spare.is_some()) && refs(user).is_some_and(|v| own(v).is_empty()) { Ok(if kept { Rest::Kept } else if fine || those.is_empty() { Rest::Fine } else { Rest::Failed }) } else { Err(Some(trouble(&e).map_or(Why::Flat, Why::Pacman))) }
 }
 /// Asks for the password, if it takes one to do that for all users. Flatpak itself never does if it's not to ask anything else either.
 fn allow(what: &str, id: u32, stop: &Stop, log: &dyn Fn(&str, bool)) -> Result<(), Option<Why>> {
@@ -733,7 +752,7 @@ pub mod tests {
         for s in ["", "a.b", "a..b.c", ".a.b.c", "a.b.c.", "-a.b.c", "a-b.c.d", "a.1b.c", "a.b.c d", "a.b.c/d", "a.b.ü", "a.b.c\n", &format!("a.b.{}", "c".repeat(260))] { assert!(!is_id(s), "{s}"); }
     }
     /// Another flatpak, which has these files.
-    fn stand_in(files: &[(&str, &str)]) -> tempfile::TempDir {
+    pub fn stand_in(files: &[(&str, &str)]) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
         for p in ["user/repo", "system/repo"] { fs::create_dir_all(d.path().join(p)).unwrap(); }
         for p in ["user/refs", "system/refs"] { fs::write(d.path().join(p), "").unwrap(); }
@@ -850,11 +869,13 @@ pub mod tests {
         for user in [true, false] {
             // The password is asked for once, for all of it.
             let asked = usize::from(!user);
-            assert_eq!(run(goes, Some(&those), Some(vec![]), user), (Ok(false), say.clone(), asked, true));
-            assert_eq!(run(&format!("{goes}exit 1"), Some(&those), Some(vec![]), user), (Ok(true), say.clone(), asked, true));
+            assert_eq!(run(goes, Some(&those), Some(vec![]), user), (Ok(Rest::Fine), say.clone(), asked, true));
+            assert_eq!(run(&format!("{goes}exit 1"), Some(&those), Some(vec![]), user), (Ok(Rest::Failed), say.clone(), asked, true));
             // One that waits can't say what it needs, or the user wants to keep it.
-            assert_eq!(run(goes, Some(&those), None, user), (Ok(false), String::new(), asked, true));
-            assert_eq!(run(goes, Some(&[]), Some(vec![]), user), (Ok(false), String::new(), asked, true));
+            assert_eq!(run(goes, Some(&those), None, user), (Ok(Rest::Kept), String::new(), asked, true));
+            assert_eq!(run(goes, Some(&[]), Some(vec![]), user), (Ok(Rest::Fine), String::new(), asked, true));
+            // There was nothing to remove, whatever else went wrong.
+            assert_eq!(run(&format!("{goes}exit 1"), Some(&[]), Some(vec![]), user), (Ok(Rest::Fine), String::new(), asked, true));
             assert_eq!(run("echo 'error: No space left' >&2; exit 1", Some(&those), Some(vec![]), user), (Err(Some(Why::Pacman(Trouble::Space))), String::new(), asked, false));
         }
         assert_eq!(run(goes, Some(&those), Some(vec![("app/x".into(), "[A]".into())]), true).1, format!("{say}with 3 app/x\n[A]"));

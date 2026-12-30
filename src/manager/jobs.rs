@@ -14,7 +14,7 @@ use super::tasks::{What, may_go};
 use crate::check::{self, Item, Lock};
 use crate::aur::{self, Before, Built, Odd, Room, Step};
 use crate::find;
-use crate::flat;
+use crate::flat::{self, Rest};
 use crate::home::{self, New};
 use crate::install::{self, Doing, End, Log, Put, R, Root, Sent, Shown, Stop, Way, Why};
 use crate::pacman::{self, Stays, Trouble};
@@ -137,8 +137,8 @@ impl Lanes {
             }
             Work::Image(i, v) if v.is_empty() => return image(i, &way, 0.0),
             Work::Out { id, user, left, spare } => {
-                let stays = self.flat(&way, || flat::remove(id, *user, spare.as_deref(), &|| self.needs(n), &o.stop, &shown, &tell).map_err(none))?;
-                let v: Vec<&str> = [stays.then_some("运行环境未能卸载"), self.away(left, log).then_some(LEFT)].into_iter().flatten().collect();
+                let rest = self.flat(&way, || flat::remove(id, *user, spare.as_deref(), &|| self.needs(n), &o.stop, &shown, &tell).map_err(none))?;
+                let v: Vec<&str> = [match rest { Rest::Fine => None, Rest::Kept => Some("运行环境可能仍需使用，已保留"), Rest::Failed => Some("运行环境未能卸载") }, self.away(left, log).then_some(LEFT)].into_iter().flatten().collect();
                 return Ok((!v.is_empty()).then(|| format!("{}，{}", o.what.done(), v.join("，"))));
             }
             _ => {}

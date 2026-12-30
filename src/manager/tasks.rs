@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -101,7 +102,7 @@ impl Task {
 pub struct Over { pub name: Name, pub title: String, pub say: String }
 
 /// What's asked before a program is removed.
-pub struct Leaving { pub name: Name, pub id: u64, since: Instant, /** Once that's known. */ pub found: Option<Found>, /** All that goes along is named. */ pub all: bool, #[allow(dead_code)] quit: Quit }
+pub struct Leaving { pub name: Name, pub id: u64, since: Instant, /** Once that's known. */ pub found: Option<Found>, /** What nobody needs then, if that was known first. */ runs: Option<Option<Spare>>, /** All that goes along is named. */ pub all: bool, #[allow(dead_code)] quit: Quit }
 /// Whoever is looking for something stops once this is gone.
 pub struct Quit(Arc<Progress>);
 impl Quit { pub fn new() -> (Self, Arc<Progress>) { let p = Arc::new(Progress::default()); (Quit(p.clone()), p) } }
@@ -113,12 +114,22 @@ pub struct Found { pub plan: Result<Vec<Item>, Why>, pub left: Vec<(Left, bool)>
 pub enum Runs { /** Flatpak hasn't said yet. */ Look, /** Nothing. */ None, Free(Spare, bool) }
 impl Runs {
     fn new(s: Option<Spare>) -> Self { s.map_or(Runs::None, |s| Runs::Free(s, true)) }
+    /// Flatpak has said something. It's true if there's something to read now. How much it frees may come later than what it is.
+    fn hear(&mut self, s: Option<Spare>) -> bool {
+        match (self, s) {
+            (r @ Runs::Look, s) => { *r = Runs::new(s); *r != Runs::None }
+            (Runs::Free(old, _), Some(s)) if old.refs == s.refs && s.size.is_some() => { old.size = s.size; false }
+            _ => false,
+        }
+    }
     fn tick(&mut self) { if let Runs::Free(_, on) = self { *on ^= true; } }
     /// Those that may go, for all users or for this one. None if that wasn't asked.
     fn agreed(&self, user: bool) -> Option<Vec<String>> { if let Runs::Free(s, on) = self { Some(if *on { s.refs[usize::from(user)].clone() } else { vec![] }) } else { None } }
 }
 /// The question is there after so long, whatever flatpak still has to say.
 const LATE: Duration = Duration::from_secs(2);
+/// All that's said until then. None if that's nothing.
+fn soon(from: &Receiver<Option<Spare>>, end: Instant) -> Option<Option<Spare>> { let mut last = None; while let Ok(s) = from.recv_timeout(end.saturating_duration_since(Instant::now())) { last = Some(s); } last }
 impl Found {
     /// What goes with the one it's about.
     pub fn along(&self, name: &str) -> Vec<String> { self.plan.iter().flatten().filter(|i| i.name != name).map(|i| i.name.clone()).collect() }
@@ -161,7 +172,9 @@ impl Manager {
         Some(id)
     }
     /// Finds something out on another thread. Without anybody who'd do it there's nothing to find out.
-    fn look(&self, f: impl FnOnce() -> Looked + Send + 'static) { if self.lanes.is_none() { return; } let (t, w) = (self.to.clone(), self.waker.clone()); std::thread::spawn(move || { t.send(Msg::Looked(f())).ok(); w.wake(); }); }
+    fn look(&self, f: impl FnOnce() -> Looked + Send + 'static) { self.looks(|say| say(f())); }
+    /// The same for what isn't all known at once.
+    fn looks(&self, f: impl FnOnce(&dyn Fn(Looked)) + Send + 'static) { if self.lanes.is_none() { return; } let (t, w) = (self.to.clone(), self.waker.clone()); std::thread::spawn(move || f(&|l| { t.send(Msg::Looked(l)).ok(); w.wake(); })); }
 
     /// Begins with a job. Everything that changes something comes through here.
     pub fn start(&mut self, j: Job) {
@@ -302,7 +315,7 @@ impl Manager {
         let id = self.next_id();
         self.forget(&name);
         let (quit, p) = Quit::new();
-        self.leaving = Some(Leaving { name: name.clone(), id, since: Instant::now(), found: None, all: false, quit });
+        self.leaving = Some(Leaving { name: name.clone(), id, since: Instant::now(), found: None, runs: None, all: false, quit });
         self.panel(false, None);
         self.dialog = Some(Dialog::Leave);
         self.ui.leave.to(0.0);
@@ -310,11 +323,13 @@ impl Manager {
         self.ui.card.put(0.0);
         if !name.0 { return self.look(move || Looked::Leave(id, found(&name, &p.cancel, Runs::None))); }
         let user = self.stock.has(i).is_some_and(|o| o.user);
-        let (to, from) = std::sync::mpsc::channel();
-        let n = name.1.clone();
-        self.look(move || { let s = spare::without(&[(n, user)]); to.send(s.clone()).ok(); Looked::Spare(id, s) });
-        self.look(move || Looked::Leave(id, { let mut f = found(&name, &p.cancel, Runs::Look); if let Ok(s) = from.recv_timeout(LATE) { f.spare = Runs::new(s); } f }));
+        let (to, from) = channel();
+        let (n, gone, end) = (name.1.clone(), self.going(), Instant::now() + LATE);
+        self.looks(move |say| spare::without(&[(n, user)], &gone, &|s| { to.send(s.clone()).ok(); say(Looked::Spare(id, s)); }));
+        self.look(move || Looked::Leave(id, { let mut f = found(&name, &p.cancel, Runs::Look); if let Some(s) = soon(&from, end) { f.spare.hear(s); } f }));
     }
+    /// Those of flatpak's that the user has already said are to go. If one stays after all, so does what it needs: that's looked at once more before it goes.
+    fn going(&self) -> Vec<(String, bool)> { self.tasks.iter().filter(|t| t.name.0 && t.what == What::Remove && matches!(t.at, At::Wait | At::Password | At::Run(_))).filter_map(|t| Some((t.name.1.clone(), self.stock.has(self.stock.find(true, &t.name.1)?)?.user))).collect() }
     /// How long the question still waits before it's there.
     pub fn holds(&self) -> Option<Duration> { self.leaving.as_ref().filter(|l| l.found.is_none()).and_then(|l| HOLD.checked_sub(l.since.elapsed())).filter(|d| !d.is_zero()) }
     /// The question that's asked just now, once it says all that goes.
@@ -347,9 +362,13 @@ impl Manager {
         // None of them goes before it's known whether there's something to ask.
         if !(tasks.is_empty() && flats.is_empty()) { self.look_many(tasks, flats); }
     }
-    fn look_many(&self, tasks: Vec<(u64, String)>, flats: Vec<(u64, String, bool)>) { self.look(move || {
+    fn look_many(&self, tasks: Vec<(u64, String)>, flats: Vec<(u64, String, bool)>) { let gone = self.going(); self.look(move || {
         let names: Vec<_> = flats.iter().map(|f| (f.1.clone(), f.2)).collect();
-        let (free, (m, bad)) = std::thread::scope(|s| { let f = s.spawn(|| spare::without(&names)); let m = many(tasks); (f.join().ok().flatten(), m) });
+        let ((to, from), end) = (channel(), Instant::now() + LATE);
+        std::thread::spawn(move || spare::without(&names, &gone, &|s| { to.send(s).ok(); }));
+        let (m, bad) = many(tasks);
+        // The others don't wait for a flatpak that says nothing.
+        let free = soon(&from, end).flatten();
         Looked::Many(Many { flats, spare: free.map(|s| (s, true)), ..m }, bad)
     }); }
     /// Without those that were taken back meanwhile. None if nothing is left, or if it has to be found out once more what goes: that was for all of them together.
@@ -503,9 +522,9 @@ impl Manager {
                 if let Ok(r) = &r { self.seen.push((Instant::now(), r.clone())); }
                 if let Some(o) = self.reading.as_mut().filter(|o| o.id == id) { o.sheets = Some(r.map(|r| viewer::sheets(&[r]))); }
             }
-            Looked::Leave(id, f) => if let Some(l) = self.leaving.as_mut().filter(|l| l.id == id) { l.found = Some(f); },
+            Looked::Leave(id, f) => if let Some(l) = self.leaving.as_mut().filter(|l| l.id == id) { l.found = Some(f); if let (Some(f), Some(s)) = (&mut l.found, l.runs.take()) { f.spare.hear(s); } },
             // It wasn't there to be read until now.
-            Looked::Spare(id, s) => if let Some(f) = self.leaving.as_mut().filter(|l| l.id == id).and_then(|l| l.found.as_mut()).filter(|f| f.spare == Runs::Look) { f.spare = Runs::new(s); if f.spare != Runs::None { self.ui.asked = None; } },
+            Looked::Spare(id, s) => if let Some(l) = self.leaving.as_mut().filter(|l| l.id == id) { match &mut l.found { Some(f) => if f.spare.hear(s) { self.ui.asked = None; }, None => l.runs = Some(s) } },
             Looked::Many(m, bad) => {
                 for (id, w) in bad { if let Some(t) = self.task_mut(id) { t.at = At::Failed(w); } }
                 let Some(m) = self.still(m) else { return };
@@ -1024,7 +1043,7 @@ pub mod tests {
         let two = |spare| Many { flats: vec![(a, "org.g.Gamma".into(), true), (b, "org.x.Gone".into(), true)], spare, ..Default::default() };
         assert!(s.still(two(Some((free(), true)))).is_none() && s.still(two(None)).is_some_and(|m| m.flats.len() == 1));
     }
-    fn free() -> Spare { Spare { refs: [vec!["s".into()], vec!["u".into()]], title: "GNOME 51".into(), size: 9 } }
+    fn free() -> Spare { Spare { refs: [vec!["s".into()], vec!["u".into()]], title: "GNOME 51".into(), size: None } }
     #[test]
     fn what_nobody_needs_then() {
         let mut s = manager(View::List);
@@ -1044,10 +1063,43 @@ pub mod tests {
         s.looked(Looked::Spare(id, Some(free())));
         assert!(spare(&s) == on && s.ui.asked.is_none());
         s.tick_spare();
-        s.looked(Looked::Spare(id, Some(free())));
-        assert_eq!(spare(&s), Runs::Free(free(), false));
+        s.ui.asked = Some((id, Instant::now()));
+        // The size comes last, and leaves alone what the user has said.
+        let sized = Spare { size: Some(9), ..free() };
+        for v in [Some(free()), Some(sized.clone()), Some(free()), None] { s.looked(Looked::Spare(id, v)); }
+        assert!(spare(&s) == Runs::Free(sized.clone(), false) && s.ui.asked.is_some());
         s.gone();
         assert_eq!((s.tasks.len(), &s.tasks[0].at), (1, &At::Wait));
+        // It's to go already, so the next one doesn't count it. Not if the user hasn't said so yet, or if it failed.
+        let gamma = [("org.g.Gamma".to_owned(), s.stock.has(flat).unwrap().user)];
+        for (at, n) in [(At::Wait, 1), (At::Password, 1), (At::Run(Doing::Install), 1), (At::Look, 0), (At::Failed(Why::Flat), 0), (At::Done(None), 0)] { s.tasks[0].at = at; assert_eq!(s.going(), gamma[..n]); }
+        s.tasks[0].what = What::Install;
+        s.tasks[0].at = At::Wait;
+        assert!(s.going().is_empty());
+        // It may be there before the leftovers are.
+        s.tasks.clear();
+        for (first, then) in [(vec![Some(free()), Some(sized.clone())], Runs::Free(sized.clone(), true)), (vec![None, None], Runs::None)] {
+            s.close();
+            s.remove();
+            let id = s.leaving.as_ref().unwrap().id;
+            for v in first { s.looked(Looked::Spare(id, v)); }
+            s.looked(Looked::Leave(id, Found { plan: Ok(vec![]), left: vec![], spare: Runs::Look }));
+            assert_eq!(spare(&s), then);
+        }
+    }
+    /// Whoever says nothing isn't waited for.
+    #[test]
+    fn it_is_not_waited_for_long() {
+        let (to, from) = channel();
+        let (t, end) = (Instant::now(), || Instant::now() + Duration::from_millis(80));
+        assert_eq!(soon(&from, end()), None);
+        to.send(Some(free())).unwrap();
+        assert_eq!(soon(&from, end()), Some(Some(free())));
+        assert!(t.elapsed() < Duration::from_secs(2));
+        for v in [Some(free()), None] { to.send(v).unwrap(); }
+        std::mem::drop(to);
+        // It's over early once all is said, and what's there counts even if it's late already.
+        assert_eq!(soon(&from, t), Some(None));
     }
     #[test]
     fn several_that_are_taken_back() {

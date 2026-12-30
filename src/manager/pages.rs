@@ -183,10 +183,10 @@ pub fn folded(n: usize) -> usize { n.checked_sub(FEW).filter(|r| *r > 1).unwrap_
 /// What the boxes are on.
 fn sheet(l: &Tone) -> El { col().w_full().px(12.0).py(2.0).radius(10.0).fill(l.fill) }
 /// Something that may go too: its box, what it is and how large.
-fn box_row(s: &Manager, l: &Tone, key: &str, on: bool, name: String, size: u64, act: Act) -> El {
+fn box_row(s: &Manager, l: &Tone, key: &str, on: bool, name: String, size: Option<u64>, act: Act) -> El {
     let tick = on.then(|| s.pics.sign(Sign::Tick, 12.0, 3.4));
     let mark = if on { row().size(16.0, 16.0).radius(5.0).center().fill(l.accent).child(picture(tick, 12.0, l.on)) } else { widgets::check(None, 16.0, l.accent, l.full, l.on).radius(5.0) };
-    row().key(key).label(&*name).w_full().py(7.5).gap(14.0).center_y().on_press(act).child(mark).child(t(name, l.ink).line(LINE).cut(Cut::Wrap(6)).grow(1.0)).child(small(qingqi::human_size(size), l.mute))
+    row().key(key).label(&*name).w_full().py(7.5).gap(14.0).center_y().on_press(act).child(mark).child(t(name, l.ink).line(LINE).cut(Cut::Wrap(6)).grow(1.0)).children(size.map(|n| small(qingqi::human_size(n), l.mute)))
 }
 /// What nobody needs any more then.
 fn spare(s: &Manager, l: &Tone, v: &Spare, on: bool) -> [El; 2] { [t("同时卸载不再使用的运行环境", l.ink).line(LINE), sheet(l).child(lit(s, l, "spare", (7.0, 0.0), 7.0, box_row(s, l, "spare", on, v.title.clone(), v.size, Act::Spare)))] }
@@ -212,7 +212,7 @@ pub fn leave(s: &Manager, p: &mut Painter, k: f32, l: &Tone, (w, h): (f32, f32),
             if !left.is_empty() {
                 let home = qingqi::home();
                 e = e.child(t("同时将残留文件移入回收站", l.ink).line(LINE)).child(sheet(l).children(left.iter().enumerate().map(|(n, (f, on))| {
-                    let one = box_row(s, l, &format!("left-{n}"), *on, super::left::shown(&home, &f.path), f.size, Act::Tick(n));
+                    let one = box_row(s, l, &format!("left-{n}"), *on, super::left::shown(&home, &f.path), Some(f.size), Act::Tick(n));
                     let one = if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) };
                     lit(s, l, &format!("left-{n}"), (7.0, 0.0), 7.0, one)
                 })));

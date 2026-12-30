@@ -2,10 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::io::{BufRead, Read};
+use std::io::{BufRead, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::ptr::null_mut;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::flat;
@@ -13,33 +14,85 @@ use crate::flat;
 /// How long it may take to find that out.
 const LONG: Duration = Duration::from_secs(20);
 
-/// What goes along with programs if the user agrees: in full names, for all users and for this one. What it's called, and how many bytes that frees.
+/// What goes along with programs if the user agrees: in full names, for all users and for this one. What it's called, and how many bytes that frees, once that's known.
 #[derive(Clone, Default, PartialEq, Debug)]
-pub struct Spare { pub refs: [Vec<String>; 2], pub title: String, pub size: u64 }
+pub struct Spare { pub refs: [Vec<String>; 2], pub title: String, pub size: Option<u64> }
 
-/// What nobody needs any more without all of these, each with whether it's only this user's. None if there's nothing, or if flatpak doesn't say.
-pub fn without(v: &[(String, bool)]) -> Option<Spare> {
-    let (mut all, mut base, mut more) = (Spare::default(), vec![], vec![]);
-    for user in [false, true] {
-        let ids: Vec<&str> = v.iter().filter(|p| p.1 == user && flat::is_id(&p.0)).map(|p| p.0.as_str()).collect();
-        if ids.is_empty() { continue; }
+/// What nobody needs any more without all of these, each with whether it's only this user's. Those of `gone` are to go before them, so they need nothing any more either. It's told twice: how much it frees takes longer, and may never be known. None if there's nothing, or if flatpak doesn't say.
+pub fn without(v: &[(String, bool)], gone: &[(String, bool)], tell: &dyn Fn(Option<Spare>)) {
+    fn of(v: &[(String, bool)], user: bool) -> impl Iterator<Item = &str> { v.iter().filter(move |p| p.1 == user && flat::is_id(&p.0)).map(|p| p.0.as_str()) }
+    let (to, from) = mpsc::channel();
+    let sides: Vec<bool> = [false, true].into_iter().filter(|u| of(v, *u).next().is_some()).collect();
+    for &user in &sides {
         let mut c = flat::us();
-        c.args(["--spare", flat::side(user)]).args(ids);
-        let said = flat::hear(c, LONG);
-        if !said.fine { continue; }
-        for l in said.out.lines() {
-            if let Some(n) = l.strip_prefix("size ") { all.size += n.parse().unwrap_or(0); continue; }
-            if !flat::is_full(l) { continue; }
-            let has = std::fs::read_to_string(flat::place_of(l, user).join("metadata")).is_ok_and(|m| m.lines().any(|l| l == "[ExtensionOf]"));
-            let (to, name) = if has { (&mut more, extra(l)) } else { (&mut base, called(l)) };
-            if !to.contains(&name) { to.push(name); }
-            all.refs[usize::from(user)].push(l.to_owned());
-        }
+        c.args(["--spare", flat::side(user)]).args(of(v, user)).arg("--").args(of(gone, user));
+        let to = to.clone();
+        std::thread::spawn(move || {
+            let (mut refs, all) = (vec![], to.clone());
+            flat::listen(c, LONG, move |l| if l == ALL { all.send((user, Said::Refs(std::mem::take(&mut refs)))).ok(); } else if let Some(n) = l.strip_prefix("size ") { all.send((user, Said::Size(n.parse().ok()))).ok(); } else if flat::is_full(l) { refs.push(l.to_owned()); });
+            to.send((user, Said::End)).ok();
+        });
     }
-    if all.refs.iter().all(Vec::is_empty) { return None; }
+    std::mem::drop(to);
+    let (mut refs, mut sizes, mut told) = ([None, None], [None, None], false);
+    for (user, s) in from {
+        let u = usize::from(user);
+        match s { Said::Refs(v) => refs[u] = Some(v), Said::Size(n) => sizes[u] = n, Said::End => { refs[u].get_or_insert_default(); } }
+        if !told && sides.iter().all(|u| refs[usize::from(*u)].is_some()) { told = true; tell(spare(&refs, None)); }
+    }
+    let size = [0, 1].iter().map(|u| if refs[*u].as_ref().is_none_or(Vec::is_empty) { Some(0) } else { sizes[*u] }).sum();
+    tell(spare(&refs, size));
+}
+/// What the helper says: which ones, how much that frees, and nothing more.
+enum Said { Refs(Vec<String>), Size(Option<u64>), End }
+/// It has named all of them.
+const ALL: &str = "all";
+fn spare(refs: &[Option<Vec<String>>; 2], size: Option<u64>) -> Option<Spare> {
+    let (mut base, mut more) = (vec![], vec![]);
+    let refs = [0, 1].map(|u| refs[u].clone().unwrap_or_default());
+    for (u, v) in refs.iter().enumerate() { for l in v {
+        let has = extends(&flat::says(l, u == 1)).is_some();
+        let (to, name) = if has { (&mut more, extra(l)) } else { (&mut base, called(l)) };
+        if !to.contains(&name) { to.push(name); }
+    } }
+    if refs.iter().all(Vec::is_empty) { return None; }
     // What belongs to a runtime goes without saying.
-    all.title = if base.is_empty() { format!("扩展 {}", some(&more)) } else { some(&base) };
-    Some(all)
+    let title = if base.is_empty() { format!("扩展 {}", some(&more)) } else { some(&base) };
+    Some(Spare { refs, title, size })
+}
+/// The groups of what one says about itself, each with its lines.
+fn groups(s: &str) -> impl Iterator<Item = (&str, impl Iterator<Item = (&str, &str)>)> { s.split("\n[").filter_map(|g| { let (n, all) = g.trim_start_matches('[').split_once(']')?; Some((n, all.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim())))) }) }
+/// What an extension says it's for, which may be nothing. None if it's not one.
+fn extends(s: &str) -> Option<String> { groups(s).find(|g| g.0 == "ExtensionOf").map(|mut g| g.1.find(|l| l.0 == "ref").map_or(String::new(), |l| l.1.to_owned())) }
+/// Whether that has a place for this extension, by what it says about itself. Not whether it's used there: that's enough to leave it alone.
+fn takes(full: &str, says: &str, what: &str) -> bool {
+    let (mut a, mut b) = (full.split('/').skip(1), what.split('/').skip(1));
+    let (Some(id), Some(branch), Some(own)) = (b.next(), b.nth(1), a.nth(2)) else { return false };
+    groups(says).any(|(n, lines)| {
+        let Some(n) = n.strip_prefix("Extension ").map(|n| n.split('@').next().unwrap_or(n)) else { return false };
+        let v: Vec<&str> = lines.filter(|l| l.0 == "version" || l.0 == "versions").flat_map(|l| l.1.split(';')).filter(|v| !v.is_empty()).collect();
+        id.strip_prefix(n).is_some_and(|r| r.is_empty() || r.starts_with('.')) && if v.is_empty() { branch == own } else { v.contains(&branch) }
+    })
+}
+/// Leaves out extensions that something else may still take. Flatpak only looks at one place at a time, but a runtime of all users can have an extension this user has installed. So one only goes with what it belongs to in the same place, or if there's nothing it could belong to. `going` isn't there any more by then.
+fn apart(user: bool, v: &mut Vec<String>, going: &HashSet<String>) {
+    let says: HashMap<String, Option<String>> = v.iter().map(|r| (r.clone(), extends(&flat::says(r, user)))).collect();
+    if says.values().all(Option::is_none) { return; }
+    let there: Vec<(bool, String, String)> = [false, true].into_iter().flat_map(|u| flat::all(u).into_iter().map(move |r| { let s = flat::says(&r, u); (u, r, s) })).filter(|t| t.0 != user || !going.contains(&t.1)).collect();
+    loop {
+        let now = v.clone();
+        v.retain(|r| {
+            let Some(of) = &says[r] else { return true };
+            let (mut with, mut left, mut other, mut twice) = (false, false, false, false);
+            for (u, t, s) in &there {
+                if t == r { twice |= *u != user; continue; }
+                if t != of && !takes(t, s, r) { continue; }
+                *(if *u != user { &mut other } else if now.contains(t) { &mut with } else { &mut left }) = true;
+            }
+            (with || !left) && (!other || twice)
+        });
+        if v.len() == now.len() { return; }
+    }
 }
 fn some(v: &[String]) -> String { if v.len() <= 3 { v.join("、") } else { format!("{} 等 {} 个", v[..2].join("、"), v.len()) } }
 /// `GNOME 51`, of `runtime/org.gnome.Platform/x86_64/51`.
@@ -181,25 +234,33 @@ fn freed(those: &[PathBuf], along: &[PathBuf]) -> u64 {
     files.values().filter(|f| f.0 + 1 >= f.1).filter_map(|f| f.2).sum()
 }
 
-/// What nobody needs without these, but somebody does with them, and how much it frees.
-fn find(l: &Library, user: bool, ids: &[String]) -> Result<(Vec<String>, u64), String> {
-    let own: Vec<String> = ids.iter().flat_map(|i| flat::own(i, user)).collect();
+/// What nobody needs without these, but somebody does with them, and then all else that's gone by then. Those of `gone` go first.
+fn find(l: &Library, user: bool, ids: &[String], gone: &[String]) -> Result<(Vec<String>, HashSet<String>), String> {
+    let of = |v: &[String]| v.iter().flat_map(|i| flat::own(i, user)).collect::<Vec<_>>();
+    let (own, gone) = (of(ids), of(gone));
     if own.is_empty() { return Ok(Default::default()); }
+    let all = [&own[..], &gone].concat();
     // Most of the time that's all there's to know.
-    let mut v = l.unused(user, &own, &[])?;
+    let mut v = l.unused(user, &all, &[])?;
     if v.is_empty() { return Ok(Default::default()); }
-    let not: HashSet<String> = l.unused(user, &[], &[])?.into_iter().collect();
-    let along: HashSet<String> = own.iter().flat_map(|r| l.along(user, r)).collect();
-    v.retain(|r| !not.contains(r) && !along.contains(r));
-    let at = |r: &String| flat::place_of(r, user);
-    let size = freed(&v.iter().map(at).collect::<Vec<_>>(), &own.iter().chain(&along).map(at).collect::<Vec<_>>());
-    Ok((v, size))
+    let not: HashSet<String> = l.unused(user, &gone, &[])?.into_iter().collect();
+    let going: HashSet<String> = all.iter().flat_map(|r| l.along(user, r)).chain(all.iter().cloned()).collect();
+    v.retain(|r| !not.contains(r) && !going.contains(r));
+    apart(user, &mut v, &going);
+    Ok((v, going))
 }
 /// The helper that finds that out.
 pub fn serve(mut a: impl Iterator<Item = String>) -> i32 {
-    let (user, ids) = (a.next().as_deref() == Some(flat::side(true)), a.collect::<Vec<_>>());
-    match Library::open().ok_or("libflatpak".into()).and_then(|l| find(&l, user, &ids)) {
-        Ok((v, size)) => { for r in v { println!("{r}"); } println!("size {size}"); 0 }
+    let (user, ids, gone) = (a.next().as_deref() == Some(flat::side(true)), a.by_ref().take_while(|a| a != "--").collect::<Vec<_>>(), a.collect::<Vec<_>>());
+    match Library::open().ok_or("libflatpak".into()).and_then(|l| find(&l, user, &ids, &gone)) {
+        Ok((v, going)) => {
+            // Each file has to be looked at for the size. With a slow disk that takes long, and it's worth less than the rest.
+            println!("{}{ALL}", v.iter().map(|r| format!("{r}\n")).collect::<String>());
+            std::io::stdout().flush().ok();
+            let at = |r: &String| flat::place_of(r, user);
+            println!("size {}", freed(&v.iter().map(at).collect::<Vec<_>>(), &going.iter().map(at).collect::<Vec<_>>()));
+            0
+        }
         Err(e) => { eprintln!("{e}"); 1 }
     }
 }
@@ -234,6 +295,7 @@ fn still(l: &Library, user: bool, those: &[String], with: &[(String, String)]) -
     let mut v = l.unused(user, &[], &[])?;
     v.retain(|r| those.contains(r));
     if !v.is_empty() && !with.is_empty() { let then = l.unused(user, &[], with)?; v.retain(|r| then.contains(r)); }
+    apart(user, &mut v, &HashSet::new());
     Ok(v)
 }
 /// What it's told then: which may go, and what those that are still to come say about themselves.
@@ -265,6 +327,42 @@ mod tests {
         let (those, with) = (vec!["runtime/a/b/c".to_owned(), "x".into()], vec![("app/a".to_owned(), "[A]\ntake no\n\nü".to_owned()), ("app/b".into(), String::new()), ("app/c".into(), "z".into())]);
         assert_eq!(read(&told(&those, &with)), (those, with));
         assert_eq!((read(b""), read(b"take a"), read(b"with 99 a\nb"), read(b"nonsense\nwith x\n")), ((vec![], vec![]), (vec![], vec![]), (vec![], vec![("a".into(), "b".into())]), (vec![], vec![])));
+    }
+    #[test]
+    fn what_an_extension_belongs_to() {
+        let says = "[Runtime]\nname=x\n\n[Extension org.x.GL]\nversions = 26.08;1.4\nversion=1.4\n[Extension org.x.Lang@b]\ndirectory=[a]\n[Extension org.x.Old]\nversion = 2\n";
+        let of = |r: &str| takes("runtime/org.x.Base/x86_64/5", says, &format!("runtime/{}", r.replacen(' ', "/x86_64/", 1)));
+        assert_eq!(["org.x.GL.nvidia 1.4", "org.x.GL 26.08", "org.x.GL.nvidia 5", "org.x.GLX 1.4", "org.x.Lang 5", "org.x.Lang 4", "org.x.Old 2", "org.x.Old 5"].map(of), [true, true, false, false, true, false, true, false]);
+        assert_eq!((extends("[Runtime]\nref=a\n[ExtensionOf]\nref = b\n"), extends("[ExtensionOf]"), extends("[Runtime]\nref=a"), extends("")), (Some("b".into()), Some(String::new()), None, None));
+    }
+    /// A disk may take so long for the size that it's never known. That's no reason to leave out the rest.
+    #[test]
+    fn it_is_told_before_its_size() {
+        let r = ["runtime/org.gnome.Platform/x86_64/51", "runtime/org.kde.Platform/x86_64/6.10"];
+        let of = |helps: &str, v: &[(&str, bool)]| {
+            let d = flat::tests::stand_in(&[("helps", helps)]);
+            let told = std::cell::RefCell::new(vec![]);
+            without(&v.iter().map(|p| (p.0.to_owned(), p.1)).collect::<Vec<_>>(), &[("org.x.Gone".into(), true)], &|s| told.borrow_mut().push(s.map(|s| (s.title, s.refs.map(|r| r.len()), s.size))));
+            (told.into_inner(), std::fs::read_to_string(d.path().join("asked")).unwrap())
+        };
+        let (a, one) = ("org.x.A", [("org.x.A", true)]);
+        let (gnome, says) = (|n| Some(("GNOME 51".to_owned(), [0, 1], n)), format!("echo {}; echo all; ", r[0]));
+        assert_eq!(of(&format!("{says}echo size 7"), &one), (vec![gnome(None), gnome(Some(7))], "--spare --user org.x.A -- org.x.Gone\n".into()));
+        assert_eq!(of(&format!("{says}exit 1"), &one).0, vec![gnome(None), gnome(None)]);
+        // Half of it isn't all of it.
+        for h in [format!("echo {}; exit 1", r[0]), "exit 1".into(), "echo all; echo size 0".into()] { assert_eq!(of(&h, &one).0, vec![None, None], "{h}"); }
+        // Those of all users and of this one are asked for apart, and one of them may fail.
+        let both = [(a, true), (a, false)];
+        let two = |n: &str| format!("[ $2 = --user ] && {{ {says}echo size 7; }} || {{ echo {}; echo all; {n}; }}", r[1]);
+        assert_eq!(of(&two("echo size 5"), &both).0, [None, Some(12)].map(|n| Some(("KDE 6.10、GNOME 51".to_owned(), [1, 1], n))));
+        assert_eq!(of(&two("exit 1"), &both).0[1].as_ref().unwrap().2, None);
+        assert_eq!(of(&format!("[ $2 = --system ] && exit 1; {says}echo size 7"), &both).0, vec![gnome(None), gnome(Some(7))]);
+        // What's been said until it takes too long counts.
+        let v = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let (w, mut c) = (v.clone(), std::process::Command::new("/bin/sh"));
+        c.args(["-c", "echo a; echo b; printf c; exec sleep 9"]);
+        flat::listen(c, Duration::from_millis(400), move |l| w.lock().unwrap().push(l.to_owned()));
+        assert_eq!(*v.lock().unwrap(), ["a", "b"]);
     }
     /// Files that somebody else still has stay on the disk.
     #[test]
@@ -304,7 +402,9 @@ mod tests {
         }
         let l = Library::open().unwrap();
         let short = |v: Vec<String>| { let mut v: Vec<String> = v.iter().map(|r| r.replace("runtime/org.t.", "").replace("/x86_64/", " ").replace("/aarch64/", " ")).collect(); v.sort(); v.join(", ") };
-        let of = |ids: &[&str]| { let (v, n) = find(&l, true, &ids.iter().map(|i| format!("org.a.{i}")).collect::<Vec<_>>()).unwrap(); assert_eq!(v.is_empty(), n == 0); short(v) };
+        let names = |ids: &[&str]| ids.iter().map(|i| format!("org.a.{i}")).collect::<Vec<_>>();
+        let after = |ids: &[&str], gone: &[&str]| short(find(&l, true, &names(ids), &names(gone)).unwrap().0);
+        let of = |ids: &[&str]| after(ids, &[]);
         let run = |a: &[&str]| assert!(std::process::Command::new("flatpak").args(a).output().unwrap().status.success(), "{a:?}");
         let full = |s: &str| format!("runtime/org.t.{}", s.replace(' ', &format!("/{}/", std::env::consts::ARCH)));
         // Two run on the first, one on the second. Both have the same extension, and one has its own.
@@ -313,6 +413,15 @@ mod tests {
         // What nobody looks after goes like the rest, and what nobody has needed before isn't counted. The languages of a program are its own.
         assert_eq!(of(&["Aged"]), "Old 1");
         for (pin, left) in [("Platform 2", ""), ("GL.default 9", "Platform 2")] { run(&["pin", "--user", &full(pin)]); assert_eq!(of(&["Three"]), left, "{pin}"); run(&["pin", "--user", "--remove", &full(pin)]); }
+        // One that's to go already needs nothing any more, and what only that one had isn't what this one frees.
+        assert_eq!((after(&["One"], &["Two"]), after(&["One"], &["Three"]), after(&["None"], &["One", "Two"])), ("Codecs 9, Platform 1, Platform.Locale 1".into(), String::new(), String::new()));
+        // A runtime of all users may take an extension this user has, unless there's one for it there.
+        let sys = |r: &str, says: &str| { let p = flat::place_of(&full(r), false); std::fs::create_dir_all(&p).unwrap(); std::fs::write(p.join("metadata"), says).unwrap(); };
+        sys("Platform 7", "[Runtime]\nname=org.t.Platform\n[Extension org.t.GL@new]\nversions = 8;9\nsubdirectories=true\n");
+        assert_eq!(of(&["One", "Two", "Three"]), "Codecs 9, Platform 1, Platform 2, Platform.Locale 1");
+        assert_eq!(short(still(&l, true, &["Unneeded 1", "GL.default 9"].map(&full), &[]).unwrap()), "Unneeded 1");
+        sys("GL.default 9", "[ExtensionOf]\n");
+        assert_eq!(of(&["One", "Two", "Three"]), "Codecs 9, GL.default 9, Platform 1, Platform 2, Platform.Locale 1");
         // The program goes first, and what's agreed to only if nobody needs it then, nor what's still to come.
         let own = |n: &str| flat::own(&format!("org.a.{n}"), true);
         let those = ["Platform 2", "Platform 1", "Unneeded 1"].map(&full);
