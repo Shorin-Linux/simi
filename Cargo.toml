@@ -1,6 +1,6 @@
 [package]
 name = "simi"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Installs a downloaded package file, or what fits this system in its place"
