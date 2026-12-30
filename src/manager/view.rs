@@ -131,7 +131,7 @@ pub fn button(s: &Manager, l: &Tone, key: &str, label: &str, how: Kindly, act: A
         Kindly::Off => (l.fill, l.mute),
         _ => (if hot { l.full } else { l.fill }, match how { Kindly::Red => l.red, Kindly::Card => l.accent, _ => l.ink }),
     };
-    let label_ = if matches!(how, Kindly::Main | Kindly::Gone | Kindly::Card) { t(label, ink).bold() } else { t(label, ink) };
+    let label_ = if on || matches!(how, Kindly::Main | Kindly::Gone) { t(label, ink).bold() } else { t(label, ink) };
     let e = row().key(key).label(label).h(if on { 32.0 } else { 38.0 }).px(if on { 13.0 } else { 16.0 }).radius(if on { 10.0 } else { 12.0 }).center().gap(7.0).fill(back).on_press(act).child(label_);
     // A coloured one gets a little lighter.
     if matches!(how, Kindly::Main | Kindly::Gone) { e.hover([255, 255, 255, 18]) } else { e }
