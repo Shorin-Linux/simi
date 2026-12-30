@@ -142,7 +142,7 @@ dependencies = [
 [[package]]
 name = "qingqi"
 version = "0.1.0"
-source = "git+https://github.com/Shorin-Linux/qingqi?rev=4be9fa9433d8afcaf939e0b542cc2b311d403cac#4be9fa9433d8afcaf939e0b542cc2b311d403cac"
+source = "git+https://github.com/Shorin-Linux/qingqi?rev=96eaa14511f4b9035fc79e9d074186ba5aad2884#96eaa14511f4b9035fc79e9d074186ba5aad2884"
 dependencies = [
  "ash",
  "libc",
@@ -156,7 +156,7 @@ dependencies = [
 [[package]]
 name = "qingqi-core"
 version = "0.1.0"
-source = "git+https://github.com/Shorin-Linux/qingqi?rev=4be9fa9433d8afcaf939e0b542cc2b311d403cac#4be9fa9433d8afcaf939e0b542cc2b311d403cac"
+source = "git+https://github.com/Shorin-Linux/qingqi?rev=96eaa14511f4b9035fc79e9d074186ba5aad2884#96eaa14511f4b9035fc79e9d074186ba5aad2884"
 dependencies = [
  "libc",
  "percent-encoding",
@@ -215,7 +215,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "simaur"
 version = "0.1.0"
-source = "git+https://github.com/Shorin-Linux/simaur?rev=d700d47ee968122db4fe29b1c7ef3c23d91264ad#d700d47ee968122db4fe29b1c7ef3c23d91264ad"
+source = "git+https://github.com/Shorin-Linux/simaur?rev=1ae2a48891dda3907ff93a3a0289ba00d0ab2ec5#1ae2a48891dda3907ff93a3a0289ba00d0ab2ec5"
 dependencies = [
  "libc",
 ]
