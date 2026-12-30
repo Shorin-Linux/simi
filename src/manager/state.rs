@@ -65,7 +65,7 @@ pub struct Manager {
     pub tab: Tab, pub words: TextEdit, pub finding: bool, /** What's searched for. */ pub sought: Vec<String>,
     /** What the list shows, and whether that has to be worked out again. */ pub items: Vec<u32>, stale: bool, /** Counts the lists, so that a frame knows whether it's still the same. */ pub turns: u32, /** The next list begins at its top. */ pub top: bool, /** What was in sight when another list came. */ stay: Option<Stay>, /** From which place in the list to which that went. */ pub shift: Option<(usize, usize)>,
     /** The one that's shown at the right, as it is in the list. */ pub at: Option<u32>, /** Sources that were chosen instead of the first. */ picked: HashMap<u32, u32>,
-    /** What's ticked, in that order. */ pub chosen: Vec<u32>, /** All of them are shown. */ pub full: bool,
+    /** What's ticked, in that order. */ pub chosen: Vec<u32>, /** Those that were ticked and aren't in the list while the rest of it is still on its way: whether it's flatpak's, where it's from, and its name. */ gone: Vec<(bool, String, String)>, /** All of them are shown. */ pub full: bool,
     liked: Vec<Liked>, pub hot: Vec<u32>, /** Flathub is being asked. */ pub asking: bool,
     pub dialog: Option<Dialog>, /** What the dialog about a file is about. */ pub file: Option<File>, /** Somebody is choosing one. */ choosing: bool, pub menu: Option<Menu>, /** Something is held over the window. */ pub dropping: bool, /** What's filled in in the settings. */ pub setup: Option<Setup>,
     pub ui: super::input::Ui, pub picks: super::pick::Picks,
@@ -80,7 +80,7 @@ impl Manager {
         let ui = super::input::Ui::new(&prefs, began);
         Manager {
             picks: Default::default(), tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helpers), theme, prefs, stock: Stock::new(nothing(), vec![], Default::default()), blank: true, bare: true, busy: true, missed: false, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false, stay: None, shift: None,
-            at: None, picked: HashMap::new(), chosen: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, setup: None, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: vec![], reading: None, seen: vec![], judged: vec![], cache, to, from, waker, work, menus: Cell::new(0),
+            at: None, picked: HashMap::new(), chosen: vec![], gone: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, setup: None, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: vec![], reading: None, seen: vec![], judged: vec![], cache, to, from, waker, work, menus: Cell::new(0),
         }
     }
     /// Once the window is there: looks whether the list is still what it should be, and goes on noticing what changes.
@@ -100,7 +100,7 @@ impl Manager {
             Msg::News(News::Over) => self.settle_tasks(),
             Msg::Job(id, n) => self.job_news(id, n),
             Msg::Looked(l) => self.looked(l),
-            Msg::News(News::Done(missed)) => { self.stale |= self.is_early(); (self.busy, self.missed) = (false, missed); }
+            Msg::News(News::Done(missed)) => { self.stale |= self.is_early(); (self.busy, self.missed) = (false, missed); self.gone.clear(); }
             Msg::Popular(r) => { self.asking = false; if let Ok(v) = r { self.liked = v; self.warm(); } }
             Msg::Picture(g) => self.pics.take(g),
             Msg::Changed => self.ask(Ask::Look),
@@ -135,7 +135,10 @@ impl Manager {
         };
         for i in was.keys() { again(*i); }
         self.at = self.at.and_then(&mut again);
-        let chosen: Vec<u32> = self.chosen.iter().filter_map(|i| again(*i)).collect();
+        let mut chosen: Vec<u32> = self.chosen.iter().filter_map(|i| again(*i)).collect();
+        // Until all of it is there one may be missing that comes back. It isn't ticked meanwhile, so nothing happens to it.
+        for (flat, from, name) in std::mem::take(&mut self.gone) { match self.stock.like(flat, &from, &name) { Some(i) if !chosen.contains(&i) => chosen.push(i), Some(_) => {} None => self.gone.push((flat, from, name)) } }
+        if self.busy { self.gone.extend(self.chosen.iter().filter(|i| self.stock.again(&old, **i).is_none()).map(|i| (old.kind(*i) == Kind::Flat, old.from(*i).to_owned(), old.name(*i).to_owned()))); }
         let is_shown = matches!(self.tab, Tab::Get(_) | Tab::Hot) || self.is_searching() && self.tab != Tab::Has;
         let to = |i: u32| self.stock.again(&old, i).map(|n| if cards { self.stock.main(n) } else { n });
         // Two may come before anything is drawn.
@@ -255,7 +258,7 @@ impl Manager {
         self.forget_shown();
         self.close();
         (self.at, self.finding, self.stale, self.top) = (None, false, true, true);
-        self.chosen.clear();
+        self.untick();
         self.words = seek::field();
         if t == Tab::Hot { self.ui.tried = false; self.warm(); }
     }
@@ -277,7 +280,7 @@ impl Manager {
         self.stay = None;
         self.close();
         self.stale = true;
-        self.chosen.clear();
+        self.untick();
         self.ui.reveal = true;
         self.prefs.save();
     }
@@ -293,6 +296,7 @@ impl Manager {
         if self.is_searching() { (self.stale, self.top) = (true, true); }
         (self.words, self.finding) = (seek::field(), false);
     }
+    pub fn untick(&mut self) { self.chosen.clear(); self.gone.clear(); }
     pub fn mark(&mut self, i: u32) { if let Some(n) = self.chosen.iter().position(|c| *c == i) { self.chosen.remove(n); } else if self.can_mark(i) { self.chosen.push(i); } }
     pub fn aim(&mut self, i: u32) { if self.at != Some(i) || self.loose.is_some() { self.forget_shown(); self.stay(); self.at = Some(i); self.ui.side.to(0.0); self.ui.side.bar.turn(); } }
 

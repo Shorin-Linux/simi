@@ -119,10 +119,13 @@ impl Stock {
     }
     /// The same package in this list, after another one was made.
     pub fn again(&self, old: &Stock, i: u32) -> Option<u32> {
-        let (kind, from, name) = (old.kind(i), old.from(i), old.name(i));
-        let mut v: Vec<u32> = self.shelf.look(kind == Kind::Flat, name).collect();
+        self.like(old.kind(i) == Kind::Flat, old.from(i), old.name(i))
+    }
+    /// The package by that name, from there if it can be.
+    pub fn like(&self, flat: bool, from: &str, name: &str) -> Option<u32> {
+        let mut v: Vec<u32> = self.shelf.look(flat, name).collect();
         v.sort_by_key(|i| self.from(*i) != from);
-        v.first().copied().or_else(|| self.more.look(kind == Kind::Flat, name).next().map(|i| MORE + i)).or_else(|| self.part(name))
+        v.first().copied().or_else(|| self.more.look(flat, name).next().map(|i| MORE + i)).or_else(|| self.part(name))
     }
     fn part(&self, name: &str) -> Option<u32> { self.under.iter().position(|o| o.name == name).map(|n| PARTS + n as u32) }
     pub fn find(&self, flat: bool, name: &str) -> Option<u32> { self.shelf.look(flat, name).next().or_else(|| self.more.look(flat, name).next().map(|i| MORE + i)).or_else(|| self.part(name).filter(|_| flat)) }

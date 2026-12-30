@@ -33,7 +33,7 @@ const MISSED: &str = "missed";
 /// So long nobody is asked again after that, unless the user wants it now.
 const WAIT: Duration = Duration::from_secs(300);
 const POPULAR: &str = "popular";
-/// Which list of all names was seen last.
+/// Which list of all names was seen last, and in the next line which files were made with it.
 const NAMES: &str = "names.tag";
 /// So long it's believed that a list of the same size is the same one.
 const WEEK: Duration = Duration::from_secs(7 * 86400);
@@ -129,9 +129,8 @@ fn official(cache: &Path, new: &mut bool) -> Result<(), Miss> {
 /// Each is there for everybody as soon as it has come: whatever lists meet, what's unsafe in one of them is unsafe, and what's in none isn't shown.
 fn vaur(cache: &Path, new: &mut bool, early: &dyn Fn()) -> Result<(), Miss> {
     let [safe, bad, rest] = [0, 1, 2].map(|n| Aur::Vaur.lists()[n]);
-    let (one, two, three, names, tag, seen) = (Part::of(cache, safe), Part::of(cache, bad), Part::of(cache, rest), Part::of(cache, "names.gz"), Part::of(cache, NAMES), cache.join(NAMES));
-    // The tag stands for all three. Without it they're made again.
-    let mut put = |p: Part, name: &str| { std::fs::remove_file(&seen).ok(); p.done(cache, name)?; *new = true; Ok::<(), Miss>(()) };
+    let (one, two, three, names, tag, seen) = (Part::of(cache, safe), Part::of(cache, bad), Part::of(cache, rest), Part::of(cache, "names.gz"), Part::of(cache, NAMES), Part::of(cache, "names.seen"));
+    let mut put = |p: Part, name: &str| { p.done(cache, name)?; *new = true; Ok::<(), Miss>(()) };
     let (old, list) = (cache.join(safe), format!("{VAUR}/packages-meta-v1.json.gz"));
     // It can't be asked whether that has changed, but only how large it is. As two may happen to be of the same size, that only counts for some days.
     let same = !is_old(&old, WEEK) && web::size(&list, SHORT).is_some_and(|n| old.metadata().is_ok_and(|m| m.len() == n)) && is_whole(&old);
@@ -149,23 +148,31 @@ fn vaur(cache: &Path, new: &mut bool, early: &dyn Fn()) -> Result<(), Miss> {
     unsafe_ones(cache, &two)?;
     if !std::fs::read(&two.0).is_ok_and(|b| std::fs::read(cache.join(bad)).is_ok_and(|o| o == b)) { put(two, bad)?; }
     let all = format!("{AUR}/packages.gz");
-    let known = seen.is_file() && cache.join(rest).is_file();
-    web::list(&all, &names.0, MOST, LONG, known.then_some(seen.as_path()), Some(&tag.0))?;
+    let (old, bad, rest_at) = (old, cache.join(bad), cache.join(rest));
+    // Another window may put its own in between. Then these aren't the files that belong to the tag, and they're made again.
+    let known = std::fs::read_to_string(cache.join(NAMES)).ok().and_then(|s| { let (t, of) = s.split_once('\n')?; (of == which(&[&old, &bad, &rest_at])?).then(|| std::fs::write(&seen.0, t).ok())? }).is_some();
+    web::list(&all, &names.0, MOST, LONG, known.then_some(seen.0.as_path()), Some(&tag.0))?;
     // Nothing new anywhere.
     if known && names.0.metadata().map_or(0, |m| m.len()) == 0 { return Ok(()); }
 
-    let new = sifted(&[&old, &cache.join(bad), &names.0]).ok_or(Miss::Server)?;
+    // Before they're read: if they're others by then, it doesn't fit, and not the other way round.
+    let of = which(&[&old, &bad]);
+    let new = sifted(&[&old, &bad, &names.0]).ok_or(Miss::Server)?;
     let new = String::from_utf8_lossy(&new);
-    let whole = unrated(&new.lines().filter(|n| is_name(n)).collect::<Vec<_>>(), &cache.join(rest), &three.0, |v| web::ask(&format!("{AUR}/rpc/v5/info"), &v.iter().map(|n| ("arg[]", *n)).collect::<Vec<_>>(), ANSWER, SHORT));
+    let whole = unrated(&new.lines().filter(|n| is_name(n)).collect::<Vec<_>>(), &rest_at, &three.0, |v| web::ask(&format!("{AUR}/rpc/v5/info"), &v.iter().map(|n| ("arg[]", *n)).collect::<Vec<_>>(), ANSWER, SHORT));
+    let of = of.zip(which(&[&three.0])).map(|(a, b)| a + &b);
     whole.map_err(|_| Miss::Down).and_then(|r| { put(three, rest)?; r })?;
-    tag.done(cache, NAMES).ok();
+    if let (Some(of), Ok(t)) = (of, std::fs::read_to_string(&tag.0)) && std::fs::write(&tag.0, format!("{}\n{of}", t.trim())).is_ok() { tag.done(cache, NAMES).ok(); }
     Ok(())
 }
+/// Which files these are, whatever they're called. None if one isn't there.
+fn which(files: &[&Path]) -> Option<String> { use std::os::unix::fs::MetadataExt; files.iter().map(|p| p.metadata().ok().map(|m| format!("{} {} {}.{} ", m.ino(), m.len(), m.mtime(), m.mtime_nsec()))).collect() }
 /// Asks about these, several questions at a time, and writes what comes into a new list. Where nothing comes it's what the old one has about them. The error inside says that something is missing.
 fn unrated(names: &[&str], old: &Path, to: &Path, ask: impl Fn(&[&str]) -> Result<Vec<u8>, Miss> + Sync) -> std::io::Result<Result<(), Miss>> {
     use std::sync::Mutex;
     let f = Mutex::new((std::fs::File::create(to)?, ANSWERS, names.chunks(ASKED), vec![], None));
-    let good = |b: &[u8]| Json::read(&String::from_utf8_lossy(b)).is_some_and(|j| matches!(j.get("results"), Some(Json::List(_))));
+    // It says that it's an error as if it was an answer, with nothing in it.
+    let good = |b: &[u8]| Json::read(&String::from_utf8_lossy(b)).is_some_and(|j| j.text("type") != Some("error") && matches!(j.get("results"), Some(Json::List(_))));
     std::thread::scope(|s| for _ in 0..AT_ONCE.min(names.len().div_ceil(ASKED)) { s.spawn(|| loop {
         let Some(c) = f.lock().ok().and_then(|mut f| f.2.next()) else { return };
         let r = ask(c).and_then(|b| if good(&b) { Ok(b) } else { Err(Miss::Server) });
@@ -305,7 +312,7 @@ mod tests {
         assert_eq!(unrated(&names, &old, &old, slowly).unwrap(), Ok(()));
         assert_eq!((read(&old).len(), asked.load(SeqCst), most.load(SeqCst)), (names.len(), 9, AT_ONCE));
         // One is refused, and one gets something else. Those are known from before.
-        let one = |v: &[&str]| if v.contains(&"p250") { Err(Miss::Server) } else if v.contains(&"p700") { Ok(b"{\"type\":\"error\"}".to_vec()) } else { Ok(answer(v, "2")) };
+        let one = |v: &[&str]| if v.contains(&"p250") { Err(Miss::Server) } else if v.contains(&"p700") { Ok(br#"{"error":"Too many requests.","resultcount":0,"results":[],"type":"error","version":5}"#.to_vec()) } else { Ok(answer(v, "2")) };
         assert_eq!(unrated(&names, &old, &to, one).unwrap(), Err(Miss::Server));
         let v = read(&to);
         assert_eq!((v.len(), v.values().filter(|v| *v == "1").count(), &*v["p250"], &*v["p700"], &*v["p900"]), (names.len(), ASKED * 2, "1", "1", "2"));
@@ -317,6 +324,19 @@ mod tests {
         assert_eq!(unrated(&names, &d.path().join("none"), &to, one).unwrap(), Err(Miss::Server));
         assert_eq!(read(&to).len(), names.len() - ASKED * 2);
         assert_eq!((unrated(&[], &old, &to, one).unwrap(), read(&to).len()), (Ok(()), 0));
+    }
+    /// By another name it's the same file, and another one in its place isn't.
+    #[test]
+    fn a_file_is_known_again() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("a"), d.path().join("b"));
+        std::fs::write(&a, "x").unwrap();
+        let was = which(&[&a]).unwrap();
+        std::fs::rename(&a, &b).unwrap();
+        assert!(which(&[&b]).unwrap() == was && which(&[&a, &b]).is_none());
+        std::fs::write(&a, "x").unwrap();
+        std::fs::rename(&a, &b).unwrap();
+        assert!(which(&[&b]).unwrap() != was);
     }
     #[test]
     fn the_first_time_is_known() {

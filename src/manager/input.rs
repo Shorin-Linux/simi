@@ -153,7 +153,7 @@ impl Manager {
             Act::Item(i) => { if !self.is_searching() { self.finding = false; } self.aim(i); }
             Act::Get(i) => self.install(i), Act::Open(i) => self.open(i), Act::Renew(i) => self.renew(i),
             Act::Mark(i) | Act::Unmark(i) => self.mark(i),
-            Act::Clear => self.chosen.clear(), Act::Full => { self.full ^= true; self.ui.chips.to(0.0); } Act::Many => self.many(),
+            Act::Clear => self.untick(), Act::Full => { self.full ^= true; self.ui.chips.to(0.0); } Act::Many => self.many(),
             Act::Source => { let v = menu::sources(self); self.menu_by("source", v, 152.0, true); }
             Act::Read => self.read(), Act::Sheet(n) => self.turn_sheet(n), Act::Remove => self.remove(), Act::Start => if let Some(i) = self.now() { self.open(i); },
             Act::Install => if let Some(i) = self.now() { self.work(Job::Install(vec![i])); },
@@ -423,7 +423,7 @@ impl Manager {
     fn pasted(&mut self, t: &str) -> bool { let t = t.lines().next().unwrap_or("").trim(); let Some((e, _)) = self.edit().filter(|_| !t.is_empty()) else { return false }; e.insert(t); true }
     /// One step back: out of the dialog, the search, what's chosen, and to all programs.
     fn back(&mut self) {
-        if self.panel { self.panel(false, None); } else if self.dialog.is_some() { self.close(); } else if let Some(id) = self.shown_task().filter(|t| matches!(t.at, At::Ask(_) | At::Decide(_) | At::Review(_))).map(|t| t.id) { self.stop_task(id); } else if self.finding { self.stop_finding(); } else if !self.chosen.is_empty() { self.chosen.clear(); self.full = false; } else if self.tab != Tab::Get(0) { self.go(Tab::Get(0)); }
+        if self.panel { self.panel(false, None); } else if self.dialog.is_some() { self.close(); } else if let Some(id) = self.shown_task().filter(|t| matches!(t.at, At::Ask(_) | At::Decide(_) | At::Review(_))).map(|t| t.id) { self.stop_task(id); } else if self.finding { self.stop_finding(); } else if !self.chosen.is_empty() { self.untick(); self.full = false; } else if self.tab != Tab::Get(0) { self.go(Tab::Get(0)); }
     }
     /// What's asked about goes, if there was time to read that.
     pub fn yes(&mut self) {
@@ -781,6 +781,35 @@ pub mod tests {
             s.settle();
             assert_eq!(names(&s).split(' ').take(4).collect::<Vec<_>>(), ["a", "b", "c", "d"]);
         }
+    }
+    /// VAUR is back, and for a moment there's only what it takes for safe. What was ticked comes back with the rest, unless it's dangerous.
+    #[test]
+    fn ticks_wait_for_the_rest() {
+        use super::super::stock::tests::listed;
+        let come = |s: &mut Manager, v: &[(&str, u8)]| { s.take(Msg::News(News::Stock(Box::new(listed(v)), true))); s.settle(); };
+        let ticked = |s: &Manager| s.chosen.iter().map(|i| s.stock.name(*i).to_owned()).collect::<Vec<_>>().join(" ");
+        let (all, some) = ([("a", 0), ("b", 1), ("c", 1)], [("a", 0), ("c", 1)]);
+        let mut s = manager(View::List);
+        let start = |s: &mut Manager| { s.busy = true; come(s, &all); s.untick(); for n in ["b", "a"] { let i = s.stock.find(false, n).unwrap(); s.mark(i); } come(s, &some); assert_eq!(ticked(s), "a"); };
+        start(&mut s);
+        come(&mut s, &some);
+        come(&mut s, &all);
+        assert_eq!(ticked(&s), "a b");
+        // Somebody has unticked all of them, or it didn't come after all.
+        start(&mut s);
+        s.untick();
+        come(&mut s, &all);
+        assert_eq!(ticked(&s), "");
+        start(&mut s);
+        s.take(Msg::News(News::Done(false)));
+        come(&mut s, &all);
+        assert_eq!(ticked(&s), "a");
+        // Nothing is on its way: it's gone.
+        s.untick();
+        s.mark(s.stock.find(false, "b").unwrap());
+        come(&mut s, &some);
+        come(&mut s, &all);
+        assert_eq!(ticked(&s), "");
     }
     /// The numbers of programs are others then: a press doesn't end on another one than it began on.
     #[test]
