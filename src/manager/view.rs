@@ -163,7 +163,7 @@ pub fn view(s: &Manager, p: &mut Painter, k: f32, (w, h): (f32, f32), room: &Roo
     if let Some(d) = s.dialog { e = e.child(dialog(s, l, d, (w, h)).shown(f.0.shown())); }
     e = e.children(f.0.old());
     // It's there at once, and only takes a moment to go.
-    if s.panel { e = e.child(super::pages::panel(s, l, (w, h))); }
+    if s.panel { e = e.child(super::pages::panel(s, l, (w, h))); } else { super::pages::ask_icons(s, h); }
     e.children(f.2.old())
 }
 

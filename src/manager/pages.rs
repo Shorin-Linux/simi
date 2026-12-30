@@ -31,6 +31,7 @@ const ENDS: f32 = 38.0;
 /// The list of jobs: how wide it is, how far from the top and from the right, how high one is, what's around them, and what's left free below it.
 const PANEL: (f32, f32, f32) = (340.0, 50.0, 10.0);
 const ONE: f32 = 54.0;
+const SMALL_ICON: f32 = 32.0;
 const PAD: f32 = 6.0;
 const FREE: f32 = 66.0;
 /// So many of those that go along are named at first.
@@ -183,6 +184,12 @@ pub fn switch(s: &Manager, l: &Tone) -> Option<El> {
 }
 /// How high the list of jobs is: all of it, and what's seen of it.
 pub fn panel_high(s: &Manager, h: f32) -> (f32, f32) { let all = (s.tasks.len() + s.over.len()) as f32 * ONE; (all, all.min(h - FREE - PAD * 2.0)) }
+/// Has the icons of those that can be seen in it ready before it opens.
+pub fn ask_icons(s: &Manager, h: f32) {
+    let on = s.tasks.iter().filter_map(|t| Some((whose(s, t).0?, if t.is_on() { SMALL_ICON * BUSY } else { SMALL_ICON })));
+    let old = s.over.iter().filter_map(|o| Some((s.stock.find(o.name.0, &o.name.1)?, SMALL_ICON)));
+    for (i, size) in on.chain(old).take((panel_high(s, h).1 / ONE).ceil() as usize) { s.pics.of(&s.stock, i, size); }
+}
 pub fn panel(s: &Manager, l: &Tone, (w, h): (f32, f32)) -> El {
     let (wide, high) = (PANEL.0.min(w - PANEL.2 * 2.0), panel_high(s, h).1);
     let line = |key: String, icon: El, one: String, two: String, red: bool, act: Act, stop: Option<u64>| {
@@ -194,9 +201,9 @@ pub fn panel(s: &Manager, l: &Tone, (w, h): (f32, f32)) -> El {
     };
     let on = s.tasks.iter().map(|t| {
         let (one, two) = if let At::Failed(w) = &t.at { (format!("{} {}", t.title, t.what.failed()), crate::view::why(w)) } else { (if t.has_begun() { format!("{} {}", t.what.doing(), t.title) } else { t.title.clone() }, t.phase(false)) };
-        line(format!("task-{}", t.id), icon(s, l, t, 32.0), one, two, !t.is_on(), Act::Task(t.id), can_stop(t).then_some(t.id))
+        line(format!("task-{}", t.id), icon(s, l, t, SMALL_ICON), one, two, !t.is_on(), Act::Task(t.id), can_stop(t).then_some(t.id))
     });
-    let old = s.over.iter().enumerate().map(|(n, o)| line(format!("over-{n}"), s.stock.find(o.name.0, &o.name.1).map_or_else(|| cube(s, l, 32.0, 1.1), |i| face(s, l, i, 32.0, 1.1)), o.title.clone(), o.say.clone(), false, Act::Over(n), None));
+    let old = s.over.iter().enumerate().map(|(n, o)| line(format!("over-{n}"), s.stock.find(o.name.0, &o.name.1).map_or_else(|| cube(s, l, SMALL_ICON, 1.1), |i| face(s, l, i, SMALL_ICON, 1.1)), o.title.clone(), o.say.clone(), false, Act::Over(n), None));
     let at = s.ui.tasks.at;
     col().key("tasks").floats().label("任务").pin(None, Some(PANEL.1), Some(PANEL.2), None).size(wide, high + PAD * 2.0).padding(PAD).radius(16.0).fill(l.top).border(l.edge).shadow(28.0).on_press(Act::Nothing)
         .child(col().w_full().h(high).scroll(at).children(on).children(old))
