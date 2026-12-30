@@ -810,26 +810,30 @@ pub mod tests {
     /// The password, for all users.
     #[test]
     fn who_may() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
         let t = Take { remote: Remote { name: "flathub".into(), user: false, at: None }, ..take() };
-        let run = |asks: &str, stop: std::sync::Arc<Stop>| {
-            let d = stand_in(&[("does", "echo began >> asked; exit 1"), ("asks", asks)]);
-            let r = install(&t, "org.example.App", &stop, &|_, _| {}, &|_| {});
+        // `late`: it's stopped once it asks.
+        let run = |asks: &str, stop: &Stop, late: bool| {
+            let (d, over) = (stand_in(&[("does", "echo began >> asked; exit 1"), ("asks", asks)]), AtomicBool::new(false));
+            let r = std::thread::scope(|s| {
+                if late { s.spawn(|| { while !d.path().join("asking").exists() && !over.load(Relaxed) { std::thread::sleep(Duration::from_millis(5)); } stop.stop(); }); }
+                let r = install(&t, "org.example.App", stop, &|_, _| {}, &|_| {});
+                over.store(true, Relaxed);
+                r
+            });
             let asked = fs::read_to_string(d.path().join("asked")).unwrap();
+            assert!(!asked.contains("nobody"), "{asked}");
             (r, asked.contains("app-install --process"), asked.contains("began"))
         };
-        for (asks, r) in [("echo 'Not authorized.' >&2; exit 1", None), ("exit 1", Some(Why::Flat)), ("exit 2", Some(Why::NoAgent)), ("exit 3", None)] { assert_eq!(run(asks, Default::default()), (Err(r), true, false), "{asks}"); }
-        assert_eq!(run("exit 0", Default::default()), (Err(Some(Why::Flat)), true, true));
-        // Stopped before it asks, and while it does.
-        let now = Instant::now();
-        let stop = std::sync::Arc::new(Stop::default());
+        for (asks, r) in [("echo 'Not authorized.' >&2; exit 1", None), ("exit 1", Some(Why::Flat)), ("exit 2", Some(Why::NoAgent)), ("exit 3", None)] { assert_eq!(run(asks, &Stop::default(), false), (Err(r), true, false), "{asks}"); }
+        assert_eq!(run("exit 0", &Stop::default(), false), (Err(Some(Why::Flat)), true, true));
+        // Stopped before it asks, and while it does. It waits by itself, so nothing is left once it's gone, and it says so if nobody stops it.
+        let waits = "mkfifo wait; exec 3<> wait; : > asking; read -r -t 300 -u 3; echo 'nobody stopped it' >> asked; exit 0";
+        let stop = Stop::default();
         stop.stop();
-        let r = run("exec sleep 20", stop);
+        let r = run(waits, &stop, false);
         assert_eq!((r.0, r.2), (Err(None), false));
-        let stop = std::sync::Arc::new(Stop::default());
-        let s = stop.clone();
-        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); s.stop(); });
-        assert_eq!(run("exec sleep 20", stop), (Err(None), true, false));
-        assert!(now.elapsed() < Duration::from_secs(5));
+        assert_eq!(run(waits, &Stop::default(), true), (Err(None), true, false));
         STAND.set(None);
     }
     /// How it ends, and what's installed then.
