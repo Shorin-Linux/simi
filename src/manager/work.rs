@@ -189,20 +189,26 @@ mod tests {
     /// As many times as somebody asks, it's fetched once, and what's installed is known at once meanwhile.
     #[test]
     fn nobody_waits_for_what_takes_long() {
+        use std::sync::RwLock;
         use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
         static FETCHED: AtomicU32 = AtomicU32::new(0);
         static MADE: AtomicU32 = AtomicU32::new(0);
         static LOOKED: AtomicU32 = AtomicU32::new(0);
-        const LONG: Duration = Duration::from_millis(1500);
-        let hands = Hands { fetch: |_, _| { FETCHED.fetch_add(1, SeqCst); std::thread::sleep(LONG); true }, make: |_, _| { MADE.fetch_add(1, SeqCst); std::thread::sleep(LONG); true }, look: |_, _, _| { LOOKED.fetch_add(1, SeqCst); std::thread::sleep(LONG); Fresh::default() } };
+        // Nothing of it ends before that's said, however slow the computer is.
+        static ENDS: RwLock<()> = RwLock::new(());
+        fn takes_long(n: &AtomicU32) { n.fetch_add(1, SeqCst); drop(ENDS.read().unwrap()); }
+        const LONGEST: Duration = Duration::from_secs(120);
+        let hands = Hands { fetch: |_, _| { takes_long(&FETCHED); true }, make: |_, _| { takes_long(&MADE); true }, look: |_, _, _| { takes_long(&LOOKED); Fresh::default() } };
+        let long = ENDS.write().unwrap();
         let d = tempfile::tempdir().unwrap();
         let (to, from) = mpsc::channel();
         let w = with(d.path().into(), Aur::Vaur, true, hands, move |n| { to.send(n).ok(); });
         for _ in 0..4 { w.send(Ask::Renew(Duration::ZERO)).unwrap(); }
-        let t = std::time::Instant::now();
-        w.send(Ask::Look).unwrap();
-        assert!(matches!(from.recv_timeout(Duration::from_secs(20)).unwrap(), News::Stock(..)) && t.elapsed() < LONG / 2, "{:?}", t.elapsed());
-        while !matches!(from.recv_timeout(Duration::from_secs(20)).unwrap(), News::Done(false)) {}
+        for a in [Ask::Look, Ask::Over] { w.send(a).unwrap(); }
+        assert!(matches!(from.recv_timeout(LONGEST).unwrap(), News::Stock(..)));
+        while !matches!(from.recv_timeout(LONGEST).unwrap(), News::Over) {}
+        drop(long);
+        while !matches!(from.recv_timeout(LONGEST).unwrap(), News::Done(false)) {}
         // Made once at first, and again as something was asked for meanwhile or had come.
         assert!(FETCHED.load(SeqCst) == 1 && (2..=3).contains(&MADE.load(SeqCst)) && LOOKED.load(SeqCst) == 2, "{FETCHED:?} {MADE:?} {LOOKED:?}");
         assert!(from.recv_timeout(Duration::from_millis(100)).is_err());
