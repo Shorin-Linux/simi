@@ -5,20 +5,20 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
+use simaur::{Built, For};
+
 use super::file::Program;
-use super::build;
 use super::fresh;
 use super::left;
-use super::recipe::{Make, needs};
+use super::recipe::{self, Make, Part};
 use super::tasks::{What, may_go};
 use crate::check::{self, Item, Lock};
-use crate::aur::{self, Before, Built, Odd, Room, Step};
+use crate::aur::{self, Before, Odd, Step};
 use crate::find;
 use crate::flat::{self, Rest};
 use crate::home::{self, New};
 use crate::install::{self, Doing, End, Log, Put, R, Root, Sent, Shown, Stop, Way, Why};
 use crate::pacman::{self, Stays, Trouble};
-use crate::versions;
 
 /// How often it's looked whether somebody else is done.
 const AGAIN: Duration = Duration::from_millis(500);
@@ -243,10 +243,14 @@ fn made(root: &mut Root, m: &Make, gone: &[Item], odd: &[Odd], w: &Way) -> R<boo
     let Way { stop, log, tell } = *w;
     let mut built = m.built.lock().unwrap();
     let mut at = NEEDS.0;
-    if built.len() < m.parts.len() || !m.keep.is_empty() {
+    let first = (0..m.parts.len()).find(|n| !m.is_built(*n, &built)).unwrap_or(m.parts.len());
+    let keep = m.keep();
+    if first < m.parts.len() || !keep.is_empty() {
         let l = pacman::locals();
+        let (near, name) = (m.near(true), |t: &str| t.rsplit('/').next().unwrap_or("").to_owned());
         // Another window may have removed its tools since this was looked up.
-        let near: BTreeSet<String> = m.near.iter().cloned().chain(pacman::serve(&needs(&m.parts, &l))?.0).filter(|t| !l.iter().any(|l| l.name == t.rsplit('/').next().unwrap_or(""))).collect();
+        let gone: Vec<String> = m.plan.lacks().into_iter().filter(|d| !near.iter().any(|n| name(n) == simaur::wish(d).0)).collect();
+        let near: BTreeSet<String> = near.into_iter().chain(pacman::serve(&gone)?.0).filter(|t| !l.iter().any(|l| l.name == name(t))).collect();
         let near: Vec<String> = near.into_iter().collect();
         if !near.is_empty() {
             let p = pacman::plan(&near, &l)?;
@@ -257,11 +261,10 @@ fn made(root: &mut Root, m: &Make, gone: &[Item], odd: &[Odd], w: &Way) -> R<boo
         }
     }
     let each = (BUILT - at) / m.parts.len() as f32;
-    for (n, p) in m.parts.iter().enumerate().skip(built.len()) {
+    for n in first..m.parts.len() {
         let at = at + each * n as f32;
-        let part = Mutex::new(at);
         tell(install::News::Now(Doing::Prepare, at, true));
-        let before: Vec<Before> = m.parts.iter().zip(built.iter()).map(|(p, room)| Before { info: &p.recipe.info, names: &p.names, room }).collect();
+        let part = Mutex::new(at);
         let say = |s: Step| {
             let mut p = part.lock().unwrap();
             let d = match s {
@@ -272,27 +275,66 @@ fn made(root: &mut Root, m: &Make, gone: &[Item], odd: &[Odd], w: &Way) -> R<boo
             tell(install::News::Now(d, *p, true));
         };
         let line = |l: &str| log.add(l);
-        let r: Result<Room, Why> = match &p.recipe.strict {
-            Some(r) => aur::build(r, &r.allowed(&[]), &before, &stop.now, &say, &line).map_err(|t| match t { Trouble::Other(_) => Why::Build, t => Why::Pacman(t) }),
-            None => build::build(&p.recipe, &p.names, &before, &stop.now, &say, &line),
+        let r: Result<(), Why> = match &m.parts[n] {
+            Part { recipe, strict: Some(r), .. } => {
+                let before: Vec<Before> = built.iter().map(|b| Before { name: &b.local.name, version: &b.local.version, provides: b.local.provides.clone(), depends: b.local.depends.clone(), file: &b.file }).collect();
+                aur::build(r, &r.allowed(&[]), &before, &stop.now, &say, &line).map(|(_, v)| built.extend(v.into_iter().map(|b| recipe::as_built(recipe, b)))).map_err(|t| match t { Trouble::Other(_) => Why::Build, t => Why::Pacman(t) })
+            }
+            _ => {
+                // Where all of it comes from, for whoever reads the log.
+                for s in m.parts[n].recipe.info.sources().iter().filter(|s| s.contains("://")) { log.note(&format!("==> {}", crate::formats::clean(s.split_once("::").map_or(s, |s| s.1)))); }
+                let (mut rest, was) = (Lines::default(), built.len());
+                m.plan.build(n, &mut built, &m.with, &stop.now.cancel, &mut |s| match s {
+                    simaur::Step::Says(b) => rest.hear(b, &line),
+                    simaur::Step::Loads { have, all, speed } => say(Step::Load(have, all, speed)),
+                    simaur::Step::Builds => say(Step::Build),
+                    // Otherwise it would look like something newer again.
+                    simaur::Step::Made(n) => { n.keep(&m.with).ok(); }
+                }).map_err(recipe::why).inspect(|_| for b in &built[was..] {
+                    for o in b.odd.iter().filter_map(|o| Odd::new(&b.local.name, o)) { log.add(&format!("==> {}: {}", b.local.name, match o { Odd::Replaces(n) => format!("replaces {n}"), Odd::Provides(n) => format!("provides {n}"), Odd::Script(..) => ".INSTALL".into() })); }
+                })
+            }
         };
-        built.push(r.map_err(|e| if stop.is_on() { End::Back } else { End::Why(e) })?);
+        r.map_err(|e| if stop.is_on() { End::Back } else { End::Why(e) })?;
     }
-    let stays: Vec<&Built> = m.parts.iter().zip(built.iter()).flat_map(|(p, b)| b.1.iter().filter(|b| p.stays.contains(&b.name))).collect();
-    let new: Vec<Odd> = stays.iter().flat_map(|b| b.odd.iter().cloned()).collect();
+    let stays: Vec<&Built> = built.iter().filter(|b| m.plan.why(b) != For::Build).collect();
+    let new: Vec<Odd> = stays.iter().flat_map(|b| b.odd.iter().filter_map(|o| Odd::new(&b.local.name, o))).collect();
     let l = pacman::locals();
-    // Its recipe may only have found out now which version it is.
-    if m.renew && let Some(v) = stays.iter().find(|b| l.iter().any(|l| l.name == b.name && versions::compare(&b.version, &l.version).is_lt())).map(|b| b.version.clone()) { drop(stays); built.clear(); return Err(End::Why(Why::Say(format!("构建的版本 {v} 低于已安装的版本")))); }
     let p = pacman::plan_files(&stays.iter().map(|b| &b.file).collect::<Vec<_>>(), &l)?;
-    let names: Vec<&str> = stays.iter().map(|b| b.name.as_str()).collect();
+    let names: Vec<&str> = stays.iter().map(|b| b.local.name.as_str()).collect();
     // What it can't be together with may only show now as well.
     let go = may_go(&p, &names, &l)?;
     if !(new.iter().all(|o| odd.contains(o)) && go.iter().all(|g| gone.contains(g))) { return Err(End::Why(Why::Odd(new, go))); }
     agreed(&p, &names, gone, &l)?;
     let far = p.items.iter().any(|i| i.repo != "local");
-    let bad = root.put(w, &stays.iter().map(|b| Sent::of(b)).collect::<Vec<_>>(), &Put { plan: &p.items, keep: &m.keep, gone: &going(gone, &p.conflicts, &l), deps: &m.deps().into_iter().filter(|d| !l.iter().any(|l| l.name == *d)).collect::<Vec<_>>() }, if far { [(BUILT, 0.87), (0.87, 0.93), (0.93, 1.0)] } else { [(BUILT, 0.9), (0.9, 0.9), (0.9, 1.0)] })?;
+    let deps: Vec<String> = stays.iter().filter(|b| m.plan.why(b) != For::Asked && !l.iter().any(|l| l.name == b.local.name)).map(|b| b.local.name.clone()).collect();
+    let bad = root.put(w, &stays.iter().map(|b| Sent { file: &b.file, size: b.size, sum: &b.sum, name: &b.local.name, version: &b.local.version }).collect::<Vec<_>>(), &Put { plan: &p.items, keep: &keep, gone: &going(gone, &p.conflicts, &l), deps: &deps }, if far { [(BUILT, 0.87), (0.87, 0.93), (0.93, 1.0)] } else { [(BUILT, 0.9), (0.9, 0.9), (0.9, 1.0)] })?;
     built.clear();
     Ok(bad)
+}
+/// Puts together the lines of what comes piece by piece. How far curl is, which it writes over again and again, is shown in another place.
+#[derive(Default)]
+struct Lines(Vec<u8>);
+impl Lines {
+    fn hear(&mut self, b: &[u8], line: &dyn Fn(&str)) {
+        self.0.extend_from_slice(b);
+        while let Some(i) = self.0.iter().position(|b| *b == b'\n') {
+            let l: Vec<u8> = self.0.drain(..=i).collect();
+            let l = String::from_utf8_lossy(&l[..i]);
+            let l = l.trim_end_matches('\r');
+            let l = l.rsplit('\r').next().unwrap_or(l);
+            if !is_meter(l) { line(l); }
+        }
+        // Nobody writes a longer one that's to be read.
+        if self.0.len() > LONG { self.0.clear(); }
+    }
+}
+const LONG: usize = 64 << 10;
+/// Its two lines of titles, and then nothing but numbers: how much, how fast and for how long.
+fn is_meter(l: &str) -> bool {
+    let l = l.trim_start();
+    let is_number = |w: &str| w.bytes().all(|b| b.is_ascii_digit() || b".:-kMGTP".contains(&b));
+    l.starts_with("% Total ") || l.starts_with("Dload ") || l.starts_with(|c: char| c.is_ascii_digit()) && l.split_ascii_whitespace().count() >= 8 && l.split_ascii_whitespace().all(is_number)
 }
 /// How much of all of it is done once an AppImage has what it needs.
 const TOOL: f32 = 0.6;
@@ -354,6 +396,7 @@ pub fn conflicts(p: &pacman::Plan, l: &[pacman::Local]) -> Vec<Item> { l.iter().
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::recipe::{Known, tests::one};
     use crate::pacman::Local;
     fn local(name: &str, needs: &[&str]) -> Local { Local { name: name.into(), version: "1-1".into(), depends: needs.iter().map(|n| (*n).to_owned()).collect(), ..Default::default() } }
     fn item(n: &str) -> Item { Item { repo: "local".into(), name: n.into(), version: "1-1".into() } }
@@ -365,11 +408,11 @@ mod tests {
         const TOOL: &str = "figlet";
         let there = |n: &str| pacman::locals().iter().any(|l| l.name == n);
         let make = |name: &str, body: &str, near: &[&str]| {
-            let r = super::super::recipe::tests::recipe(&format!("pkgbase = {name}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\tmakedepends = {TOOL}\n\npkgname = {name}\n"), super::super::recipe::Known::Fine);
-            let mut r = Arc::into_inner(r).unwrap();
+            let mut r = one(name, &format!("\tmakedepends = {TOOL}"));
             r.files[1].bytes = format!("pkgname={name}\npkgver=1\npkgrel=1\narch=(any)\nmakedepends=({TOOL})\npackage() {{\n  {body}\n  {TOOL} x\n}}\n").into();
-            let names = vec![name.to_owned()];
-            Work::Make { make: Arc::new(Make { name: name.into(), own: vec![name.into()], skip: false, renew: false, parts: vec![super::super::recipe::Part { recipe: Arc::new(r), names: names.clone(), stays: names }], near: near.iter().map(|n| (*n).to_owned()).collect(), keep: vec![], built: Mutex::default() }), gone: vec![], odd: vec![] }
+            let mut m = recipe::tests::make(name, vec![(r, Known::Fine)], false);
+            m.plan.repository = near.iter().map(|n| simaur::Package { item: simaur::Item { repo: "extra".into(), name: (*n).into(), version: String::new() }, size: 0, why: For::Build }).collect();
+            Work::Make { make: Arc::new(m), gone: vec![], odd: vec![] }
         };
         let (over, builds) = (Arc::new((Mutex::new(vec![]), Condvar::new())), Arc::new(Mutex::new(std::collections::HashSet::new())));
         let window = |name: &str, w: Work| {
@@ -378,8 +421,7 @@ mod tests {
             l.add(1, name.into(), What::Install, w, false);
             l
         };
-        let near = [format!("extra/{TOOL}")];
-        let near = [near[0].as_str()];
+        let near = [TOOL];
         // The one that's killed below.
         if std::env::var_os("SIMI_KILLED").is_some() { let _w = window("k", make("k", "sleep 100", &near)); once(|| false); }
         let until = |n: usize| { let mut v = over.0.lock().unwrap(); while v.len() < n { v = over.1.wait(v).unwrap(); } v.clone() };
@@ -426,10 +468,10 @@ mod tests {
         let _turn = crate::install::turn();
         let there = |n: &str| pacman::locals().iter().any(|l| l.name == n);
         let make = |name: &str, more: &str, renew: bool| {
-            let mut r = Arc::into_inner(super::super::recipe::tests::recipe(&format!("pkgbase = {name}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = {name}\n"), super::super::recipe::Known::Fine)).unwrap();
-            r.files[1].bytes = format!("pkgname={name}\npkgver=1\npkgrel=1\narch=(any)\n{}package() {{\n  {more}\n  install -Dm644 /dev/null \"$pkgdir/usr/share/{name}\"\n}}\n", if renew { "pkgver() { echo 0.9; }\n" } else { "" }).into();
-            let names = vec![name.to_owned()];
-            Arc::new(Make { name: name.into(), own: names.clone(), skip: false, renew, parts: vec![super::super::recipe::Part { recipe: Arc::new(r), names: names.clone(), stays: names }], near: vec![], keep: vec![], built: Mutex::default() })
+            // Its recipe says it's newer than what's there, but it isn't.
+            let (v, own) = if renew { (2, "pkgver() { echo 0.9; }\n") } else { (1, "") };
+            let r = recipe::tests::recipe(&format!("pkgbase = {name}\n\tpkgver = {v}\n\tpkgrel = 1\n\tarch = any\n\npkgname = {name}\n"), &format!("pkgname={name}\npkgver={v}\npkgrel=1\narch=(any)\n{own}package() {{\n  {more}\n  install -Dm644 /dev/null \"$pkgdir/usr/share/{name}\"\n}}\n"));
+            Arc::new(recipe::tests::make(name, vec![(r, Known::Fine)], renew))
         };
         let run = |make: &Arc<Make>, gone: Vec<Item>, odd: Vec<Odd>| {
             let (to, from) = std::sync::mpsc::channel();
@@ -464,6 +506,13 @@ mod tests {
         l.stop(2);
         let a = l.all.lock().unwrap();
         assert!(a.lanes[0].queue.len() == 1 && matches!(&a.lanes[0].queue[0].work, Work::Drop { may, .. } if *may == [item("a"), item("x")]));
+    }
+    #[test]
+    fn what_programs_say_piece_by_piece() {
+        let of = |s: &[u8], step: usize| { let (v, mut l) = (std::cell::RefCell::new(vec![]), Lines::default()); for p in s.chunks(step) { l.hear(p, &|l| v.borrow_mut().push(l.to_owned())); } v.into_inner() };
+        let s = "a 中\r\n\n  % Total    % Received % Xferd  Average Speed\n                                 Dload  Upload   Total\n  0      0   0      0   0      0      0      0                              0\r 50   10k  50    5k   0      0   9.6k      0  0:00:01 --:--:--  0:00:01  9.6k\r100   10k 100   10k   0      0  9.6k      0                              0\n[ 5%] x\r[10%] y\n1 2 3\nnot ended".as_bytes();
+        for step in [1, 7, 8192] { assert_eq!(of(s, step), ["a 中", "", "[10%] y", "1 2 3"]); }
+        assert_eq!(of(&[&vec![b'x'; LONG * 3][..], b"\nafter\n"].concat(), 8192).last().map(String::as_str), Some("after"));
     }
     #[test]
     fn who_goes_first() {

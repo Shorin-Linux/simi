@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use qingqi::el::{Cut, col, el, row, text};
 
-use super::recipe::{File, Recipe};
+use super::recipe::{self, File, Recipe};
 use super::state::{Act, Manager, Strip};
 use super::tasks::Quit;
 use super::tone::Tone;
@@ -58,7 +58,7 @@ pub fn sheets(v: &[Arc<Recipe>]) -> Vec<Sheet> {
 /// The scripts among what only showed once it was built.
 pub fn scripts(v: &[Odd]) -> Vec<Sheet> { v.iter().filter_map(|o| if let Odd::Script(n, b) = o { Some(Sheet { name: format!("{n}/.INSTALL"), lines: lines(&File { path: String::new(), bytes: b.clone(), runs: false }) }) } else { None }).collect() }
 fn lines(f: &File) -> Vec<String> {
-    let Some(s) = f.text() else { return vec![format!("二进制文件，{}", qingqi::human_size(f.bytes.len() as u64))] };
+    let Some(s) = recipe::text(f) else { return vec![format!("二进制文件，{}", qingqi::human_size(f.bytes.len() as u64))] };
     let mut v: Vec<String> = s.split('\n').take(MOST).map(seen).collect();
     if v.len() == MOST { v.push("…".into()); } else if v.len() > 1 && v.last().is_some_and(String::is_empty) { v.pop(); }
     v
@@ -121,8 +121,7 @@ pub fn page(s: &Manager, l: &Tone, size: (f32, f32), c: El) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::recipe::Known;
-    use super::super::recipe::tests::recipe;
+    use super::super::recipe::tests::one;
 
     #[test]
     fn nothing_stays_unseen() {
@@ -139,7 +138,7 @@ mod tests {
     }
     #[test]
     fn one_after_the_other() {
-        let mut r = Arc::into_inner(recipe("pkgbase = a\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = a\n", Known::Fine)).unwrap();
+        let mut r = one("a", "");
         r.files.push(File { path: "a.install".into(), bytes: b"post_install() { :; }".repeat(9), runs: false });
         r.files.insert(0, File { path: ".gitignore".into(), bytes: b"*".to_vec(), runs: false });
         let r = Arc::new(r);
@@ -147,7 +146,7 @@ mod tests {
         assert_eq!(names(std::slice::from_ref(&r)), ["PKGBUILD", "a.install", ".SRCINFO", ".gitignore"]);
         assert_eq!(names(&[r.clone(), r.clone()])[..2], ["a/PKGBUILD", "a/a.install"]);
         // One that's made to look like a picture.
-        let mut odd = Recipe { base: "a".into(), files: vec![], ..Arc::into_inner(recipe("pkgbase = a\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = a\n", Known::Fine)).unwrap() };
+        let mut odd = Recipe { base: "a".into(), files: vec![], ..one("a", "") };
         odd.files.push(File { path: "a\u{202e}gnp.\u{200b}sh".into(), bytes: b"x".to_vec(), runs: false });
         assert_eq!(names(&[Arc::new(odd)]), ["agnp.sh"]);
         let mut v = Reading::new(1, Some(Ok(sheets(&[r]))), None);

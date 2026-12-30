@@ -1,6 +1,6 @@
 //! Recipes from the AUR and from VAUR, a copy of it whose recipes were looked through before. What one says is only believed once makepkg has read it where it can't do anything, and it's built the same way.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -28,8 +28,6 @@ impl Place {
 /// VAUR rates what it has looked through from 1, harmless, to 10. It holds the worst back, but not all that's odd.
 const ODD: f64 = 5.0;
 const SMALL: usize = 4 << 20;
-/// What they build with these gets half of itself from the network then, where nobody checks it. There's no network when building.
-pub const FETCHERS: [&str; 13] = ["npm", "pnpm", "yarn", "nodejs", "corepack", "cargo", "rust", "rustup", "go", "dotnet-sdk", "fvm", "maven", "gradle"];
 
 /// What the server says about a package.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,62 +46,24 @@ fn listed(s: &str) -> Option<Vec<Listed>> {
     Some(j.list("results").iter().filter_map(|r| Some(Listed { name: r.text("Name")?.into(), base: r.text("PackageBase")?.into(), url: r.text("URL").unwrap_or("").into(), keeper: r.text("Maintainer").unwrap_or("").into(), score: r.number("Score") })).filter(|l| crate::check::is_name(&l.name) && crate::check::is_name(&l.base)).collect())
 }
 
-/// A .SRCINFO.
+/// A .SRCINFO, as simaur reads it, and what the installer wants to know of it besides.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Info { pub base: String, pub version: String, all: HashMap<String, Vec<String>>, each: Vec<(String, HashMap<String, Vec<String>>)> }
+pub struct Info(simaur::Info);
+impl std::ops::Deref for Info { type Target = simaur::Info; fn deref(&self) -> &simaur::Info { &self.0 } }
 impl Info {
-    pub fn read(s: &str) -> Option<Self> {
-        let mut i = Info::default();
-        for l in lines(s) {
-            // Some are written on Windows.
-            let l = bare(l.trim_end_matches('\r'));
-            let Some((k, v)) = l.split_once('=').map(|(k, v)| (bare(k), bare(v))).filter(|(k, _)| !k.starts_with('#')) else { continue };
-            match k {
-                "pkgbase" => i.base = v.into(),
-                "pkgname" => i.each.push((v.into(), HashMap::new())),
-                _ => { let m = i.each.last_mut().map_or(&mut i.all, |e| &mut e.1); let e = m.entry(k.to_owned()).or_default(); if !v.is_empty() { e.push(v.into()); } }
-            }
-        }
-        let one = |k: &str| i.all.get(k).and_then(|v| v.first()).map_or("", String::as_str);
-        let v = format!("{}-{}", one("pkgver"), one("pkgrel"));
-        i.version = match one("epoch") { "" | "0" => v, e => format!("{e}:{v}") };
-        (crate::check::is_name(&i.base) && crate::check::is_version(&i.version) && !i.each.is_empty()).then_some(i)
-    }
-    fn arch() -> String { format!("_{}", crate::pacman::machine()) }
-    /// What one of its packages says, or else what's said for all of them.
-    pub fn of(&self, name: &str, key: &str) -> Vec<String> {
-        let e = self.each.iter().find(|e| e.0 == name);
-        [key.to_owned(), format!("{key}{}", Self::arch())].iter().flat_map(|k| e.and_then(|e| e.1.get(k)).or_else(|| self.all.get(k)).cloned().unwrap_or_default()).collect()
-    }
-    pub fn fits_here(&self, name: &str) -> bool { self.each.iter().any(|e| e.0 == name) && self.of(name, "arch").iter().any(|a| a == "any" || a == crate::pacman::machine()) }
-    pub fn as_local(&self, name: &str) -> Local { Local { name: name.into(), version: self.version.clone(), conflicts: self.of(name, "conflicts"), provides: self.of(name, "provides"), ..Default::default() } }
-    /// Whether one of these needs makes use of one of its packages called so.
-    pub fn serves(&self, names: &[String], needs: &[String]) -> bool { names.iter().any(|n| { let l = self.as_local(n); needs.iter().any(|d| crate::versions::fits(&l.name, &l.version, &l.provides, d)) }) }
+    pub fn read(s: &str) -> Option<Self> { simaur::Info::read(s).map(Info) }
+    pub fn fits_here(&self, name: &str) -> bool { self.packages().any(|n| n == name) && self.0.fits_here(name) }
+    pub fn as_local(&self, name: &str) -> Local { let l = self.0.as_local(name); Local { name: l.name, version: l.version, conflicts: l.conflicts, provides: l.provides, ..Default::default() } }
     /// What has to be there to build and run these.
-    pub fn needs(&self, names: &[String]) -> Vec<String> {
-        let mut v: Vec<String> = names.iter().flat_map(|n| self.of(n, "depends")).collect();
-        v.extend(self.tools());
-        v
-    }
-    pub fn tools(&self) -> Vec<String> {
-        let mut v: Vec<String> = ["makedepends".to_owned(), format!("makedepends{}", Self::arch())].iter().filter_map(|k| self.all.get(k)).flatten().cloned().collect();
-        if self.sources().iter().any(|s| s.0.contains(GIT)) && !v.iter().any(|t| t == "git") { v.push("git".into()); }
-        v
-    }
+    pub fn needs(&self, names: &[String]) -> Vec<String> { self.0.needs(&names.iter().map(String::as_str).collect::<Vec<_>>()) }
     /// Each source, and whether its contents are checked against a sum.
     pub fn sources(&self) -> Vec<(String, bool)> {
-        let mut out = vec![];
-        for end in [String::new(), Self::arch()] {
-            let sums: Vec<&Vec<String>> = ["sha256", "sha384", "sha512", "b2", "sha224"].iter().filter_map(|k| self.all.get(&format!("{k}sums{end}"))).collect();
-            for (i, s) in self.all.get(&format!("source{end}")).into_iter().flatten().enumerate() { out.push((s.clone(), sums.iter().any(|v| v.get(i).is_some_and(|s| s != "SKIP")))); }
-        }
-        out
+        // For all processors, and for this one. Each has its own sums.
+        let of = |k: &str| { let mut v = self.whole(k); let own = self.whole(&format!("{k}_{}", pacman::machine())); v.truncate(v.len() - own.len()); [v, own] };
+        let sums = ["sha256sums", "sha384sums", "sha512sums", "b2sums", "sha224sums"].map(of);
+        of("source").into_iter().enumerate().flat_map(|(n, v)| { let sums = &sums; v.into_iter().enumerate().map(move |(i, s)| (s, sums.iter().any(|v| v[n].get(i).is_some_and(|s| s != "SKIP")))) }).collect()
     }
     fn scripts(&self) -> Vec<String> { self.beside("install") }
-    /// The packages it makes.
-    pub fn packages(&self) -> impl Iterator<Item = &str> { self.each.iter().map(|e| e.0.as_str()) }
-    /// What's said once for all of them.
-    pub fn whole(&self, key: &str) -> &[String] { self.all.get(key).map_or(&[], Vec::as_slice) }
     /// What a package says about itself that isn't what the recipe does. That's what was shown.
     pub fn differs(&self, name: &str, pkginfo: &str) -> Option<String> {
         let said = |k: &str| -> Vec<&str> { lines(pkginfo).filter_map(|l| l.split_once('=')).filter(|(n, _)| bare(n) == k).map(|(_, v)| bare(v)).collect() };
@@ -122,7 +82,7 @@ impl Info {
     }
     /// Files named by a key instead of among the sources.
     fn beside(&self, key: &str) -> Vec<String> {
-        let mut v: Vec<String> = self.all.get(key).into_iter().chain(self.each.iter().filter_map(|e| e.1.get(key))).flatten().cloned().collect();
+        let mut v: Vec<String> = self.whole(key).into_iter().chain(self.packages().flat_map(|n| self.of(n, key))).collect();
         v.sort();
         v.dedup();
         v
@@ -233,7 +193,7 @@ impl Recipe {
     fn sources(&self, i: &Info, allowed: &Allowed) -> Result<Vec<Far>, String> {
         let (far, near) = sources(i, allowed).map_err(|u| format!("下载来源不在表里：{u}"))?;
         if i.base != self.info.base || !self.names.iter().all(|n| i.fits_here(n)) || near.iter().any(|n| !self.files.iter().any(|f| f.0 == *n)) { return Err("配方和说明不一致".into()); }
-        if let Some(t) = i.tools().iter().find(|d| FETCHERS.contains(&crate::versions::wish(d).0)) { return Err(format!("{t} 构建时要联网")); }
+        if let Some(t) = i.fetcher() { return Err(format!("{t} 构建时要联网")); }
         // For what's in the table somebody has read them.
         if matches!(allowed, Allowed::Makers(_)) && let Some(w) = crate::plain::unfit(&self.files, &i.scripts()) { return Err(format!("不只是打包：{w}")); }
         // Any other script may only do what's harmless. What rights the makers give nobody has compared here.
@@ -242,18 +202,11 @@ impl Recipe {
         Ok(far)
     }
     /// Whether one of these needs makes use of it.
-    fn serves(&self, needs: &[String]) -> bool { self.info.serves(&self.names, needs) }
+    fn serves(&self, needs: &[String]) -> bool { self.names.iter().any(|n| needs.iter().any(|d| self.info.serves(n, d))) }
     /// Whether it says itself that what it needs is only there for browsers.
     fn wants_browser(&self) -> bool { self.files.iter().find(|f| f.0 == "PKGBUILD").is_some_and(|f| wants_browser(&String::from_utf8_lossy(&f.1))) }
-    /// Whether it does more than pack what's there already. Recipes don't name what base-devel has, and that's a lot to install for nothing.
-    pub fn has_tools(s: &str) -> bool {
-        const TOOLS: [&str; 34] = ["autoconf", "autoreconf", "autoheader", "autom4te", "aclocal", "automake", "bison", "yacc", "flex", "lex", "gcc", "g++", "cc", "c++", "cpp", "groff", "troff", "nroff", "libtool", "libtoolize", "m4", "make", "patch", "pkgconf", "pkg-config", "sudo", "makeinfo", "texi2any", "install-info", "which", "debugedit", "perl", "python", "python3"];
-        lines(s).map(bare).filter(|l| !l.starts_with('#')).any(|l| {
-            let l = l.strip_prefix("function ").unwrap_or(l);
-            l.strip_prefix("build").is_some_and(|r| bare(r).starts_with(['(', '{'])) || l.split(|c: char| !c.is_ascii_alphanumeric() && !"_+-".contains(c)).any(|w| TOOLS.contains(&w.trim_start_matches(['-', '+'])))
-        })
-    }
-    fn makes(&self) -> bool { self.files.iter().filter(|f| f.0 == "PKGBUILD").any(|f| Self::has_tools(&String::from_utf8_lossy(&f.1))) }
+    /// Whether it does more than pack what's there already.
+    fn makes(&self) -> bool { self.files.iter().filter(|f| f.0 == "PKGBUILD").any(|f| simaur::does_more(&String::from_utf8_lossy(&f.1))) }
     fn write(&self, d: &Path) -> std::io::Result<()> {
         for n in ["recipe", "from"] { fs::create_dir(d.join(n))?; }
         for (n, b) in &self.files { fs::write(d.join("recipe").join(n), b)?; }
@@ -333,10 +286,11 @@ write_srcinfo_content 2>/dev/null
 pub enum Step { /** A file, and where it's from. */ From(String, String), /** Bytes, all of them if known, and bytes a second. */ Load(u64, Option<u64>, u64), Build }
 /// A package that was built: the open file itself, so that nobody can put another one in its place, and what was in it when it was looked at.
 #[derive(Debug)]
-pub struct Built { pub file: fs::File, pub size: u64, pub sum: String, pub name: String, pub version: String, /** What the recipe hadn't said, as far as somebody has to know. */ pub odd: Vec<Odd> }
+pub struct Built { pub file: fs::File, pub size: u64, pub sum: String, pub name: String, pub version: String }
 /// Something about a package that only shows once it's built: that it takes something's place or passes for it, or a script that root runs and that none of the recipe's files is, with the package it's in.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Odd { Replaces(String), Provides(String), Script(String, Vec<u8>) }
+impl Odd { pub fn new(name: &str, o: &simaur::Odd) -> Option<Odd> { match o { simaur::Odd::Replaces(n) => Some(Odd::Replaces(n.clone())), simaur::Odd::Provides(n) => Some(Odd::Provides(n.clone())), simaur::Odd::Script(b) => Some(Odd::Script(name.into(), b.clone())), /* That's what the list shows by then. */ simaur::Odd::Version(_) => None } } }
 /// Opens something a stranger could have made, which may be no file at all.
 pub fn open(p: &Path) -> Option<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -407,14 +361,12 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[Before], p: &Progress, tel
         for f in far.iter().filter(|f| makers::is_owners(&f.url)) { let l = open(&d.join("from").join(&f.name)).and_then(|f| crate::read::list(&f, &stopped)).ok_or_else(|| other(&""))?; t.add(l); }
         Some(t)
     };
-    let mut needs = r.info.needs(&r.names);
-    // The last ones first: what they need themselves came before them.
-    lay(d, &mut needs, before).ok_or_else(|| Trouble::Other(String::new()))?;
+    lay(d, r.info.needs(&r.names), before).ok_or_else(|| Trouble::Other(String::new()))?;
     let mut own = vec!["--nocheck", "--skippgpcheck"];
     // It has what it needs of it, and can't ask for more.
     if far.iter().any(|f| f.at.is_some()) { own.push("--holdver"); }
     let run = Run::new(d).map_err(|e| disk(&e))?;
-    let (ok, out, _) = run.makepkg(jail_with(d, d.join(WITH).is_dir()), false, &own, p, |_| {}, log).map_err(|e| other(&e))?;
+    let (ok, out) = run.makepkg(jail_with(d, d.join(WITH).is_dir()), &own, p, log).map_err(|e| other(&e))?;
     if stopped() { return Err(other(&"")); }
     if !ok { return Err(if FULL.iter().any(|s| out.contains(s)) { Trouble::Space } else if out.contains("did not pass the validity check") { /* What's there now is another version. */ Trouble::Gone } else { Trouble::Other(String::new()) }); }
     let mut made = vec![];
@@ -426,7 +378,7 @@ pub fn build(r: &Recipe, allowed: &Allowed, before: &[Before], p: &Progress, tel
         // It could have come out differently from what the recipe says.
         let Some(others) = (if let Allowed::Makers(m) = allowed { others(&l, &r.names, m) } else { Some(HashSet::new()) }) else { return odd("?") };
         if let Some(w) = audit::wrong(&audit::Made { parts: &l.parts, name: &l.name, info: &r.info, known: &known, makers: theirs.as_ref(), others: &|s| others.contains(s) }) { return odd(&w); }
-        made.push(Built { size: file.metadata().map_err(|e| other(&e))?.len(), file, sum: l.sum, name: l.name, version: l.version, odd: vec![] });
+        made.push(Built { size: file.metadata().map_err(|e| other(&e))?.len(), file, sum: l.sum, name: l.name, version: l.version });
     }
     if stopped() { return Err(other(&"")); }
     if made.len() != r.names.len() { return Err(Trouble::Other(String::new())); }
@@ -442,17 +394,14 @@ fn others(l: &crate::read::List, names: &[String], makers: &[String]) -> Option<
     v.extend(pacman::owned(&at, names)?);
     Some(v)
 }
-/// One that's built already: its recipe, which packages of it there are, and those.
-pub struct Before<'a> { pub info: &'a Info, pub names: &'a [String], pub room: &'a Room }
+/// A package that's built already, and what it's there for.
+pub struct Before<'a> { pub name: &'a str, pub version: &'a str, pub provides: Vec<String>, pub depends: Vec<String>, pub file: &'a fs::File }
 /// Of these recipes, those that are built.
-pub fn before<'a>(r: &'a [Recipe], built: &'a [Room]) -> Vec<Before<'a>> { r.iter().zip(built).map(|(r, room)| Before { info: &r.info, names: &r.names, room }).collect() }
+pub fn before<'a>(r: &'a [Recipe], built: &'a [Room]) -> Vec<Before<'a>> { r.iter().zip(built).flat_map(|(r, room)| room.1.iter().map(|b| Before { name: &b.name, version: &b.version, provides: r.info.of(&b.name, "provides"), depends: r.info.of(&b.name, "depends"), file: &b.file })).collect() }
 /// Unpacks those of `before` that something needs, and what they need themselves.
-pub fn lay(d: &Path, needs: &mut Vec<String>, before: &[Before]) -> Option<()> {
-    for b in before.iter().rev() {
-        if !b.info.serves(b.names, needs) { continue; }
-        needs.extend(b.info.needs(b.names));
-        for b in &b.room.1 { unpack(d, &b.file)?; }
-    }
+fn lay(d: &Path, mut needs: Vec<String>, before: &[Before]) -> Option<()> {
+    let mut left: Vec<&Before> = before.iter().collect();
+    while let Some(i) = left.iter().position(|b| needs.iter().any(|n| crate::versions::fits(b.name, b.version, &b.provides, n))) { let b = left.remove(i); needs.extend(b.depends.iter().cloned()); unpack(d, b.file)?; }
     Some(())
 }
 /// Puts a package's files where the next one is built with them.
@@ -505,7 +454,7 @@ pub mod tests {
         assert!(!odd("# replaces = x\n") && odd("\t replaces = x\n"));
         for b in ["\u{b}", "\u{c}", "\r"] { assert!(odd(&format!("{b}replaces = x\n")) && odd(&format!("url = a{b}\n")), "{b:?}"); }
         assert!(i.differs("a", "pkgname = a\u{a0}\npkgver = 1-1\n").is_some());
-        assert!(!Recipe::has_tools("  # make\n") && Recipe::has_tools("\u{a0}# make\n"));
+        assert!(!simaur::does_more("  # make\n") && simaur::does_more("\u{a0}# make\n"));
     }
     #[test]
     fn what_a_package_says_of_itself() {
@@ -620,8 +569,8 @@ pub mod tests {
     }
     #[test]
     fn what_takes_more_than_packing() {
-        for s in ["build() {\n :\n}", "function build {\n :\n}", "  build () { :; }", "prepare() {\n  patch -Np1 -i ../a.patch\n}", "package() {\n  x=$(which a)\n}", "package() { make DESTDIR=\"$pkgdir\" install; }", "package() { ${CC:-cc} a.c; }"] { assert!(Recipe::has_tools(s), "{s}"); }
-        for s in ["# build() {\npackage() {\n  install -Dm755 a \"$pkgdir/usr/bin/a\"\n}", "_build=1\nbuilder() { :; }\npkgdesc='A makefile viewer, repatched'", "package() { bsdtar -xf data.tar.xz; }", "source=(python-a.png)"] { assert!(!Recipe::has_tools(s), "{s}"); }
+        for s in ["build() {\n :\n}", "function build {\n :\n}", "  build () { :; }", "prepare() {\n  patch -Np1 -i ../a.patch\n}", "package() {\n  x=$(which a)\n}", "package() { make DESTDIR=\"$pkgdir\" install; }", "package() { ${CC:-cc} a.c; }"] { assert!(simaur::does_more(s), "{s}"); }
+        for s in ["# build() {\npackage() {\n  install -Dm755 a \"$pkgdir/usr/bin/a\"\n}", "_build=1\nbuilder() { :; }\npkgdesc='A makefile viewer, repatched'", "package() { bsdtar -xf data.tar.xz; }", "source=(python-a.png)"] { assert!(!simaur::does_more(s), "{s}"); }
     }
     #[test]
     fn opens_only_files() {

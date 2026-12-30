@@ -6,55 +6,45 @@ use std::fs::{self, File};
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
 use qingqi::process;
+use simaur::State;
 
-use super::fetch::{self, AUR};
-use super::gather::Fnv;
+use super::fetch;
+use super::gather::{Aur, Fnv};
 use super::helper;
 use super::own::{Own, PACMAN};
 use super::shelf::clean;
-use crate::aur::{self, Info};
 use crate::check::{is_name, is_version};
-use crate::door::{self, Door};
 use crate::flat;
 use crate::install::Why;
 use crate::pacman::{self, Local, Trouble, Whole};
-use crate::{jail, versions, web};
+use crate::versions;
 
 /// Our folder with the lists, and what was found out the last time.
 const REPOS: &str = "repos";
 const KEPT: &str = "updates";
-/// How long all repositories may take, and one project.
+/// How long all repositories may take.
 const LONG: Duration = Duration::from_secs(600);
-const SHORT: Duration = Duration::from_secs(30);
-/// What pacman may have to say, and a recipe's own summary, in bytes.
+/// What pacman may have to say, in bytes.
 const SAID: usize = 1 << 20;
-const INFO: usize = 256 << 10;
-/// So many projects are asked at once.
-const ONCE: usize = 8;
-/// How a package is called that's made from a project's last state, and how short a commit may be in a version.
+/// How a package is called that's made from a project's last state, and how much of a commit is shown.
 const GIT: &str = "-git";
-const GIT_END: &str = ".git";
 const COMMIT: usize = 7;
 /// What comes with something else, by the end of its name.
 const EXTRAS: [&str; 3] = [".Locale", ".Debug", ".Sources"];
 
-/// A package that's made from the last state of a project, or of several: which that was when it was first looked at in this version, and which it is now, with blanks in between.
+/// A package that's made from the last state of a project which has changed since.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Git { pub name: String, pub version: String, first: String, now: String, /** Since when that's known, in seconds. */ since: i64 }
+pub struct Git { pub name: String, pub version: String, /** The commit it's at now. */ now: String, /** Since when that's known, in seconds. */ since: i64 }
 impl Git {
-    /// Most have it in their version. If this one hasn't, it's what has changed since then, unless it was made `at` a later time.
-    pub fn is_new(&self, at: i64) -> bool { at <= self.since && commits(&self.version).next().map_or(self.first != self.now, |_| !self.now.split(' ').any(|n| is_in(n, &self.version))) }
+    /// Unless it was made `at` a later time.
+    pub fn is_new(&self, at: i64) -> bool { at <= self.since }
     pub fn short(&self) -> &str { short(&self.now) }
     /// The one it was made from, as far as its version says that.
-    pub fn was(&self) -> &str { commits(&self.version).next().map_or("", short) }
-}
-fn is_in(commit: &str, version: &str) -> bool { commits(version).any(|c| commit.starts_with(c)) }
-/// What in a version can only be a commit. One that's all digits may be a day as well.
-fn commits(version: &str) -> impl Iterator<Item = &str> {
-    version.split(|c: char| !c.is_ascii_alphanumeric()).map(|w| w.strip_prefix('g').unwrap_or(w)).filter(|w| w.len() >= COMMIT && w.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && w.bytes().any(|b| b.is_ascii_alphabetic()))
+    pub fn was(&self) -> &str { simaur::commit(&self.version).map_or("", short) }
 }
 /// One of flatpak's, by its full name there, and what it would be.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -75,7 +65,7 @@ impl Fresh {
             match l.split('\t').collect::<Vec<_>>()[..] {
                 ["stamp", n] => f.stamp = n.parse().unwrap_or(0),
                 ["repo", n, v] => f.repo.push((n.into(), v.into())),
-                ["git", n, v, a, b, t] => f.git.push(Git { name: n.into(), version: v.into(), first: a.into(), now: b.into(), since: t.parse().unwrap_or(0) }),
+                ["git", n, v, now, t] => f.git.push(Git { name: n.into(), version: v.into(), now: now.into(), since: t.parse().unwrap_or(0) }),
                 ["flat", n, u, c, v] if flat::is_full(n) => f.flat.push(Flat { full: n.into(), user: u == "user", commit: c.into(), version: v.into() }),
                 _ => {}
             }
@@ -84,7 +74,7 @@ impl Fresh {
     }
     fn write(&self) -> String {
         let repo = self.repo.iter().map(|(n, v)| format!("repo\t{n}\t{v}\n"));
-        let git = self.git.iter().map(|g| format!("git\t{}\t{}\t{}\t{}\t{}\n", g.name, g.version, g.first, g.now, g.since));
+        let git = self.git.iter().map(|g| format!("git\t{}\t{}\t{}\t{}\n", g.name, g.version, g.now, g.since));
         let flat = self.flat.iter().map(|f| format!("flat\t{}\t{}\t{}\t{}\n", f.full, if f.user { "user" } else { "system" }, f.commit, f.version));
         std::iter::once(format!("stamp\t{}\n", self.stamp)).chain(repo).chain(git).chain(flat).collect()
     }
@@ -144,7 +134,7 @@ pub fn look(cache: &Path, age: Duration, projects: bool) -> Fresh {
     if is_time(cache, age) {
         let (lists, flats, gits) = std::thread::scope(|s| {
             let (a, b) = (s.spawn(|| refresh(cache, began)), s.spawn(flat::newer));
-            let c = s.spawn(|| if projects { gits(&f.git, &folder(cache)) } else { vec![] });
+            let c = s.spawn(|| if projects { gits(&f.git, cache) } else { vec![] });
             (a.join().unwrap_or(false), b.join().unwrap_or_default(), c.join().unwrap_or_default())
         });
         f.git = gits;
@@ -278,114 +268,30 @@ pub fn why(said: &str) -> Why {
     }
 }
 
-/// Those that are made from a project's last state, and in no repository. What couldn't be asked stays as it was.
-fn gits(old: &[Git], lists: &Path) -> Vec<Git> {
+/// Those that are made from a project's last state, in no repository, and not as it is any more. What couldn't be asked stays as it was.
+fn gits(old: &[Git], cache: &Path) -> Vec<Git> {
     let mut own: Vec<Local> = pacman::locals().into_iter().filter(|l| l.name.ends_with(GIT) && is_name(&l.name)).collect();
     if own.is_empty() { return vec![]; }
-    let foreign = pacman::foreign(lists);
+    let foreign = pacman::foreign(&folder(cache));
     own.retain(|l| foreign.contains(&l.name));
     let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    // One that was made again since then begins anew.
-    let was = |l: &Local| old.iter().find(|g| g.name == l.name && g.version == l.version && pacman::said(l, "INSTALLDATE").and_then(|t| t.parse::<i64>().ok()).is_none_or(|t| t <= g.since));
-    let mut out = vec![];
-    for c in own.chunks(ONCE) {
-        out.extend(std::thread::scope(|s| c.iter().map(|l| s.spawn(|| match project(l, was(l).is_some_and(|g| g.is_new(g.since))) {
-            Some(now) => Some(Git { first: was(l).map_or(&now, |g| &g.first).clone(), since: was(l).filter(|g| g.now == now).map_or(time, |g| g.since), name: l.name.clone(), version: l.version.clone(), now }),
-            None => was(l).cloned(),
-        })).collect::<Vec<_>>().into_iter().filter_map(|t| t.join().ok().flatten()).collect::<Vec<_>>()));
-    }
-    out
-}
-/// The last commits of what a package is made from. One that's `new` can't be anything else until it's made again, so it's only asked what it would be.
-fn project(l: &Local, new: bool) -> Option<String> {
-    let base = pacman::said(l, "BASE").filter(|b| is_name(b))?;
-    let s = web::get(&format!("{AUR}/cgit/aur.git/plain/.SRCINFO?h={}", qingqi::escape(base.as_bytes())), INFO, SHORT.as_secs() as u32).ok()?;
-    let mut v = moving(&Info::read(&String::from_utf8_lossy(&s))?, &base);
-    if new { if commits(&l.version).next().is_none() { return None; } v.truncate(1); }
-    states(&l.version, &v, |(url, at)| head(url, at))
-}
-/// All sources of which the last state counts. The one that's called like the package comes first, as its commit is the most likely one to be in the version.
-fn moving(i: &Info, base: &str) -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> = vec![];
-    for (s, _) in i.sources() { if let Some(x) = last_state(&s) && !v.contains(&x) { v.push(x); } }
-    v.sort_by_key(|(url, _)| url.trim_end_matches('/').rsplit('/').next().map(|n| n.trim_end_matches(GIT_END)) != Some(base.trim_end_matches(GIT)));
-    v
-}
-/// The last commits there, or just the one that's in the version: there may be more than a hundred to ask, and then it's as new as can be. None if it isn't and not all of them could be asked.
-fn states<T: Sync>(version: &str, v: &[T], ask: impl Fn(&T) -> Option<String> + Sync) -> Option<String> {
-    let (first, rest) = v.split_at_checked(1)?;
-    let mut all = vec![];
-    for c in std::iter::once(first).chain(rest.chunks(ONCE)) {
-        let now: Vec<Option<String>> = std::thread::scope(|s| c.iter().map(|x| s.spawn(|| ask(x))).collect::<Vec<_>>().into_iter().map(|t| t.join().ok().flatten()).collect());
-        if let Some(n) = now.iter().flatten().find(|n| is_in(n, version)) { return Some(n.clone()); }
-        for n in now { all.push(n?); }
-    }
-    Some(all.join(" "))
-}
-/// Where a source is, and which of its branches, if it's always the last state that counts.
-fn last_state(source: &str) -> Option<(String, String)> {
-    let url = source.split_once("::").map_or(source, |s| s.1);
-    let (url, what) = url.split_once('#').map_or((url, ""), |(u, w)| (u, w));
-    let url = url.strip_prefix("git+").or_else(|| url.starts_with("git://").then_some(url))?.split('?').next()?;
-    // It's the same place nearly everywhere, and without anybody in between.
-    let url = url.strip_prefix("git://").map_or_else(|| url.to_owned(), |r| format!("https://{r}"));
-    let plain = |s: &str| !s.is_empty() && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_graphic());
-    if !url.starts_with("https://") || !plain(&url) { return None; }
-    match what.split_once('=') { None if what.is_empty() => Some((url, "HEAD".into())), Some(("branch", b)) if plain(b) => Some((url, format!("refs/heads/{b}"))), _ => None }
-}
-/// Which commit that is. Anybody may have written where to ask, so git can reach nothing but the internet, and see nothing of the user's.
-fn head(url: &str, at: &str) -> Option<String> {
-    let d = aur::room().ok()?;
-    let mut c = jail::jail(d.path());
-    c.arg("--share-net");
-    for (k, v) in door::told() { c.args(["--setenv", k, &v]); }
-    for (k, v) in [("GIT_TERMINAL_PROMPT", "0"), ("GIT_CONFIG_NOSYSTEM", "1")] { c.args(["--setenv", k, v]); }
-    c.args(["--chdir", "/", "--", "git", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "credential.helper=", "ls-remote", "-q", "--", url, at]).stdin(Stdio::null()).stderr(Stdio::null());
-    process::die_with_us(&mut c);
-    let _door = Door::new(&mut c).ok()?;
-    let s = String::from_utf8_lossy(&helper::said(c, SAID, SHORT)?).into_owned();
-    s.lines().filter_map(|l| l.split_once('\t')).find(|l| l.1 == at).map(|l| l.0.to_owned()).filter(|c| super::recipe::is_commit(c))
+    let names: Vec<String> = own.iter().map(|l| l.name.clone()).collect();
+    let v = simaur::states(&names, &super::recipe::options(Aur::Official, cache), &AtomicBool::new(false)).unwrap_or_else(|_| vec![State::Unknown; own.len()]);
+    own.iter().zip(v).filter_map(|(l, s)| {
+        // One that was made again since then begins anew.
+        let was = old.iter().find(|g| g.name == l.name && g.version == l.version && pacman::said(l, "INSTALLDATE").and_then(|t| t.parse::<i64>().ok()).is_none_or(|t| t <= g.since));
+        match s { State::Same => None, State::Unknown => was.cloned(), State::New(now) => Some(Git { since: was.filter(|g| g.now == now).map_or(time, |g| g.since), name: l.name.clone(), version: l.version.clone(), now }) }
+    }).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn a_commit_in_a_version() {
-        let of = |v: &str| commits(v).collect::<Vec<_>>().join(" ");
-        assert_eq!((of("1.2.r5.gabcdef0-1"), of("r1520.ab12cd3-1"), of("2:0.1.0.r3.g0123456789ab-2"), of("20240101-1"), of("1.2.3-1"), of("r12.effaced-1")), ("abcdef0".into(), "ab12cd3".into(), "0123456789ab".into(), String::new(), String::new(), "effaced".into()));
-        let git = |version: &str, first: &str, now: &str| Git { name: "x-git".into(), version: version.into(), first: first.into(), now: now.into(), since: 5 }.is_new(5);
-        assert!(!Git { first: "a".into(), now: "b".into(), since: 5, ..Default::default() }.is_new(6));
-        assert!(!git("r1.ab12cd3-1", "f", "ab12cd3ffff") && git("r1.ab12cd3-1", "0", "0") && !git("20240101-1", "a", "a") && git("20240101-1", "a", "b"));
-    }
-    /// As in docker-git, cling-git and darling-git.
-    #[test]
-    fn made_from_several_projects() {
-        let info = |v: &str| Info::read(&format!("pkgbase = x\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n{}\npkgname = x\n", v.split(' ').map(|s| format!("\tsource = {s}\n")).collect::<String>())).unwrap();
-        let of = |v: &str, base: &str| moving(&info(v), base).into_iter().map(|(u, a)| format!("{} {a}", u.rsplit('/').next().unwrap())).collect::<Vec<_>>();
-        assert_eq!(of("git+https://github.com/docker/cli.git git+https://github.com/moby/moby.git git+https://github.com/krallin/tini.git#tag=v1 docker.sysusers", "docker-git"), ["cli.git HEAD", "moby.git HEAD"]);
-        assert_eq!(of("cling-llvm::git+https://a.org/llvm-project.git#branch=cling-llvm13 cling::git+https://a.org/cling.git#branch=master cling::git+https://a.org/cling.git#branch=master", "cling-git"), ["cling.git refs/heads/master", "llvm-project.git refs/heads/cling-llvm13"]);
-        // Whichever is at the commit in the version, and nobody is asked after that.
-        let asked = std::sync::atomic::AtomicUsize::new(0);
-        let now = |version: &str, v: &[&str]| { asked.store(0, std::sync::atomic::Ordering::Relaxed); (states(version, v, |c| { asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed); (!c.is_empty()).then(|| c.to_string()) }), asked.load(std::sync::atomic::Ordering::Relaxed)) };
-        let git = |version: &str, now: Option<String>| Git { name: "x-git".into(), version: version.into(), first: "a1".into(), now: now.unwrap(), since: 5 }.is_new(5);
-        let (v, moby) = ("27.5.0+r51096+g2b7e859c4-1", ["aaaaaaaaaaaa", "2b7e859c4fff", "cccccccccccc"]);
-        assert!(!git(v, now(v, &moby).0) && git("r5.dddddddd-1", now("r5.dddddddd-1", &moby).0));
-        assert_eq!(now("r5.dddddddd-1", &moby), (Some(moby.join(" ")), 3));
-        let mut many = vec!["2b7e859c4fff"]; many.extend(["bbbbbbbbbbbb"; 153]);
-        assert_eq!(now(v, &many), (Some(many[0].into()), 1));
-        // One that can't be asked might be the one.
-        assert_eq!((now(v, &["aaaaaaaaaaaa", "", "cccccccccccc"]).0, now(v, &["aaaaaaaaaaaa", "", "2b7e859c4fff"]).0, now(v, &[]).0), (None, Some("2b7e859c4fff".into()), None));
-        // Without a commit in the version it's what has changed since then, in any of them.
-        assert!(git("20240101-1", now("20240101-1", &["a1", "b2"]).0) && !git("20240101-1", now("20240101-1", &["a1"]).0));
-    }
-    #[test]
-    fn which_state_counts() {
-        let of = |s: &str| last_state(s).map(|(u, a)| format!("{u} {a}"));
-        assert_eq!(of("x::git+https://a.org/x.git"), Some("https://a.org/x.git HEAD".into()));
-        assert_eq!(of("git+https://a.org/x?signed#branch=dev/2"), Some("https://a.org/x refs/heads/dev/2".into()));
-        assert_eq!(of("git://a.org/x.git"), Some("https://a.org/x.git HEAD".into()));
-        for s in ["git+https://a.org/x#tag=v1", "git+https://a.org/x#commit=abc", "https://a.org/x.tar.gz", "git+ssh://a.org/x", "git+file:///etc", "x.patch", "git+https://a.org/x y", "git+https://a.org/x#branch=", "git+https://a.org/x#branch=-u", "git+--upload-pack=x"] { assert_eq!(of(s), None, "{s}"); }
+    fn made_from_a_project() {
+        let g = Git { name: "x-git".into(), version: "1.r5.gab12cd34-1".into(), now: "0123456789ab".into(), since: 5 };
+        assert_eq!((g.was(), g.short(), g.is_new(5), g.is_new(6)), ("ab12cd3", "0123456", true, false));
+        assert_eq!(Git { version: "20240101-1".into(), ..g }.was(), "");
     }
     #[test]
     fn what_belongs_together() {
@@ -400,7 +306,7 @@ mod tests {
     }
     #[test]
     fn what_is_kept_is_read_back() {
-        let f = Fresh { repo: vec![("a".into(), "2-1".into()), ("b".into(), "c 2-1".into())], git: vec![Git { name: "x-git".into(), version: "1-1".into(), first: "a".into(), now: "b".into(), since: 9 }], flat: vec![Flat { full: "app/org.x.One/x86_64/stable".into(), user: true, commit: "0a".into(), version: "2.0".into() }, Flat { full: "runtime/org.x.Base/x86_64/1".into(), ..Default::default() }], missed: false, stamp: 7 };
+        let f = Fresh { repo: vec![("a".into(), "2-1".into()), ("b".into(), "c 2-1".into())], git: vec![Git { name: "x-git".into(), version: "1-1".into(), now: "b".into(), since: 9 }], flat: vec![Flat { full: "app/org.x.One/x86_64/stable".into(), user: true, commit: "0a".into(), version: "2.0".into() }, Flat { full: "runtime/org.x.Base/x86_64/1".into(), ..Default::default() }], missed: false, stamp: 7 };
         let r = Fresh::read(&f.write());
         assert!(r.is(&f) && r.stamp == 7);
         for s in ["", "repo", "repo\ta", "x\ty\tz", "flat\t../../etc\tuser\t0\t1", "stamp\tx"] { assert!(Fresh::read(s).is(&Fresh::default()) && Fresh::read(s).stamp == 0, "{s}"); }
@@ -482,15 +388,5 @@ mod tests {
         assert!(get());
         assert_eq!(fs::read(&f).unwrap().len(), was.len());
         assert!(pacman::whole(&folder(d.path()), &pacman::locals()).is_ok());
-    }
-    /// cargo test -p simi -- --ignored --nocapture asks_for_projects
-    #[test]
-    #[ignore = "needs the network"]
-    fn asks_for_projects() {
-for n in ["paru-git", "yay-git", "neovim-git", "niri-git", "docker-git", "cling-git", "darling-git", "no-such-one-git"] {
-            let v = web::get(&format!("{AUR}/cgit/aur.git/plain/.SRCINFO?h={n}"), INFO, 30).ok().and_then(|s| Info::read(&String::from_utf8_lossy(&s))).map(|i| (i.version.clone(), moving(&i, n))).unwrap_or_default();
-            let began = std::time::Instant::now();
-            println!("{n}: {} of {:?}: {:?}, {:?}", v.0, v.1.len(), states(&v.0, &v.1, |(u, a)| head(u, a)), began.elapsed());
-        }
     }
 }

@@ -13,12 +13,10 @@ use std::process::Command;
 use qingqi::process::Progress;
 use qingqi::process;
 
-use crate::door::{self, Door};
-
 /// Where what was built before is unpacked, for what's built with it.
 pub const WITH: &str = "with";
 /// The user's workroom has these, and in there they're in /build. Only what runs with `writes` can change one.
-const ROOM: [&str; 5] = ["recipe", "from", "keys", WITH, "makepkg.conf"];
+const ROOM: [&str; 4] = ["recipe", "from", WITH, "makepkg.conf"];
 
 /// Runs something in there. `d` is the workroom, and /build there.
 pub fn jail(d: &Path) -> Command { jail_with(d, false) }
@@ -46,7 +44,7 @@ pub fn jail_with(d: &Path, with: bool) -> Command {
 }
 /// It may also write to this folder of the workroom, which goes on being one of ours.
 pub fn writes(c: &mut Command, d: &Path, name: &str) { c.arg("--bind").arg(d.join(name)).arg(Path::new("/build").join(name)); }
-/// The same with the network, for programs of the system's that are told where to go. It's this computer's own, where others may listen that ask nobody who they are because they're at no path. Those stay out of reach. What a stranger wrote gets a `Door`.
+/// The same with the network, for programs of the system's that are told where to go. It's this computer's own, where others may listen that ask nobody who they are because they're at no path. Those stay out of reach.
 pub fn online(mut c: Command) -> Command {
     c.arg("--share-net");
     for f in ["/etc/resolv.conf", "/etc/hosts", "/etc/gai.conf"] { c.args(["--ro-bind-try", f, f]); }
@@ -96,7 +94,7 @@ fn ends(first: &OwnedFd) -> bool {
 /// What one run of makepkg may write to besides the sources, by what it's called in there. Each run has its own, in which nobody has ever been.
 const OWN: [(&str, &str); 4] = [("work", "/build/work"), ("home", "/build/home"), ("to", "/build/to"), ("tmp", "/tmp")];
 /// The recipe has to be where it can be changed, as makepkg itself writes the version into it.
-const MAKE: &str = r#"cp -r /build/recipe /build/work/recipe && { [[ ! -d /build/keys ]] || cp -r /build/keys "$HOME/.gnupg"; } && cd /build/work/recipe && exec makepkg --config /build/makepkg.conf --nodeps --noconfirm --noprogressbar "$@""#;
+const MAKE: &str = r#"cp -r /build/recipe /build/work/recipe && cd /build/work/recipe && exec makepkg --config /build/makepkg.conf --nodeps --noconfirm --noprogressbar "$@""#;
 pub struct Run { d: PathBuf, at: PathBuf }
 impl Run {
     pub fn new(d: &Path) -> io::Result<Run> {
@@ -105,13 +103,11 @@ impl Run {
         for (n, _) in OWN { fs::create_dir(at.join(n))?; }
         Ok(Run { d: d.into(), at })
     }
-    /// `c` is one of the jails above. With `out` there's a way to the internet. Whether something couldn't be reached there comes last.
-    pub fn makepkg(&self, mut c: Command, out: bool, args: &[&str], p: &Progress, tick: impl Fn(u32), line: impl Fn(&str) + Sync) -> io::Result<(bool, String, bool)> {
+    /// `c` is one of the jails above.
+    pub fn makepkg(&self, mut c: Command, args: &[&str], p: &Progress, line: impl Fn(&str) + Sync) -> io::Result<(bool, String)> {
         for (n, to) in OWN { c.arg("--bind").arg(self.at.join(n)).arg(to); }
         writes(&mut c, &self.d, "from");
-        let door = if out { c.arg("--share-net"); for (k, v) in door::told() { c.args(["--setenv", k, &v]); } Some(Door::new(&mut c)?) } else { None };
-        let (well, said) = run(c, &[&["bash", "-c", MAKE, "simi"], args].concat(), p, tick, line)?;
-        Ok((well, said, door.is_some_and(|d| d.is_lost())))
+        run(c, &[&["bash", "-c", MAKE, "simi"], args].concat(), p, |_| {}, line)
     }
     /// The packages it has made that can be one of these, the open files themselves.
     pub fn made(&self, names: &[String]) -> io::Result<Vec<File>> {
@@ -144,23 +140,6 @@ fn file(d: &File, name: &std::ffi::OsStr) -> Option<File> {
     // SAFETY: only asks.
     let us = unsafe { libc::geteuid() };
     at(d, name, 0).filter(|f| f.metadata().is_ok_and(|m| m.is_file() && m.uid() == us && m.nlink() == 1 && m.len() <= LARGEST))
-}
-/// How deep it's looked for what has come, and at how much of it.
-const DEEP: u8 = 8;
-const MANY: u32 = 100_000;
-/// How much there is in a folder, also while somebody writes in it.
-pub fn weight(d: &Path) -> u64 {
-    fn of(d: &File, deep: u8, left: &mut u32) -> u64 {
-        let mut n = 0;
-        for e in inside(d).into_iter().flatten().flatten() {
-            if *left == 0 { break; }
-            *left -= 1;
-            // Of the entry itself.
-            match e.metadata() { Ok(m) if m.is_dir() => if deep > 0 && let Some(d) = at(d, &e.file_name(), libc::O_DIRECTORY) { n += of(&d, deep - 1, left); }, Ok(m) if m.is_file() => n += m.len(), _ => {} }
-        }
-        n
-    }
-    folder(d).map_or(0, |f| of(&f, DEEP, &mut { MANY }))
 }
 
 #[cfg(test)]
@@ -222,14 +201,5 @@ mod tests {
         assert!(r.made(&one).is_err() && Run::new(d.path()).unwrap().at.ends_with("run-2"));
         drop(r);
         assert!(fs::read_dir(d.path()).unwrap().next().is_none());
-    }
-    #[test]
-    fn how_much_has_come() {
-        let d = tempfile::tempdir().unwrap();
-        fs::create_dir_all(d.path().join("a/objects/pack")).unwrap();
-        fs::write(d.path().join("a/objects/pack/x"), [0; 1000]).unwrap();
-        fs::write(d.path().join("b"), [0; 10]).unwrap();
-        std::os::unix::fs::symlink("/usr", d.path().join("c")).unwrap();
-        assert_eq!((weight(d.path()), weight(&d.path().join("c")), weight(&d.path().join("no"))), (1010, 0, 0));
     }
 }

@@ -12,7 +12,7 @@ use super::jobs::{self, News, Work};
 use super::file::File;
 use super::left::{self, Left};
 use super::prefs::Review;
-use super::recipe::{self, Known, Make, Recipe, Wish};
+use super::recipe::{self, Known, Make, Recipe, Wish, is_same};
 use super::review::{self, Level, Verdict};
 use super::{ai, setup};
 use super::state::{Dialog, Job, Manager, Msg};
@@ -227,18 +227,17 @@ impl Manager {
         let Some(t) = self.task_mut(id) else { return };
         // That it's dangerous isn't said where it's asked for, so there's a question once it's known what it takes.
         (t.more, t.after) = (more, after);
-        // One that's built from a project's last state may have the same version and be another one all the same.
-        if after.is_some() { t.at = At::Wait; } else { self.look_up(id, by == By::Aur); }
+        if after.is_some() { t.at = At::Wait; } else { self.look_up(id); }
     }
     /// Finds out what building one that's from the AUR takes.
-    fn look_up(&mut self, id: u64, skip: bool) {
+    fn look_up(&mut self, id: u64) {
         let (quit, p) = Quit::new();
         let Some(t) = self.task_mut(id) else { return };
         (t.quit, t.at, t.after) = (Some(quit), At::Look, None);
         let names = if t.what == What::Renew { std::iter::once(t.name.1.clone()).chain(t.more.iter().cloned()).collect() } else { super::front::together(&t.name.1) };
         let renew = t.what == What::Renew;
-        let w = self.wish(names);
-        self.look(move || Looked::Make(id, { let _turn = LOOKS.enter(); made(&w, skip, renew, &p) }));
+        let w = self.wish(names, renew);
+        self.look(move || Looked::Make(id, { let _turn = LOOKS.enter(); if p.cancel.load(Relaxed) { Err(Why::Say(String::new())) } else { recipe::resolve(&w, &p).map(|(m, go)| (Arc::new(m), go)) } }));
     }
     fn get(&mut self, i: u32, anyway: bool) {
         let (name, title, kind) = (self.name_of(i), self.stock.title(i).to_owned(), self.stock.kind(i));
@@ -255,19 +254,19 @@ impl Manager {
         let Some(id) = self.note(name, title, What::Install, Again::Listed) else { return };
         let knew = self.danger(i).is_some();
         if let Some(t) = self.task_mut(id) { t.knew = knew; }
-        self.look_up(id, false);
+        self.look_up(id);
     }
     /// What's asked for with one of the AUR's, with the recipes that were read already.
-    fn wish(&mut self, names: Vec<String>) -> Wish {
+    fn wish(&mut self, names: Vec<String>, renew: bool) -> Wish {
         self.seen.retain(|s| s.0.elapsed() < FRESH);
-        Wish { names, from: self.prefs.aur, cache: self.cache.clone(), seen: self.seen.iter().map(|s| s.1.clone()).collect() }
+        Wish { names, from: self.prefs.aur, cache: self.cache.clone(), seen: self.seen.iter().map(|s| s.1.clone()).collect(), renew }
     }
     /// Shows the files that would be built.
     pub fn read(&mut self) {
         let (id, now) = (self.next_id(), self.now());
         self.ui.file.to(0.0);
         self.ui.names.to(0.0);
-        let own = self.shown_task().filter(|t| matches!(t.at, At::Decide(_))).and_then(Task::make).map(|m| { let main = m.main().recipe.clone(); std::iter::once(main.clone()).chain(m.parts.iter().map(|p| p.recipe.clone()).filter(|r| r.base != main.base)).collect::<Vec<_>>() });
+        let own = self.shown_task().filter(|t| matches!(t.at, At::Decide(_))).and_then(Task::make).and_then(|m| { let main = m.main()?.recipe.clone(); Some(std::iter::once(main.clone()).chain(m.parts.iter().map(|p| p.recipe.clone()).filter(|r| r.base != main.base)).collect::<Vec<_>>()) });
         let name = now.map(|i| self.stock.name(i).to_owned()).unwrap_or_default();
         self.seen.retain(|s| s.0.elapsed() < FRESH);
         let own = own.or_else(|| self.seen.iter().find(|s| s.1.info.packages().any(|n| n == name)).map(|s| vec![s.1.clone()]));
@@ -453,7 +452,7 @@ impl Manager {
         let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) else { return };
         let Some(make) = t.make().cloned() else { return };
         let (At::Choose(go) | At::Decide(Decide { go, .. })) = &t.at else { return };
-        let new: Vec<(Arc<Recipe>, String)> = make.parts.iter().filter(|p| p.recipe.known == Known::New && !judged.iter().any(|j| j.1.is(&p.recipe))).map(|p| (p.recipe.clone(), if p.names.contains(&make.name) { make.name.clone() } else { p.names[0].clone() })).collect();
+        let new: Vec<(Arc<Recipe>, String)> = make.parts.iter().filter(|p| p.known == Known::New && !judged.iter().any(|j| is_same(&j.1, &p.recipe))).map(|p| (p.recipe.clone(), if p.names.contains(&make.name) { make.name.clone() } else { p.names[0].clone() })).collect();
         t.at = At::Review(go.clone());
         if new.is_empty() { return self.decide(id, &[]); }
         let (quit, p) = Quit::new();
@@ -565,7 +564,7 @@ impl Manager {
             let At::Done(say) = t.at else { continue };
             for n in self.tasks.iter().filter(|n| n.after == Some(t.id)).map(|n| (n.id, n.name.clone())).collect::<Vec<_>>() {
                 // It may be in a repository by now, or have come with something else.
-                match self.stock.find(false, &n.1.1).and_then(|i| self.stock.new_one(i)).map(|n| n.by) { Some(by @ (By::Aur | By::Git)) => self.look_up(n.0, by == By::Aur), _ => self.drop_task(n.0) }
+                match self.stock.find(false, &n.1.1).and_then(|i| self.stock.new_one(i)).map(|n| n.by) { Some(By::Aur | By::Git) => self.look_up(n.0), _ => self.drop_task(n.0) }
             }
             // Not in any list until now.
             if self.loose == Some(t.id) { self.loose = None; if let Some(i) = self.stock.find(t.name.0, &t.name.1) { self.show(i); } }
@@ -611,23 +610,12 @@ fn takes_whole(cache: PathBuf) -> Result<(Work, Vec<Item>), Why> {
     let w = super::fresh::whole(&cache, &pacman::locals())?;
     Ok((Work::Renew { cache, gone: vec![] }, w.gone.into_iter().map(|g| g.0).collect()))
 }
-/// What installing one from the AUR takes, and what would have to go for it. None of its files has done anything by then. `skip`: if it's there in that version by then nothing is left to do. `renew`: it's installed, and only a newer one will do.
-fn made(w: &Wish, skip: bool, renew: bool, p: &Progress) -> Result<(Arc<Make>, Vec<Item>), Why> {
-    if p.cancel.load(Relaxed) { return Err(Why::Say(String::new())); }
-    let m = Make { skip, renew, ..recipe::resolve(w, p)? };
-    let l = pacman::locals();
-    if renew && m.is_behind(&l) { return Err(Why::Say("AUR 中没有新版本".into())); }
-    let new = m.as_locals();
-    let go = may_go(&pacman::Plan { conflicts: pacman::conflicts(&new, &l), new, ..Default::default() }, &[&m.name], &l)?;
-    if !m.near.is_empty() { let p = pacman::plan(&m.near, &l).map_err(Why::Pacman)?; if let Some(t) = crate::find::but(&p, &jobs::names(&m.near), &l) { return Err(Why::Pacman(t)); } }
-    Ok((Arc::new(m), go))
-}
 /// What there is to decide about these. `knew`: that the program itself is dangerous was said before. `judged`: what came of those that were looked at only now.
 fn doubts(m: &Make, knew: bool, judged: &[(Arc<Recipe>, Said)]) -> Vec<(String, bool, Said)> {
-    let main = &m.main().recipe.base;
+    let main = m.main().map(|p| &p.recipe.base);
     let mut v: Vec<_> = m.parts.iter().filter_map(|p| {
-        let own = p.recipe.base == *main;
-        let said = match &p.recipe.known { Known::Fine => return None, Known::Unsafe(..) if own && knew => return None, Known::Unsafe(n, why) => Said::Unsafe(*n, why.clone()), Known::New => judged.iter().find(|j| j.0.is(&p.recipe)).map_or(Said::Nobody, |j| j.1.clone()) };
+        let own = Some(&p.recipe.base) == main;
+        let said = match &p.known { Known::Fine => return None, Known::Unsafe(..) if own && knew => return None, Known::Unsafe(n, why) => Said::Unsafe(*n, why.clone()), Known::New => judged.iter().find(|j| is_same(&j.0, &p.recipe)).map_or(Said::Nobody, |j| j.1.clone()) };
         Some((if own { m.name.clone() } else { p.names[0].clone() }, own, said))
     }).collect();
     v.sort_by_key(|s| !s.1);
@@ -662,7 +650,7 @@ pub fn may_go(p: &pacman::Plan, names: &[&str], l: &[pacman::Local]) -> Result<V
     let stay: Vec<&pacman::Local> = l.iter().filter(|o| !p.conflicts.contains(&o.name)).collect();
     let mut hurt: Vec<String> = stay.iter().filter(|o| o.depends.iter().any(|d| { let has = |v: &pacman::Local| crate::versions::fits(&v.name, &v.version, &v.provides, d); l.iter().any(has) && !stay.iter().any(|v| has(v)) && !p.new.iter().any(has) })).map(|o| o.name.clone()).collect();
     hurt.sort();
-    if hurt.is_empty() { Ok(go) } else { Err(Why::Never(format!("与 {} 冲突，而 {} 需要它", jobs::some(&p.conflicts), jobs::some(&hurt)))) }
+    if hurt.is_empty() { Ok(go) } else { Err(recipe::never(&p.conflicts, &hurt)) }
 }
 
 fn found(n: &Name, no: &AtomicBool, spare: Runs) -> Found {
@@ -727,8 +715,7 @@ pub mod tests {
 
     fn over(s: &mut Manager, id: u64, r: Result<Option<String>, End>) { s.job_news(id, News::Over(r)); }
     fn make(name: &str, parts: &[(&str, Known)]) -> Arc<Make> {
-        let of = |n: &str, k: &Known| recipe::Part { recipe: recipe::tests::recipe(&format!("pkgbase = {n}\n\tpkgver = 1\n\tpkgrel = 1\n\tarch = any\n\npkgname = {n}\n"), k.clone()), names: vec![n.into()], stays: vec![n.into()] };
-        Arc::new(Make { name: name.into(), own: vec![name.into()], skip: false, renew: false, parts: parts.iter().map(|(n, k)| of(n, k)).collect(), near: vec![], keep: vec![], built: Default::default() })
+        Arc::new(recipe::tests::make(name, parts.iter().map(|(n, k)| (recipe::tests::one(n, ""), k.clone())).collect(), false))
     }
     fn verdict(level: Level) -> Verdict { Verdict { level, says: "x".into(), found: vec![] } }
     fn list(s: &mut Manager) { s.take(Msg::News(work::News::Stock(Box::new(stock()), true))); s.settle(); }

@@ -148,6 +148,7 @@ impl<F: Fn(News)> Worker<F> {
 /// Takes away what was only half done when its window was closed. The name says whose it was.
 fn sweep(cache: &Path) {
     qingqi::process::TempDir::sweep(cache);
+    simaur::sweep(&super::recipe::room(cache));
     for e in std::fs::read_dir(cache).into_iter().flatten().flatten() {
         let name = e.file_name();
         let whose = name.to_str().and_then(|n| n.strip_suffix(".part")?.rsplit_once('.')?.1.parse::<u32>().ok());
@@ -189,7 +190,11 @@ mod tests {
         let own = format!("programs.{}.part", std::process::id());
         // No process has a number as high.
         for n in [&*own, "programs.4194305.part", "vaur.json.gz.4194305.part", "programs", "x.part", ".part"] { std::fs::write(d.path().join(n), "x").unwrap(); }
+        let killed = super::super::recipe::room(d.path()).join("room-4194305-0");
+        std::fs::create_dir_all(killed.join("work")).unwrap();
         sweep(d.path());
+        assert!(!killed.exists());
+        std::fs::remove_dir(super::super::recipe::room(d.path())).unwrap();
         let mut left: Vec<_> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, [".part", "programs", &*own, "x.part"]);

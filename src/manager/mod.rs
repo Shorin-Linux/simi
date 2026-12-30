@@ -16,7 +16,6 @@ mod menu;
 pub mod own;
 mod pics;
 mod picture;
-mod build;
 mod pages;
 mod pick;
 mod recipe;

@@ -394,7 +394,7 @@ pub mod tests {
         assert_eq!((ups(false, "1-1", &[], Ups::default()), ups(true, "1-1", &[], Ups::default()), ups(false, "3-1", &[], Ups::default())), ("Delta Aur 1-1 → 2-1".into(), String::new(), String::new()));
         // By now a repository may have what came from the AUR.
         assert_eq!(ups(false, "1-1", &[("delta-bin", "2-2")], Ups::default()), "Delta Repo 1-1 → 2-2");
-        let git = |v: &str| Ups { git: Fresh::read(&format!("git\tdelta-bin\t{v}\t0\tab12cd3ffff\t9\n")).git, ..Default::default() };
+        let git = |v: &str| Ups { git: Fresh::read(&format!("git\tdelta-bin\t{v}\tab12cd3ffff\t9\n")).git, ..Default::default() };
         assert_eq!((ups(false, "3.r2.0011aabb-1", &[], git("3.r2.0011aabb-1")), ups(false, "3.r2.0011aabb-1", &[], git("3.r1-1")), ups(true, "3.r2.0011aabb-1", &[], git("3.r2.0011aabb-1"))), ("Delta Git 0011aab → ab12cd3".into(), String::new(), String::new()));
         let lot = |n: &str, was: &str| Lot { name: n.into(), was: was.into(), now: "5".into(), refs: vec![] };
         let base = BASE;
