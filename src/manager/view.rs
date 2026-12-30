@@ -391,12 +391,12 @@ pub fn files(l: &Tone) -> (&'static str, El) { ("构建文件", inline(row().key
 pub fn side_buttons(s: &Manager, l: &Tone) -> Vec<El> {
     s.side_buttons().into_iter().map(|d| {
         // It stands where 安装 does.
-        let e = if d.key == "install" { strong(s, l, d.key, d.label, d.how, d.act) } else { button(s, l, d.key, d.label, d.how, d.act) }.grow(1.0);
-        lit(s, l, d.key, 12.0, if d.key == "remove" { e.hint("卸载（Delete）") } else { e })
+        let e = if matches!(d.key, "install" | "yes") { strong(s, l, d.key, d.label, d.how, d.act) } else { button(s, l, d.key, d.label, d.how, d.act) }.grow(1.0);
+        lit(s, l, d.key, (4.0, 4.0), 16.0, if d.key == "remove" { e.hint("卸载（Delete）") } else { e })
     }).collect()
 }
-/// Around the button the keys are on, and a little away from it so that it shows on any colour.
-fn lit(s: &Manager, l: &Tone, key: &str, radius: f32, e: El) -> El { if s.is_picked(key) { e.child(el().pin(Some(-4.0), Some(-4.0), Some(-4.0), Some(-4.0)).radius(radius + 4.0).ring(l.accent, 2.0)) } else { e } }
+/// Around what the keys are on, and a little away from a button so that it shows on any colour. `out`: how far, across and up, and `radius` is that of the line.
+pub fn lit(s: &Manager, l: &Tone, key: &str, out: (f32, f32), radius: f32, e: El) -> El { if s.is_picked(key) { e.child(el().pin(Some(-out.0), Some(-out.1), Some(-out.0), Some(-out.1)).radius(radius).ring(l.accent, 2.0)) } else { e } }
 fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
     if let Some(e) = super::pages::page(s, p, k, l, r) { return e; }
     let e = col().key("side").label("介绍").padding(16.0).gap(14.0).radius(14.0).fill(l.card).scroll(s.ui.side.at).on_press(Act::Nothing);
@@ -475,32 +475,31 @@ fn file(s: &Manager, l: &Tone, c: El) -> El {
     let head = |p: El, title: &str| row().w_full().gap(14.0).center_y().child(row().size(56.0, 56.0).center().child(p)).child(col().grow(1.0).child(text(title, HEAD, l.ink).bold().line(21.6).cut(Cut::Wrap(4)).w_full()).children((!f.name.is_empty()).then(|| small(&*f.name, l.mute).line(LINE).cut(Cut::Wrap(4)).w_full())));
     let warn = |title: &str| head(picture(crate::warn::sign(s.pics.scale.get(), 45.0), 45.0, [255; 4]).h(45.0 * crate::warn::HIGH), title);
     let own = |flat: bool| head(s.stock.find(flat, &f.id).map_or_else(|| picture(Some(s.pics.sign(Sign::Cube, 44.8, 1.1)), 44.8, l.mute), |i| face(s, l, i, 56.0, 1.1)), &f.title);
-    let (off, close) = (("close", "取消", Kindly::Plain, Act::Close), ("close", "关闭", Kindly::Plain, Act::Close));
-    let get = ("take", "安装", Kindly::Main, Act::Take);
-    match &f.page {
-        Page::Reading => c.child(own(false)).child(ends(s, l, vec![off])),
+    let c = match &f.page {
+        Page::Reading => c.child(own(false)),
         Page::Package => {
             let (who, ink) = match &f.sign { None => (String::new(), l.ink), Some(crate::app::Sign::Repo(r)) => (super::state::source(r).to_owned(), l.ink), Some(crate::app::Sign::By(n)) => (n.clone(), l.ink), Some(crate::app::Sign::Strange) => ("未知签名".into(), l.amber), Some(_) => ("没有签名".into(), l.amber) };
-            c.child(own(false)).child(facts(l, vec![("来源", said(who, ink))])).child(ends(s, l, vec![off, get]))
+            c.child(own(false)).child(facts(l, vec![("来源", said(who, ink))]))
         }
-        Page::Image => c.child(own(false)).child(ends(s, l, vec![off, ("run", "直接运行", Kindly::Plain, Act::Run), get])),
-        Page::Flat(o) => c.child(own(true)).child(facts(l, vec![("来源", said("Flathub", l.ink))])).child(ends(s, l, if o.is_some() { vec![off, get] } else { vec![off] })),
-        Page::Search => c.child(warn("不支持此安装包")).child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在查找适配的软件包…", l.mute).line(LINE))).child(ends(s, l, vec![off])),
+        Page::Image => c.child(own(false)),
+        Page::Flat(_) => c.child(own(true)).child(facts(l, vec![("来源", said("Flathub", l.ink))])),
+        Page::Search => c.child(warn("不支持此安装包")).child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在查找适配的软件包…", l.mute).line(LINE))),
         Page::Match(o) => {
             let i = s.found();
             let title = i.map(|i| s.stock.title(i)).or(o.title.as_deref()).unwrap_or(&o.name);
             let from = i.map_or(&*o.from, |i| s.stock.from(i));
             let icon = i.map_or_else(|| row().size(36.0, 36.0).center().child(picture(Some(s.pics.sign(Sign::Cube, 28.8, 1.1)), 28.8, l.mute)), |i| face(s, l, i, 36.0, 1.1));
             let one = row().w_full().py(7.0).gap(14.0).center_y().child(icon).child(col().grow(1.0).child(t(title, l.ink).bold().line(LINE).cut(Cut::End)).child(small(format!("{} {} · {from}", o.name, o.version), l.mute).line(LINE).cut(Cut::End)));
-            c.child(warn("不支持此安装包")).child(t("已自动为您找到适配的软件包，是否安装？", l.ink).line(LINE).cut(Cut::Wrap(3)).w_full()).child(facts(l, vec![]).child(one)).child(ends(s, l, vec![off, if o.again { ("take", "重新安装", Kindly::Main, Act::Take) } else { get }]))
+            c.child(warn("不支持此安装包")).child(t("已自动为您找到适配的软件包，是否安装？", l.ink).line(LINE).cut(Cut::Wrap(3)).w_full()).child(facts(l, vec![]).child(one))
         }
-        Page::Nothing => c.child(warn("没有找到适配的软件包")).child(ends(s, l, vec![close])),
-        Page::Bad(why) => c.child(warn(why)).child(ends(s, l, vec![close])),
-    }
+        Page::Nothing => c.child(warn("没有找到适配的软件包")),
+        Page::Bad(why) => c.child(warn(why)),
+    };
+    c.child(ends(s, l, super::pages::asked(s)))
 }
 /// The buttons of a dialog, at its right.
 pub fn ends(s: &Manager, l: &Tone, v: Vec<(&str, &str, Kindly, Act)>) -> El {
-    row().w_full().pt(4.0).gap(8.0).child(el().grow(1.0)).children(v.into_iter().map(|(key, n, how, act)| lit(s, l, key, 10.0, button(s, l, key, n, how, act).h(36.0).radius(10.0).w(84f32.max(n.chars().count() as f32 * TEXT + 32.0)))))
+    row().w_full().pt(4.0).gap(8.0).child(el().grow(1.0)).children(v.into_iter().map(|(key, n, how, act)| lit(s, l, key, (4.0, 4.0), 14.0, button(s, l, key, n, how, act).h(36.0).radius(10.0).w(84f32.max(n.chars().count() as f32 * TEXT + 32.0)))))
 }
 /// Over all of it, on the window's own background, while a file is held over it.
 pub fn drop(s: &Manager) -> El {

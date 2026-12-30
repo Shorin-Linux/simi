@@ -151,7 +151,7 @@ impl Manager {
             Act::Task(id) => self.show_task(id), Act::Over(n) => self.show_over(n),
             Act::Stop(id) => self.stop_task(id), Act::Agree(id) => self.agree_task(id), Act::Again(id) => self.again(id),
             Act::Log(id) => if let Some(f) = self.task_mut(id).and_then(|t| t.log_file()) { crate::view::show_log(f); },
-            Act::Tick(n) => self.tick(n), Act::Whole => if let Some(l) = &mut self.leaving { l.all ^= true; }, Act::Gone | Act::AllGone => self.yes(),
+            Act::Tick(n) => self.tick(n), Act::Whole => if let Some(l) = &mut self.leaving { l.all ^= true; self.picks.show = true; }, Act::Gone | Act::AllGone => self.yes(),
             Act::Take => self.take_file(),
             Act::Run => if let Some(f) = &mut self.file { match f.run() { Ok(()) => self.dialog = None, Err(e) => f.page = super::file::Page::Bad(e) } },
             Act::Line(_) => {}
@@ -341,13 +341,17 @@ impl Manager {
         if k == Key::Escape { if !w.is_repeat() { if self.has_pick() && self.dialog.is_none() && !self.panel { self.unpick(); } else { self.back(); } } return; }
         if self.dialog == Some(Dialog::Files) { return self.read_key(&k); }
         if let Some(d) = self.dialog {
+            if matches!(d, Dialog::Leave | Dialog::Many | Dialog::File) && plain {
+                let (act, done) = self.ask_key(&k, m, w.is_repeat());
+                if let Some(a) = act { self.act(a, w); if k == Key::Enter { self.answered(); } }
+                if done { return; }
+            }
             let page = (self.ui.leave.view - LINE).max(LINE);
             if d == Dialog::Leave && let Some(by) = match k { Key::Down => Some(LINE * 3.0), Key::Up => Some(LINE * -3.0), Key::PageDown => Some(page), Key::PageUp => Some(-page), Key::Home => Some(-1e9), Key::End => Some(1e9), _ => None } {
                 let s = &mut self.ui.leave;
                 return s.to((s.at + by).clamp(0.0, (s.total - s.view).max(0.0)));
             }
-            if matches!(d, Dialog::Leave | Dialog::Many) && plain && self.ask_key(&k, m.shift) { return; }
-            match k { Key::Enter => if !w.is_repeat() { self.agree(d); }, Key::Tab => { let r = self.prefs.ai; if let Some(s) = &mut self.setup { s.next(r, m.shift); } } _ => self.write_key(&k, w) }
+            match k { Key::Enter => if d == Dialog::Review && !w.is_repeat() { self.chosen_ai(); }, Key::Tab => { let r = self.prefs.ai; if let Some(s) = &mut self.setup { s.next(r, m.shift); } } _ => self.write_key(&k, w) }
             return;
         }
         // The search has nothing to the right of the caret.
@@ -416,8 +420,6 @@ impl Manager {
     }
     /// A frame shows what's asked.
     fn asks(&mut self) { let q = self.question(); if self.ui.asked.map(|a| a.0) != q { self.ui.asked = q.map(|q| (q, Instant::now())); } }
-    /// Enter in a dialog.
-    fn agree(&mut self, d: Dialog) { match d { Dialog::Settings | Dialog::Files => {} Dialog::Review => self.chosen_ai(), Dialog::File => self.take_file(), Dialog::Leave | Dialog::Many => self.answer() } }
 
     /// Arrows move the light in a menu, and Enter chooses. False if it means nothing there.
     fn menu_key(&mut self, k: &Key, w: &mut Window) -> bool {
@@ -606,6 +608,7 @@ impl Program for Manager {
         self.ui.chips.fit(chips.map_or(0.0, |s| s.0), if self.full { chips.map_or(0.0, |s| s.1) } else { 0.0 });
         self.ui.tabs.fit(if room.low { room.nav[2] - 16.0 } else { room.nav[3] }, if room.low { row } else { all.map_or(0.0, |a| a.0) });
         self.ui.leave.fit(leave.map_or(0.0, |s| s.0), leave.map_or(0.0, |s| s.1));
+        if std::mem::take(&mut self.picks.show) && let (Some(k), Some(e)) = (self.picks.in_dialog(), tree.find(&|e| e.key == "leave")) && let Some(o) = e.find(&|e| e.key == k) { self.ui.leave.show(o.rect[1] - e.rect[1] + self.ui.leave.at, o.rect[3], 6.0); }
         again |= before != (self.ui.side.at, self.ui.side.total, self.ui.chips.total, self.ui.leave.at, self.ui.leave.total);
 
         let colours = [self.tone.top, self.tone.end];
@@ -927,10 +930,10 @@ pub mod tests {
         s.remove();
         many(&mut s);
         s.asks();
-        s.agree(Dialog::Leave);
+        s.yes();
         assert!(s.tasks.is_empty() && s.leaving.is_some());
         std::thread::sleep(READ);
-        s.agree(Dialog::Leave);
+        s.yes();
         assert!(s.dialog.is_none() && s.leaving.is_none() && s.tasks.len() == 1);
         // Once it's gone some other way there's nothing to ask.
         s.tasks.clear();
@@ -976,7 +979,7 @@ pub mod tests {
         s.dropped("/not/there.deb".into());
         assert!(s.dialog == Some(Dialog::File) && matches!(&s.file.as_ref().unwrap().page, file::Page::Bad(w) if w == "文件不存在"));
         // There's nothing to agree to.
-        s.agree(Dialog::File);
+        assert!(s.ask_act().is_none());
         assert!(s.jobs.is_empty() && s.dialog.is_some());
         s.back();
         assert!(s.dialog.is_none());

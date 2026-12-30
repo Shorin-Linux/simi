@@ -10,7 +10,7 @@ use super::signs::Sign;
 use super::state::{self, Act, Manager, Strip};
 use super::tasks::{At, Decide, Found, Said, Task};
 use super::tone::Tone;
-use super::view::{ASK, El, HEAD, Kindly, LINE, Rect, SAFE, alarm, danger, ends, face, facts, files, flat, flat_off, said, scroll_bar, side_buttons, sign, small, t, title, turning};
+use super::view::{ASK, El, HEAD, Kindly, LINE, Rect, SAFE, alarm, danger, ends, face, facts, files, flat, flat_off, lit, said, scroll_bar, side_buttons, sign, small, t, title, turning};
 use crate::aur::Odd;
 use crate::view::join;
 
@@ -177,6 +177,8 @@ pub fn panel(s: &Manager, l: &Tone, (w, h): (f32, f32)) -> El {
         .child(scroll_bar(l, Strip::Tasks, [0.0, PAD, wide, high], s))
 }
 
+/// How many of so many that go along aren't named at first. One more takes no more room than saying so.
+pub fn folded(n: usize) -> usize { n.checked_sub(FEW).filter(|r| *r > 1).unwrap_or(0) }
 /// One is to go: what goes along, and what it leaves behind.
 pub fn leave(s: &Manager, p: &mut Painter, k: f32, l: &Tone, (w, h): (f32, f32), c: El) -> El {
     let Some((v, i)) = s.leaving.as_ref().and_then(|v| Some((v, s.stock.find(v.name.0, &v.name.1)?))) else { return c };
@@ -191,9 +193,9 @@ pub fn leave(s: &Manager, p: &mut Painter, k: f32, l: &Tone, (w, h): (f32, f32),
         Some(Found { left, .. }) => {
             if !along.is_empty() {
                 // Often it's a lot, and what's asked below is to be seen as well.
-                let (rest, hot) = (along.len().saturating_sub(FEW), s.ui.is_hot("all"));
-                let some = if v.all || rest <= 1 { &along[..] } else { &along[..FEW] };
-                let more = (rest > 1).then(|| row().w_full().child(el().grow(1.0)).child(row().key("all").h(26.0).px(8.0).radius(7.0).center_y().fill(if hot { l.hover } else { [0; 4] }).on_press(Act::Whole).child(small(if v.all { "收起".into() } else { format!("还有 {rest} 个") }, if hot { l.ink } else { l.mute })).pin(None, Some(0.0), Some(-8.0), None)).h(LINE));
+                let (rest, hot) = (folded(along.len()), s.ui.is_hot("all"));
+                let some = if v.all || rest == 0 { &along[..] } else { &along[..FEW] };
+                let more = (rest > 0).then(|| row().w_full().child(el().grow(1.0)).child(lit(s, l, "all", (0.0, 0.0), 7.0, row().key("all").h(26.0).px(8.0).radius(7.0).center_y().fill(if hot { l.hover } else { [0; 4] }).on_press(Act::Whole).child(small(if v.all { "收起".into() } else { format!("还有 {rest} 个") }, if hot { l.ink } else { l.mute }))).pin(None, Some(0.0), Some(-8.0), None)).h(LINE));
                 e = e.child(facts(l, vec![("一同卸载", col().grow(1.0).child(names(some, 99, l)).children(more))]));
             }
             if !left.is_empty() {
@@ -203,7 +205,8 @@ pub fn leave(s: &Manager, p: &mut Painter, k: f32, l: &Tone, (w, h): (f32, f32),
                     let tick = on.then(|| s.pics.sign(Sign::Tick, 12.0, 3.4));
                     let mark = if *on { row().size(16.0, 16.0).radius(5.0).center().fill(l.accent).child(picture(tick, 12.0, l.on)) } else { widgets::check(None, 16.0, l.accent, l.full, l.on).radius(5.0) };
                     let one = row().key(format!("left-{n}")).label(&*name).w_full().py(7.5).gap(14.0).center_y().on_press(Act::Tick(n)).child(mark).child(t(name, l.ink).line(LINE).cut(Cut::Wrap(6)).grow(1.0)).child(small(qingqi::human_size(f.size), l.mute));
-                    if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) }
+                    let one = if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) };
+                    lit(s, l, &format!("left-{n}"), (7.0, 0.0), 7.0, one)
                 })));
             }
         }
@@ -217,7 +220,7 @@ pub fn leave(s: &Manager, p: &mut Painter, k: f32, l: &Tone, (w, h): (f32, f32),
     c.child(head).child(e.h(room)).child(act).child(scroll_bar(l, Strip::Leave, [0.0, ASK.2 + over + ASK.3, wide, room], s))
 }
 /// The buttons below.
-fn asked(s: &Manager) -> Vec<(&'static str, &'static str, Kindly, Act)> { s.ask_buttons().into_iter().map(|d| (d.key, d.label, d.how, d.act)).collect() }
+pub fn asked(s: &Manager) -> Vec<(&'static str, &'static str, Kindly, Act)> { s.ask_buttons().into_iter().map(|d| (d.key, d.label, d.how, d.act)).collect() }
 /// Several are to go, and take others along.
 pub fn many(s: &Manager, l: &Tone, h: f32, c: El) -> El {
     let Some(m) = s.many.first() else { return c };
@@ -307,6 +310,17 @@ pub mod tests {
                 assert_eq!(look(&s), (was, want));
             }
         }
+    }
+    /// Whatever it says about the recipes, it's where 安装 is.
+    #[test]
+    fn to_install_it_anyway_is_bold() {
+        let mut s = manager(View::Cards);
+        s.start(Job::Install(vec![s.stock.find(false, "beta").unwrap()]));
+        s.pick(s.stock.find(false, "beta").unwrap(), s.stock.find(false, "beta").unwrap());
+        s.tasks[0].at = At::Decide(Decide { go: vec![], said: vec![("beta".into(), true, Said::Nobody)], odd: vec![] });
+        let e = page(&s, &mut Painter::new("sans-serif"), 1.0, &s.tone, [0.0, 0.0, 300.0, 600.0]).unwrap();
+        let b = e.find(&|e| e.key == "yes").unwrap();
+        assert!(b.label == "仍然安装" && b.kids[0].text.as_ref().unwrap().bold);
     }
     #[test]
     fn nobody_tries_again_what_cant_be() {
