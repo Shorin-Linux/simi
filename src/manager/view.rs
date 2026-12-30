@@ -155,7 +155,7 @@ pub fn view(s: &Manager, p: &mut Painter, k: f32, (w, h): (f32, f32), room: &Roo
     let mut list = room.list;
     if let Some((_, high)) = &bar { list[3] -= high + BELOW; }
     let mut e = col().size(w, h)
-        .child(at(top(s, p, k, l, w), [0.0, 0.0, w, TOP]))
+        .child(at(whole_top(s, p, k, l, w), [0.0, 0.0, w, TOP]))
         .child(at(nav(s, l, room), room.nav))
         .child(at(items(s, p, k, l, room, list), list))
         .child(scroll_bar(l, Strip::List, list, s));
@@ -173,9 +173,15 @@ pub fn view(s: &Manager, p: &mut Painter, k: f32, (w, h): (f32, f32), room: &Roo
     e.children(f.2.old())
 }
 
+/// The toolbar, with the window's own buttons beside it if we have to draw them.
+pub fn whole_top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
+    let Some(b) = &s.ui.frame else { return top(s, p, k, l, w) };
+    let (from, to) = b.wide();
+    b.around(top(s, p, k, l, w - from - to).h(TOP), l.ink, l.hover, Act::Frame)
+}
 pub fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
     let tight = w <= TIGHT;
-    let (part, open) = (s.ui.find.now(), if tight { w - 20.0 - 34.0 * 2.0 - GAPS * 3.0 } else { FIND.1 });
+    let (part, open) = (s.ui.find.now(), if tight { w - 20.0 - if s.ui.frame.is_some() && w < 380.0 { 34.0 + GAPS * 2.0 } else { 34.0 * 2.0 + GAPS * 3.0 } } else { FIND.1 });
     let more = flat(s, l, "more", "菜单", Sign::More, None, false, Act::More);
     // The number keeps its place beside the name, which gives way first.
     let own = wide(p, k, s.title(), HEAD, true).ceil() + 1.0;
@@ -189,15 +195,18 @@ pub fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
         let f = if s.finding { f.on_press(Act::Field) } else { f };
         row().w(wide).h(38.0).pl(12.0 * part).radius(12.0).center_y().fill(a(l.field, part)).child(f).child(look.pr(8.0)).child(el().w(2.0 * part))
     } else { look };
+    // With those in a narrow window there isn't room for all of ours. The menu has the views, and the tabs lead away from the updates.
+    let cramped = |least: f32| s.ui.frame.is_some() && w < least;
+    let look_of = |s: &Manager, l: &Tone| (!cramped(380.0)).then(|| look_of(s, l));
     let n = s.stock.updates().len();
     let on = s.tab == Tab::Up && !s.is_searching();
     let mut rest = vec![];
     if on && s.can_renew_all() { rest.extend([strong(s, l, "all", "全部更新", Kindly::Plain, Act::All), el().w(2.0)]); }
     rest.extend(super::pages::switch(s, l));
-    if n > 0 { rest.push(flat(s, l, "ups", &format!("{n} 个更新"), Sign::Ups, Some(n), on, Act::Ups)); }
+    if n > 0 && !(on && cramped(330.0)) { rest.push(flat(s, l, "ups", &format!("{n} 个更新"), Sign::Ups, Some(n), on, Act::Ups)); }
     let v = row().px(10.0).gap(GAPS).center_y().child(more);
-    if !tight || part == 0.0 { return v.child(name.grow(1.0)).child(find).children(rest).child(look_of(s, l)); }
-    if part >= 1.0 { return v.child(row().grow(1.0).pl(GAPS).child(find)).child(look_of(s, l)); }
+    if !tight || part == 0.0 { return v.child(name.grow(1.0)).child(find).children(rest).children(look_of(s, l)); }
+    if part >= 1.0 { return v.child(row().grow(1.0).pl(GAPS).child(find)).children(look_of(s, l)); }
     // It grows over what's on both sides of it, which stays where it is and fades.
     let sides = row().h(38.0).gap(GAPS).center_y().children(rest);
     let after = sides.wide(p, k, w);
@@ -206,7 +215,7 @@ pub fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
     let cover = |e: El, w: f32| row().w(w).h(38.0).scroll(0.0).child(e.shown(1.0 - part));
     let name = cover(name.h(38.0).pin(Some(0.0), Some(0.0), None, None).w(left(FIND.0, after)), left(wide, after * (1.0 - part)));
     let after = cover(sides.pin(None, Some(0.0), Some(0.0), None), after * (1.0 - part));
-    v.child(row().grow(1.0).center_y().child(name).child(el().w(GAPS)).child(find).child(after)).child(look_of(s, l))
+    v.child(row().grow(1.0).center_y().child(name).child(el().w(GAPS)).child(find).child(after)).children(look_of(s, l))
 }
 /// What the other view is.
 fn look_of(s: &Manager, l: &Tone) -> El {

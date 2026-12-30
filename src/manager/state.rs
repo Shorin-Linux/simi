@@ -34,6 +34,7 @@ const OFFICIAL: [&str; 3] = ["core", "extra", "multilib"];
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Act {
+    /** One of the window's own buttons. */ Frame(qingqi::bar::Control),
     /** It's in the way of what's below. */ Nothing, More, /** The button that opens the search, or closes it. */ Find, Field, View, Ups, /** Updates everything. */ All, Tab(Tab), /** Around things, where only the right button does something. */ Side, Blank, Grip, Bar(Strip),
     Item(u32), /** What the button on its card does. */ Get(u32), Open(u32), Renew(u32), /** Its box in the list. */ Mark(u32),
     /** Those in the details. */ Source, /** Shows the files that would be built, and one of them. */ Read, Sheet(usize), Remove, Install, Start,

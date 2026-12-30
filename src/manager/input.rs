@@ -5,6 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use qingqi::edit::{Did, TextEdit};
+use qingqi::el::Grip;
 use qingqi::fade::Fade;
 use qingqi::font::Fonts;
 use qingqi::hint::{About, Hint};
@@ -48,6 +49,7 @@ const STEPS: u32 = 24;
 pub enum Held { #[default] None, /** Something that does what it does once it's let go. */ On(String), /** The sidebar's edge: where that was, and how wide it was. */ Grip(f32, f32), Bar(Strip, f32), /** Text is being selected. */ Text }
 
 pub struct Ui {
+    /** The window's own buttons, where we have to draw them. */ pub frame: Option<qingqi::bar::Bar>,
     pub hot: String, pub held: Held, /** The dialog that was open at the first of several quick presses. */ first: Option<Dialog>, /** What's asked before something goes, and since when that can be seen. */ pub asked: Option<(u64, Instant)>, mouse: Option<(f32, f32)>, tree: El, /** The open menus with their numbers and places. */ menus: Vec<(u64, [f32; 4], El)>, /** The keys have moved the light, and the pointer has been here since. */ keyed: Option<(f32, f32)>,
     pub list: Scroll, pub side: Scroll, pub chips: Scroll, pub tabs: Scroll, pub tasks: Scroll, /** The text of a recipe, and the names of its files. */ pub file: Scroll, pub names: Scroll, /** What goes with a program, and how much of that dialog is there. */ pub leave: Scroll, pub card: Way, hint: Hint,
     /** How much of the sidebar and of the search is there. */ pub nav: Way, pub find: Way, /** What was searched for, while the search goes. */ pub said: TextEdit, /** The dialog, what's held over the window, and the list of jobs. */ pub fades: (Fade<Act>, Fade<Act>, Fade<Act>), /** The dialog that's fading in or was there last. */
@@ -62,7 +64,7 @@ const RINGS: usize = 48;
 const STEP: f32 = 720.0;
 impl Ui {
     pub fn new(p: &Prefs, began: Instant) -> Self {
-        Ui { hot: String::new(), held: Held::None, first: None, asked: None, mouse: None, tree: qingqi::el::el(), menus: vec![], keyed: None, list: Scroll::default(), side: Scroll::default(), chips: Scroll::default(), tabs: Scroll::default(), tasks: Scroll::default(), file: Scroll::default(), names: Scroll::default(), leave: Scroll::default(), card: Way::new(0.0, FIND), hint: Hint::default(), nav: Way::new(p.side as u8 as f32, SLIDE), find: Way::new(0.0, FIND), said: TextEdit::default(), fades: Default::default(), tried: false, reveal: false,
+        Ui { frame: None, hot: String::new(), held: Held::None, first: None, asked: None, mouse: None, tree: qingqi::el::el(), menus: vec![], keyed: None, list: Scroll::default(), side: Scroll::default(), chips: Scroll::default(), tabs: Scroll::default(), tasks: Scroll::default(), file: Scroll::default(), names: Scroll::default(), leave: Scroll::default(), card: Way::new(0.0, FIND), hint: Hint::default(), nav: Way::new(p.side as u8 as f32, SLIDE), find: Way::new(0.0, FIND), said: TextEdit::default(), fades: Default::default(), tried: false, reveal: false,
             laid: vec![], of: (0, 0, (0.0, 0.0), View::Cards, Tab::Get(0), false), slides: (HashMap::new(), Way::new(0.0, SLIDE)), room: Room::default(), ground: None, spin: (Instant::now(), Default::default(), Default::default()), family: String::new(), began, came: None, rings: Default::default(), secs: 0 }
     }
     /// Whether a press belongs to one before it that was made while another dialog was open, or none.
@@ -142,6 +144,7 @@ impl Manager {
     }
     fn act(&mut self, a: Act, w: &mut Window) {
         match a {
+            Act::Frame(c) => w.control(c),
             Act::Nothing | Act::Side | Act::Field | Act::Grip | Act::Bar(_) => {}
             Act::Blank => if !self.is_searching() { self.stop_finding(); },
             Act::More => { let v = menu::main(self); self.menu_by("more", v, 200.0, false); }
@@ -236,6 +239,9 @@ impl Manager {
         self.ui.hint.enough();
         // Beside an open menu a press only closes that. The right button goes on to open another one there.
         if self.menu.is_some() && self.ui.menu_at(x, y).is_none() { self.menu = None; self.ui.menus.clear(); if b != Button::Right { return; } }
+        // Where there's nothing on the bar it moves the window.
+        let on = if self.ui.menu_at(x, y).is_some() { Grip::No } else { self.ui.tree.grip_at(x, y) };
+        if w.grip(on, b, x, y, clicks) { return; }
         let Some((act, key, rect)) = self.ui.under(x, y, &|e| e.action.is_some()).and_then(|e| Some((e.action.clone()?, e.key.clone(), e.rect))) else { return };
         // Beside the list of jobs a press closes that, and still does what it's for.
         if self.panel && !self.ui.tree.find(&|e| e.key == "tasks").is_some_and(|e| within(e.rect, x, y)) { self.panel(false, None); if act == Act::Tasks { return; } }
@@ -480,6 +486,7 @@ impl Manager {
 }
 
 impl Program for Manager {
+    fn bars(&self) -> bool { true }
     fn event(&mut self, e: Event, w: &mut Window) {
         match e {
             Event::Wake => { while let Ok(m) = self.from.try_recv() { self.take(m); } self.heard(); }
@@ -528,6 +535,7 @@ impl Program for Manager {
         let came = *self.ui.came.get_or_insert_with(Instant::now);
         // Asks for the icons.
         self.pics.scale.set(w.scale());
+        self.ui.frame = w.bar();
         let size = w.size();
         self.settle();
         let room = Room::of(size.0, size.1, self);
@@ -541,6 +549,7 @@ impl Program for Manager {
 
     fn draw(&mut self, p: &mut Painter, w: &mut Window, size: (f32, f32), k: f32) {
         self.pics.scale.set(k);
+        self.ui.frame = w.bar();
         self.pics.begin();
         if self.ui.family != self.theme.font { if !self.ui.family.is_empty() { p.fonts = Fonts::new(&self.theme.font); p.forget(); } self.ui.family = self.theme.font.clone(); }
         let points = (size.0 / k, size.1 / k);
@@ -879,6 +888,30 @@ pub mod tests {
             let signs: Vec<f32> = (0..=50).map(|i| at(&see(i as f32 / 50.0), "find").unwrap()[0]).collect();
             let most = (signs[50] - signs[0]) / 50.0 + 0.5;
             assert!(signs[50] > signs[0] + 20.0 && signs.windows(2).all(|w| (0.0..=most).contains(&(w[1] - w[0]))), "{signs:?}");
+        }
+    }
+    #[test]
+    fn the_windows_own_buttons_are_never_pushed_out() {
+        let mut p = Painter::new("sans-serif");
+        for (tab, words) in [(Tab::Up, false), (Tab::Up, true), (Tab::Hot, false)] {
+            let mut s = manager(View::List);
+            s.go(tab);
+            s.settle();
+            s.finding = words;
+            s.ui.find.put(words as u8 as f32);
+            for (layout, w) in [("close:minimize", 1100.0), (":minimize,maximize,close", 1100.0), (":minimize,maximize,close", 700.0), (":minimize,maximize,close", 480.0), (":minimize,maximize,close", 400.0), ("minimize,maximize,close:", 400.0)] {
+                s.ui.frame = Some(qingqi::bar::Bar::like(layout));
+                let mut e = view::whole_top(&s, &mut p, 1.0, &s.tone, w);
+                e.layout(&mut p, 1.0, [0.0, 0.0, w, 54.0]);
+                let (from, to) = s.ui.frame.as_ref().unwrap().wide();
+                fn all(e: &El, v: &mut Vec<(String, [f32; 4])>) { if !e.key.is_empty() { v.push((e.key.clone(), e.rect)); } for k in &e.kids { all(k, v); } }
+                let mut v = vec![];
+                all(&e, &mut v);
+                v.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+                for (k, r) in &v { let own = k.starts_with("bar-"); assert!(r[0] >= if own { 12.0 } else { from + 10.0 } && r[0] + r[2] <= w - if own { 12.0 } else { to + 10.0 } + 0.01, "{tab:?} {words} {layout} {w} {k}: {r:?}"); }
+                for p in v.windows(2).filter(|p| p[0].0 != "words") { assert!(p[0].1[0] + p[0].1[2] <= p[1].1[0] + 0.01, "{tab:?} {words} {layout} {w}: {p:?}"); }
+                assert_eq!([e.grip_at(4.0, 4.0), e.grip_at(v[0].1[0] + 9.0, 27.0)], [Grip::Free, Grip::No]);
+            }
         }
     }
     #[test]
