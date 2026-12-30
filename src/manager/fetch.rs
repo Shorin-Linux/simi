@@ -21,8 +21,9 @@ const ANSWER: usize = 4 << 20;
 const ANSWERS: usize = 64 << 20;
 const PAGES: u32 = 200;
 const NEW: usize = 20_000;
-/// As many packages as are asked for at once.
+/// As many packages as one question is about, and as many questions as are asked at once.
 const ASKED: usize = 200;
+const AT_ONCE: usize = 4;
 /// How long one request may take, in seconds: a list, and a question.
 const LONG: u32 = 600;
 const SHORT: u32 = 30;
@@ -34,8 +35,6 @@ const WAIT: Duration = Duration::from_secs(300);
 const POPULAR: &str = "popular";
 /// Which list of all names was seen last.
 const NAMES: &str = "names.tag";
-/// VAUR's list, if it came but something else for it didn't. The next time it needn't come again.
-const WAITS: &str = "vaur.next";
 /// So long it's believed that a list of the same size is the same one.
 const WEEK: Duration = Duration::from_secs(7 * 86400);
 
@@ -54,11 +53,16 @@ pub(super) fn note(cache: &Path, what: &str, well: bool) {
 /// Those that aren't there at all are asked for every time.
 pub fn lists_are_old(cache: &Path, aur: Aur, age: Duration) -> bool { aur.lists().iter().enumerate().any(|(n, l)| cache.join(l).metadata().map_or(true, |m| n == 0 && m.len() == 0)) || is_due(cache, aur.key(), age) }
 
-/// Fetches the lists of the AUR again. True if something has changed.
-pub fn lists(cache: &Path, aur: Aur) -> Result<bool, Miss> {
-    std::fs::create_dir_all(cache).map_err(|_| Miss::Down)?;
-    let new = match aur { Aur::Official => official(cache), Aur::Vaur => vaur(cache) };
-    note(cache, aur.key(), new.is_ok());
+/// Nothing is there yet for this AUR, not even something instead.
+pub fn is_first(cache: &Path, aur: Aur) -> bool { !aur.lists().iter().chain(Aur::Official.lists()).any(|l| cache.join(l).is_file()) }
+
+/// Fetches the lists of the AUR again, and says it at `early` when the first of several is there. True if something has changed, even if not all of it came. What's missing is asked for with the next start.
+pub fn lists(cache: &Path, aur: Aur, early: &dyn Fn()) -> bool {
+    let mut new = false;
+    let r = std::fs::create_dir_all(cache).map_err(|_| Miss::Down).and_then(|()| match aur { Aur::Official => official(cache, &mut new), Aur::Vaur => vaur(cache, &mut new, early) });
+    // Half of it is no reason to wait as long as after all of it.
+    if r.is_err() { std::fs::remove_file(cache.join(format!("{}.{CHECKED}", aur.key()))).ok(); }
+    note(cache, aur.key(), r.is_ok());
     new
 }
 /// A file of our own beside the one it will be, which only this process writes. It goes when it isn't wanted.
@@ -89,9 +93,10 @@ fn through(p: &Path, f: impl FnOnce(&mut dyn Read)) -> bool {
     c.wait().is_ok_and(|s| s.success()) && whole
 }
 fn others(safe: &Path, bad: &Path, names: &Path) -> Option<String> {
-    let mut known = std::collections::HashSet::new();
+    let mut known = vec![];
     // Something else may have come, though it's packed as well.
-    if !through(safe, |o| gather::names(o, |n| { known.insert(n); })) || known.is_empty() { return None; }
+    if !through(safe, |o| known = gather::names(o)) || known.is_empty() { return None; }
+    let mut known: std::collections::HashSet<String> = known.into_iter().collect();
     for l in std::fs::read_to_string(bad).ok()?.lines() { known.extend(Json::read(l).iter().flat_map(|j| j.list("rows")).filter_map(|r| r.text("Name")).map(str::to_owned)); }
     let mut all = String::new();
     if !through(names, |o| { o.read_to_string(&mut all).ok(); }) { return None; }
@@ -106,58 +111,78 @@ pub fn judged(cache: &Path, name: &str) -> Option<(u8, String)> {
     s.lines().filter(|l| l.contains(name)).filter_map(Json::read).flat_map(|j| j.list("rows").to_vec()).find(|r| r.text("Name") == Some(name)).as_ref().and_then(gather::judged)
 }
 
-fn official(cache: &Path) -> Result<bool, Miss> {
+fn official(cache: &Path, new: &mut bool) -> Result<(), Miss> {
     let name = Aur::Official.lists()[0];
     let (part, tag, seen) = (Part::of(cache, name), Part::of(cache, "aur.tag"), cache.join("aur.tag"));
     // It says whether it's still the same, and then it isn't sent again.
     let have = is_whole(&cache.join(name));
     web::list(&format!("{AUR}/packages-meta-v1.json.gz"), &part.0, MOST, LONG, have.then_some(seen.as_path()), Some(&tag.0))?;
-    if part.0.metadata().map_or(0, |m| m.len()) == 0 { return if have { Ok(false) } else { Err(Miss::Server) }; }
+    if part.0.metadata().map_or(0, |m| m.len()) == 0 { return if have { Ok(()) } else { Err(Miss::Server) }; }
     if !is_whole(&part.0) { return Err(Miss::Server); }
     part.done(cache, name)?;
+    *new = true;
     tag.done(cache, "aur.tag").ok();
-    Ok(true)
+    Ok(())
 }
 
 /// VAUR has a list of what's safe, and one of what isn't. All others there are in the AUR it hasn't looked at.
-fn vaur(cache: &Path) -> Result<bool, Miss> {
+/// Each is there for everybody as soon as it has come: whatever lists meet, what's unsafe in one of them is unsafe, and what's in none isn't shown.
+fn vaur(cache: &Path, new: &mut bool, early: &dyn Fn()) -> Result<(), Miss> {
     let [safe, bad, rest] = [0, 1, 2].map(|n| Aur::Vaur.lists()[n]);
     let (one, two, three, names, tag, seen) = (Part::of(cache, safe), Part::of(cache, bad), Part::of(cache, rest), Part::of(cache, "names.gz"), Part::of(cache, NAMES), cache.join(NAMES));
+    // The tag stands for all three. Without it they're made again.
+    let mut put = |p: Part, name: &str| { std::fs::remove_file(&seen).ok(); p.done(cache, name)?; *new = true; Ok::<(), Miss>(()) };
     let (old, list) = (cache.join(safe), format!("{VAUR}/packages-meta-v1.json.gz"));
     // It can't be asked whether that has changed, but only how large it is. As two may happen to be of the same size, that only counts for some days.
-    let (size, waits) = (web::size(&list, SHORT), cache.join(WAITS));
-    let is_it = |p: &Path| !is_old(p, WEEK) && size.is_some_and(|n| p.metadata().is_ok_and(|m| m.len() == n)) && is_whole(p);
-    let same = is_it(&old);
-    if !same && !is_it(&waits) {
-        web::list(&list, &one.0, MOST, LONG, None, None)?;
-        if !is_whole(&one.0) { return Err(Miss::Server); }
-        one.done(cache, WAITS)?;
+    let same = !is_old(&old, WEEK) && web::size(&list, SHORT).is_some_and(|n| old.metadata().is_ok_and(|m| m.len() == n)) && is_whole(&old);
+    if !same {
+        let came = web::list(&list, &one.0, MOST, LONG, None, None).and_then(|()| if is_whole(&one.0) { Ok(()) } else { Err(Miss::Server) });
+        if let Err(e) = came {
+            // Better than nothing of the AUR at all.
+            if !old.is_file() { official(cache, new).ok(); }
+            return Err(e);
+        }
+        put(one, safe)?;
+        early();
     }
 
     unsafe_ones(cache, &two)?;
+    if !std::fs::read(&two.0).is_ok_and(|b| std::fs::read(cache.join(bad)).is_ok_and(|o| o == b)) { put(two, bad)?; }
     let all = format!("{AUR}/packages.gz");
-    let known_ones = cache.join(rest).is_file();
-    web::list(&all, &names.0, MOST, LONG, (same && known_ones).then_some(seen.as_path()), Some(&tag.0))?;
-    if names.0.metadata().map_or(0, |m| m.len()) == 0 {
-        // Nothing new anywhere.
-        if same && known_ones && std::fs::read(&two.0).is_ok_and(|b| std::fs::read(cache.join(bad)).is_ok_and(|o| o == b)) { return Ok(false); }
-        web::list(&all, &names.0, MOST, LONG, None, Some(&tag.0))?;
-    }
+    let known = seen.is_file() && cache.join(rest).is_file();
+    web::list(&all, &names.0, MOST, LONG, known.then_some(seen.as_path()), Some(&tag.0))?;
+    // Nothing new anywhere.
+    if known && names.0.metadata().map_or(0, |m| m.len()) == 0 { return Ok(()); }
 
-    let new = sifted(&[if same { &old } else { &waits }, &two.0, &names.0]).ok_or(Miss::Server)?;
+    let new = sifted(&[&old, &cache.join(bad), &names.0]).ok_or(Miss::Server)?;
     let new = String::from_utf8_lossy(&new);
-    let (new, mut room): (Vec<&str>, usize) = (new.lines().filter(|n| is_name(n)).collect(), ANSWERS);
-    let mut f = std::fs::File::create(&three.0).map_err(|_| Miss::Down)?;
-    for c in new.chunks(ASKED) {
-        let s = web::ask(&format!("{AUR}/rpc/v5/info"), &c.iter().map(|n| ("arg[]", *n)).collect::<Vec<_>>(), ANSWER, SHORT)?;
-        room = room.checked_sub(s.len()).ok_or(Miss::Server)?;
-        writeln!(f, "{}", String::from_utf8_lossy(&s).trim()).map_err(|_| Miss::Down)?;
-    }
-    // All of them or none, as they only fit together.
-    if !same { std::fs::rename(&waits, &old).map_err(|_| Miss::Down)?; }
-    two.done(cache, bad)?; three.done(cache, rest)?;
+    let whole = unrated(&new.lines().filter(|n| is_name(n)).collect::<Vec<_>>(), &cache.join(rest), &three.0, |v| web::ask(&format!("{AUR}/rpc/v5/info"), &v.iter().map(|n| ("arg[]", *n)).collect::<Vec<_>>(), ANSWER, SHORT));
+    whole.map_err(|_| Miss::Down).and_then(|r| { put(three, rest)?; r })?;
     tag.done(cache, NAMES).ok();
-    Ok(true)
+    Ok(())
+}
+/// Asks about these, several questions at a time, and writes what comes into a new list. Where nothing comes it's what the old one has about them. The error inside says that something is missing.
+fn unrated(names: &[&str], old: &Path, to: &Path, ask: impl Fn(&[&str]) -> Result<Vec<u8>, Miss> + Sync) -> std::io::Result<Result<(), Miss>> {
+    use std::sync::Mutex;
+    let f = Mutex::new((std::fs::File::create(to)?, ANSWERS, names.chunks(ASKED), vec![], None));
+    let good = |b: &[u8]| Json::read(&String::from_utf8_lossy(b)).is_some_and(|j| matches!(j.get("results"), Some(Json::List(_))));
+    std::thread::scope(|s| for _ in 0..AT_ONCE.min(names.len().div_ceil(ASKED)) { s.spawn(|| loop {
+        let Some(c) = f.lock().ok().and_then(|mut f| f.2.next()) else { return };
+        let r = ask(c).and_then(|b| if good(&b) { Ok(b) } else { Err(Miss::Server) });
+        let Ok(mut f) = f.lock() else { return };
+        let r = r.and_then(|b| { f.1 = f.1.checked_sub(b.len()).ok_or(Miss::Server)?; writeln!(f.0, "{}", String::from_utf8_lossy(&b).trim()).map_err(|_| Miss::Down) });
+        // It may be too much for them, or they're gone. The others find that out for themselves.
+        if let Err(e) = r { f.3.extend_from_slice(c); f.4 = Some(e); return; }
+    }); });
+    let (mut f, _, left, mut gone, miss) = f.into_inner().map_err(|_| std::io::ErrorKind::Other)?;
+    let Some(miss) = miss else { return Ok(Ok(())) };
+    gone.extend(left.flatten());
+    let gone: std::collections::HashSet<&str> = gone.into_iter().collect();
+    for l in std::fs::read_to_string(old).unwrap_or_default().lines() {
+        let v: Vec<Json> = Json::read(l).iter().flat_map(|j| j.list("results")).filter(|r| r.text("Name").is_some_and(|n| gone.contains(n))).cloned().collect();
+        if !v.is_empty() { writeln!(f, "{}", Json::Map(vec![("results".into(), Json::List(v))]).write())?; }
+    }
+    Ok(Err(miss))
 }
 /// What VAUR takes for unsafe, a page in each line. The first one says how many there are, and those come together.
 fn unsafe_ones(cache: &Path, to: &Part) -> Result<(), Miss> {
@@ -265,12 +290,49 @@ mod tests {
         assert!(std::process::Command::new("sh").args(["-c", "head -c 9M /dev/zero | gzip -1 > \"$0\""]).arg(&long).status().unwrap().success());
         assert!(!through(&long, |o| { std::io::copy(o, &mut std::io::sink()).ok(); }) && through(&safe, |o| { std::io::copy(o, &mut std::io::sink()).ok(); }));
     }
+    /// Few questions at once, and what isn't answered stays as it was.
+    #[test]
+    fn some_questions_may_fail() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let d = tempfile::tempdir().unwrap();
+        let (old, to) = (d.path().join("old"), d.path().join("new"));
+        let names: Vec<String> = (0..ASKED * 9 - 5).map(|n| format!("p{n}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let answer = |v: &[&str], version: &str| format!("{{\"results\":[{}]}}", v.iter().map(|n| format!("{{\"Name\":\"{n}\",\"Version\":\"{version}\"}}")).collect::<Vec<_>>().join(",")).into_bytes();
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap().lines().flat_map(|l| Json::read(l).unwrap().list("results").to_vec()).map(|r| (r.text("Name").unwrap().to_owned(), r.text("Version").unwrap().to_owned())).collect::<std::collections::BTreeMap<_, _>>();
+        let (now, most, asked) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let slowly = |v: &[&str]| { asked.fetch_add(1, SeqCst); most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst); std::thread::sleep(Duration::from_millis(20)); now.fetch_sub(1, SeqCst); Ok(answer(v, "1")) };
+        assert_eq!(unrated(&names, &old, &old, slowly).unwrap(), Ok(()));
+        assert_eq!((read(&old).len(), asked.load(SeqCst), most.load(SeqCst)), (names.len(), 9, AT_ONCE));
+        // One is refused, and one gets something else. Those are known from before.
+        let one = |v: &[&str]| if v.contains(&"p250") { Err(Miss::Server) } else if v.contains(&"p700") { Ok(b"{\"type\":\"error\"}".to_vec()) } else { Ok(answer(v, "2")) };
+        assert_eq!(unrated(&names, &old, &to, one).unwrap(), Err(Miss::Server));
+        let v = read(&to);
+        assert_eq!((v.len(), v.values().filter(|v| *v == "1").count(), &*v["p250"], &*v["p700"], &*v["p900"]), (names.len(), ASKED * 2, "1", "1", "2"));
+        // Nobody answers: each of them notices once, and nobody goes on asking.
+        let asked = AtomicUsize::new(0);
+        assert_eq!(unrated(&names, &old, &to, |_| { asked.fetch_add(1, SeqCst); Err(Miss::Down) }).unwrap(), Err(Miss::Down));
+        assert_eq!((read(&to), asked.load(SeqCst)), (read(&old), AT_ONCE));
+        // Nothing is known from before, or nothing is asked for.
+        assert_eq!(unrated(&names, &d.path().join("none"), &to, one).unwrap(), Err(Miss::Server));
+        assert_eq!(read(&to).len(), names.len() - ASKED * 2);
+        assert_eq!((unrated(&[], &old, &to, one).unwrap(), read(&to).len()), (Ok(()), 0));
+    }
+    #[test]
+    fn the_first_time_is_known() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(is_first(d.path(), Aur::Vaur) && is_first(d.path(), Aur::Official));
+        std::fs::write(d.path().join("vaur.json.gz"), "x").unwrap();
+        assert!(!is_first(d.path(), Aur::Vaur) && is_first(d.path(), Aur::Official));
+        std::fs::rename(d.path().join("vaur.json.gz"), d.path().join("aur.json.gz")).unwrap();
+        assert!(!is_first(d.path(), Aur::Vaur) && !is_first(d.path(), Aur::Official));
+    }
     /// SIMI=<program> SIMI_CACHE=<folder> cargo test --release -p simi -- --ignored --nocapture really_fetches
     #[test]
     #[ignore = "needs the network"]
     fn really_fetches() {
         let d = PathBuf::from(std::env::var("SIMI_CACHE").unwrap());
-        for a in [Aur::Vaur, Aur::Official, Aur::Official] { let t = std::time::Instant::now(); println!("{a:?}: {:?}, {:.1} s", lists(&d, a), t.elapsed().as_secs_f32()); }
+        for a in [Aur::Vaur, Aur::Official, Aur::Official] { let t = std::time::Instant::now(); println!("{a:?}: {:?}, {:.1} s", lists(&d, a, &|| println!("early: {:.1} s", t.elapsed().as_secs_f32())), t.elapsed().as_secs_f32()); }
         let t = std::time::Instant::now();
         println!("{:?}, {:.1} s", popular_now(&d).map(|v| v.len()), t.elapsed().as_secs_f32());
     }

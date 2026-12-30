@@ -36,7 +36,8 @@ pub fn list(url: &str, to: &Path, most: usize, seconds: u32, seen: Option<&Path>
     if let Some(s) = seen { c.arg("--etag-compare").arg(s); }
     if let Some(t) = tag { c.arg("--etag-save").arg(t); }
     bounded(&mut c, most);
-    c.args(["--compressed", "-A", "simi", "--max-time", &seconds.to_string(), "--max-filesize", &most.to_string(), "-w", "%{stderr}%{http_code}", "-o"]).arg(to).args(["--url", url]);
+    // A server that has stopped isn't waited for as long as a slow network.
+    c.args(["--compressed", "-A", "simi", "--speed-limit", "1024", "--speed-time", "30", "--max-time", &seconds.to_string(), "--max-filesize", &most.to_string(), "-w", "%{stderr}%{http_code}", "-o"]).arg(to).args(["--url", url]);
     let o = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|_| Miss::Down)?;
     if o.status.success() { Ok(()) } else { Err(missed(&String::from_utf8_lossy(&o.stderr))) }
 }
@@ -152,6 +153,9 @@ fn value(s: &mut &str, deep: u8) -> Option<Json> {
 }
 fn word(s: &mut &str) -> Option<String> {
     let r = s.strip_prefix('"')?;
+    // Nearly all of them are as they are.
+    let end = r.bytes().position(|b| matches!(b, b'"' | b'\\'))?;
+    if r.as_bytes()[end] == b'"' { *s = &r[end + 1..]; return Some(r[..end].into()); }
     let (mut out, mut i) = (String::new(), r.char_indices());
     while let Some((at, c)) = i.next() {
         match c {

@@ -41,12 +41,17 @@ pub enum Aur { #[default] Vaur, Official }
 impl Aur {
     pub fn key(self) -> &'static str { match self { Aur::Vaur => "vaur", Aur::Official => "aur" } }
     pub fn of(s: &str) -> Self { if s == "aur" { Aur::Official } else { Aur::Vaur } }
-    /// What's downloaded for it. The first is what most is in.
+    /// What's downloaded for it. The first is what most is in, and what isn't in that nobody has looked at, unless it says so itself.
     pub fn lists(self) -> &'static [&'static str] { match self { Aur::Vaur => &["vaur.json.gz", "vaur-unsafe.json", "vaur-others.json"], Aur::Official => &["aur.json.gz"] } }
 }
 impl From {
     pub fn here(aur: Aur) -> Self {
         From { sync: SYNC.into(), catalogues: CATALOGUES.map(PathBuf::from).into(), flathub: flatpaks().into_iter().filter(|_| crate::flat::is_there()).map(|d| d.join("appstream/flathub").join(std::env::consts::ARCH).join("active")).collect(), cache: cache(), aur }
+    }
+    /// The AUR's lists that are read. Without VAUR's own it's the AUR's, where nothing has been looked at.
+    pub fn lists(&self) -> Vec<&'static str> {
+        let own = self.aur.lists();
+        if self.aur == Aur::Vaur && !self.cache.join(own[0]).is_file() { [&own[1..2], Aur::Official.lists()].concat() } else { own.to_vec() }
     }
     /// Changes with anything it's made from.
     pub fn stamp(&self) -> u64 {
@@ -55,7 +60,7 @@ impl From {
         file(Path::new(CONF));
         for d in std::iter::once(self.sync.clone()).chain(self.catalogues.iter().map(|c| c.join("xml"))) { for f in files(&d) { file(&f); } }
         for f in &self.flathub { file(&f.join("appstream.xml.gz")); }
-        for l in self.aur.lists() { file(&self.cache.join(l)); }
+        for l in self.lists() { file(&self.cache.join(l)); }
         // The programs we put first, the languages, and how it's all written down.
         file(Path::new("/proc/self/exe"));
         (self.aur.key(), languages()).hash(&mut h);
@@ -170,18 +175,51 @@ fn objects(mut from: impl Read, mut f: impl FnMut(&str)) {
     }
 }
 
+/// Puts what `f` makes of each of them into `to`, in their order. That's most of the work there is, so several do it at once.
+fn each<T: Send>(from: impl Read, to: &mut Vec<T>, f: impl Fn(&Json, &mut Vec<T>) + Sync) {
+    use std::sync::Mutex;
+    /// So many bytes at a time, and no more of them wait than there are hands.
+    const PART: usize = 512 << 10;
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let (give, parts) = std::sync::mpsc::sync_channel::<(usize, String, Vec<usize>)>(n);
+    // Which part is next, and those that were done before it was.
+    let (parts, all) = (Mutex::new(parts), Mutex::new((0, HashMap::new(), to)));
+    std::thread::scope(|s| {
+        for _ in 0..n {
+            s.spawn(|| loop {
+                let next = parts.lock().map(|p| p.recv());
+                let Ok(Ok((at, text, ends))) = next else { return };
+                let (mut v, mut from) = (vec![], 0);
+                for e in ends { if let Some(j) = Json::read(&text[from..e]) { f(&j, &mut v); } from = e; }
+                let Ok(mut a) = all.lock() else { return };
+                let (next, early, to) = &mut *a;
+                early.insert(at, v);
+                while let Some(v) = early.remove(next) { to.extend(v); *next += 1; }
+            });
+        }
+        let (mut at, mut count, mut text, mut ends) = (0, 0, String::new(), vec![]);
+        objects(from, |o| {
+            if count == MANY { return; }
+            count += 1;
+            text += o;
+            ends.push(text.len());
+            if text.len() >= PART { give.send((at, std::mem::take(&mut text), std::mem::take(&mut ends))).ok(); at += 1; }
+        });
+        give.send((at, text, ends)).ok();
+        drop(give);
+    });
+}
 /// Only what they're called.
-pub fn names(from: impl Read, mut f: impl FnMut(String)) { objects(from, |s| if let Some(n) = Json::read(s).as_ref().and_then(|j| j.text("Name")) { f(n.into()); }); }
+pub fn names(from: impl Read) -> Vec<String> { let mut v = vec![]; each(from, &mut v, |j, v| v.extend(j.text("Name").map(str::to_owned))); v }
 /// Packages of the AUR in a list, however it's made: ours have what VAUR says about them.
-fn aur(from: impl Read, source: u8, unseen: bool) -> Vec<Draft> {
-    let mut v = vec![];
-    objects(from, |s| {
-        let Some(j) = Json::read(s).filter(|_| v.len() < MANY) else { return };
+fn aur(from: impl Read, to: &mut Vec<Draft>, source: u8, unseen: bool) {
+    let most = to.len() + MANY;
+    each(from, to, |j, v| {
         // The AUR's own interface has them in an envelope, and so has the list of the unsafe ones.
         let inner = ["results", "rows"].iter().find_map(|k| Some(j.list(k)).filter(|l| !l.is_empty()));
-        for j in inner.unwrap_or(std::slice::from_ref(&j)) { v.extend(package(j, source, unseen)); }
+        for j in inner.unwrap_or(std::slice::from_ref(j)) { v.extend(package(j, source, unseen)); }
     });
-    v
+    to.truncate(most);
 }
 /// How dangerous VAUR takes one for, and why.
 pub fn judged(j: &Json) -> Option<(u8, String)> { (j.text("Status") == Some("unsafe")).then(|| ((j.number("Score").unwrap_or(0.0) as u8).clamp(1, 10), j.list("Findings").iter().filter_map(|f| if let Json::Text(t) = f { Some(clean(t)) } else { None }).take(REASONS).collect::<Vec<_>>().join(" "))) }
@@ -194,16 +232,17 @@ fn package(j: &Json, source: u8, unseen: bool) -> Option<Draft> {
     let (mark, why) = judged(j).unwrap_or((if unseen { UNSEEN } else { 0 }, String::new()));
     Some(Draft { why, base: if base == name { String::new() } else { base }, version: t("Version"), own: t("Description"), url: t("URL"), rec: Rec { source, mark, next: NONE, votes: j.number("NumVotes").unwrap_or(0.0) as u32, popular: j.number("Popularity").unwrap_or(0.0) as f32, flags: if j.number("OutOfDate").is_some() { OLD } else { 0 } | if j.text("Maintainer").is_none() { ALONE } else { 0 }, ..Default::default() }, name, ..Default::default() })
 }
-/// All of them, by name. The first one counts where there are several.
+/// All of them, by name. Where one is in several lists, as they aren't all from the same moment, being unsafe counts more than being safe, and that more than that nobody has looked at it.
 fn aur_all(f: &From, source: u8) -> Vec<Draft> {
     let mut v = vec![];
-    for (i, l) in f.aur.lists().iter().enumerate() {
+    for l in f.lists() {
         let p = f.cache.join(l);
-        let unseen = i > 0 || f.aur == Aur::Official;
-        if l.ends_with(".gz") { if let Some((mut c, o)) = unpacked(&p) { v.extend(aur(o, source, unseen)); c.wait().ok(); } }
-        else if let Ok(o) = std::fs::File::open(&p) { v.extend(aur(o, source, unseen)); }
+        let unseen = l != Aur::Vaur.lists()[0];
+        if l.ends_with(".gz") { if let Some((mut c, o)) = unpacked(&p) { aur(o, &mut v, source, unseen); c.wait().ok(); } }
+        else if let Ok(o) = std::fs::File::open(&p) { aur(o, &mut v, source, unseen); }
     }
-    v.sort_by(|a, b| a.name.cmp(&b.name));
+    let how = |d: &Draft| match d.rec.mark { UNSEEN => 2, 0 => 1, _ => 0 };
+    v.sort_by(|a, b| a.name.cmp(&b.name).then(how(a).cmp(&how(b))));
     v.dedup_by(|a, b| a.name == b.name);
     v
 }
@@ -561,6 +600,38 @@ mod tests {
         assert_eq!((v.len(), v[0].name.as_str(), v[0].base.as_str(), v[1].base.as_str()), (2, "abc", "big", ""));
         assert_eq!((v[1].own.as_str(), v[1].rec.load, v[1].rec.size, v[1].licence.as_str(), v[1].needs.as_str(), v[1].rec.source), ("Plays media", 2, 2, "GPL LGPL", "glibc qt5-base", 2));
         assert!(v[0].needs.ends_with("d13 …") && packages("rubbish\n%NAME%\nx\n", 0).is_empty());
+    }
+    fn aur(from: impl Read, source: u8, unseen: bool) -> Vec<Draft> { let mut v = vec![]; super::aur(from, &mut v, source, unseen); v }
+    /// Several read them at once, and that can't be seen afterwards.
+    #[test]
+    fn a_long_list_stays_in_order() {
+        let n = |i: usize| format!("p{i}{}", "x".repeat(i * 7 % 200));
+        let long: String = (0..20_000).map(|i| format!("{{\"Name\":\"{}\"}},\n", n(i))).collect();
+        assert!(long.len() > 4 * (512 << 10));
+        assert!(names(long.as_bytes()).into_iter().eq((0..20_000).map(n)));
+    }
+    /// The lists come one after another, so they may be from different days. Nothing looks safer than any of them says.
+    #[test]
+    fn lists_of_different_days_never_make_it_safer() {
+        let d = tempfile::tempdir().unwrap();
+        let f = From { sync: d.path().into(), catalogues: vec![], flathub: vec![], cache: d.path().into(), aur: Aur::Vaur };
+        let put = |n: &str, s: &str| if n.ends_with(".gz") { let p = d.path().join(n.trim_end_matches(".gz")); std::fs::write(&p, s).unwrap(); assert!(Command::new("gzip").arg("-f").arg(p).status().unwrap().success()); } else { std::fs::write(d.path().join(n), s).unwrap() };
+        let marks = || aur_all(&f, 0).into_iter().map(|d| (d.name, d.rec.mark)).collect::<Vec<_>>();
+        let is = |v: &[(&str, u8)]| v.iter().map(|(n, m)| (n.to_string(), *m)).collect::<Vec<_>>();
+        assert_eq!(marks(), []);
+        // VAUR can't be had: the AUR's own, and nobody has looked at any of it.
+        let before = f.stamp();
+        put("aur.json.gz", r#"[{"Name":"a"},{"Name":"b"},{"Name":"c"},{"Name":"d"}]"#);
+        assert_eq!((marks(), f.stamp() != before), (is(&[("a", UNSEEN), ("b", UNSEEN), ("c", UNSEEN), ("d", UNSEEN)]), true));
+        // Its first list is there. Of the others nothing is known, so they aren't shown.
+        put("vaur.json.gz", r#"[{"Name":"a"},{"Name":"b"}]"#);
+        assert_eq!(marks(), is(&[("a", 0), ("b", 0)]));
+        // By now `b` isn't safe any more.
+        put("vaur-unsafe.json", r#"{"rows":[{"Name":"b","Status":"unsafe","Score":7},{"Name":"c","Status":"unsafe","Score":3}]}"#);
+        assert_eq!(marks(), is(&[("a", 0), ("b", 7), ("c", 3)]));
+        // These are from before somebody has looked at them.
+        put("vaur-others.json", r#"{"results":[{"Name":"a"},{"Name":"c"},{"Name":"d"}]}"#);
+        assert_eq!(marks(), is(&[("a", 0), ("b", 7), ("c", 3), ("d", UNSEEN)]));
     }
     #[test]
     fn the_aur_is_read_however_it_comes() {

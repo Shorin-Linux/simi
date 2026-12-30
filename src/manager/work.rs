@@ -22,6 +22,7 @@ pub enum Ask {
     /** Reads what there is from last time. */ Open,
     /** Makes the list anew if something it's from has changed, and fetches the AUR's first if that's older than this. */ Renew(Duration),
     /** Something may have been installed or removed. */ Look, /** Something of ours has, so there's always an answer. */ Over,
+    /** What's most in the AUR is there already, and the rest is on its way. */ Came,
     /** The AUR's lists are there, or can't be had. True if they're new. Only the thread that fetches them says so. */ Fetched(bool),
     /** The same for the list of all software. */ Made(bool),
     /** What there's a newer version of. */ Newer(Box<Fresh>),
@@ -38,8 +39,8 @@ const BUSY: Duration = Duration::from_millis(400);
 
 /// What takes long, done by threads and helpers of their own: fetching the AUR's lists, and making ours. True if there's something new. And finding out what's newer. The tests have others.
 #[derive(Clone, Copy)]
-struct Hands { fetch: fn(&Path, Aur) -> bool, make: fn(&Path, Aur) -> bool, look: fn(&Path, Duration, bool) -> Fresh }
-const HANDS: Hands = Hands { fetch: |c, a| fetch::lists(c, a).is_ok_and(|n| n), make: gather, look: fresh::look };
+struct Hands { fetch: fn(&Path, Aur, &dyn Fn()) -> bool, make: fn(&Path, Aur) -> bool, look: fn(&Path, Duration, bool) -> Fresh }
+const HANDS: Hands = Hands { fetch: fetch::lists, make: gather, look: fresh::look };
 
 struct Worker<F: Fn(News)> { cache: PathBuf, aur: Aur, /** Whether projects are asked for their last state. */ projects: bool, tell: F, hands: Hands, /** Of the list the window has. */ stamp: Option<u64>, /** Of what's installed as the window knows it. */ own: Vec<(i64, i64)>, /** For what's done meanwhile. */ me: mpsc::Sender<Ask>, /** Whose lists are coming just now, and what else was asked for since. */ comes: Option<Aur>, then: Option<Duration>, /** The list is being made, and has to be made again after that. */ makes: bool, again: bool, /** The same for what's newer, with how old it may be. */ looks: bool, after: Option<Duration>, fresh: Fresh }
 
@@ -73,19 +74,24 @@ impl<F: Fn(News)> Worker<F> {
             Ask::Renew(age) => {
                 if self.comes.is_none() && !self.makes && !self.looks { sweep(&self.cache); }
                 self.gather();
-                self.look(age);
+                let old = fetch::lists_are_old(&self.cache, self.aur, age);
+                // On a slow network they'd get into each other's way, and at the very first start the list matters more.
+                let first = old && fetch::is_first(&self.cache, self.aur);
+                if first { self.after = Some(self.after.map_or(age, |a| a.min(age))); } else { self.look(age); }
                 // One at a time, and asking again doesn't make it quicker.
                 if let Some(a) = self.comes { if a != self.aur { self.then = Some(age); } return; }
-                if fetch::lists_are_old(&self.cache, self.aur, age) {
+                if old {
                     // Without a network it stays as it is, and it's tried again with the next start.
                     let (cache, aur, me, fetch) = (self.cache.clone(), self.aur, self.me.clone(), self.hands.fetch);
                     self.comes = Some(aur);
-                    std::thread::spawn(move || { let new = fetch(&cache, aur); me.send(Ask::Fetched(new)).ok(); });
+                    std::thread::spawn(move || { let new = fetch(&cache, aur, &|| if first { me.send(Ask::Came).ok(); }); me.send(Ask::Fetched(new)).ok(); });
                 }
                 self.done();
             }
+            Ask::Came => { self.gather(); self.look_now(); }
             Ask::Fetched(new) => {
                 self.comes = None;
+                self.look_now();
                 if new { self.gather(); }
                 if let Some(age) = self.then.take() { return self.go(Ask::Renew(age)); }
                 self.done();
@@ -95,7 +101,7 @@ impl<F: Fn(News)> Worker<F> {
                 let new = !f.is(&self.fresh);
                 self.fresh = *f;
                 if new { self.show(); }
-                if let Some(age) = self.after.take() { self.look(age); }
+                self.look_now();
                 self.done();
             }
             Ask::Made(new) => {
@@ -126,6 +132,8 @@ impl<F: Fn(News)> Worker<F> {
         let (cache, projects, me, look) = (self.cache.clone(), self.projects, self.me.clone(), self.hands.look);
         std::thread::spawn(move || { me.send(Ask::Newer(Box::new(look(&cache, age, projects)))).ok(); });
     }
+    /// And what had to wait for something else.
+    fn look_now(&mut self) { if let Some(age) = self.after.take() { self.look(age); } }
     /// Has a list made if the one there isn't of what's there now.
     fn gather(&mut self) {
         if self.makes { self.again = true; return; }
@@ -198,7 +206,7 @@ mod tests {
         static ENDS: RwLock<()> = RwLock::new(());
         fn takes_long(n: &AtomicU32) { n.fetch_add(1, SeqCst); drop(ENDS.read().unwrap()); }
         const LONGEST: Duration = Duration::from_secs(120);
-        let hands = Hands { fetch: |_, _| { takes_long(&FETCHED); true }, make: |_, _| { takes_long(&MADE); true }, look: |_, _, _| { takes_long(&LOOKED); Fresh::default() } };
+        let hands = Hands { fetch: |_, _, _| { takes_long(&FETCHED); true }, make: |_, _| { takes_long(&MADE); true }, look: |_, _, _| { takes_long(&LOOKED); Fresh::default() } };
         let long = ENDS.write().unwrap();
         let d = tempfile::tempdir().unwrap();
         let (to, from) = mpsc::channel();
@@ -212,6 +220,44 @@ mod tests {
         // Made once at first, and again as something was asked for meanwhile or had come.
         assert!(FETCHED.load(SeqCst) == 1 && (2..=3).contains(&MADE.load(SeqCst)) && LOOKED.load(SeqCst) == 2, "{FETCHED:?} {MADE:?} {LOOKED:?}");
         assert!(from.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+    /// The first part is shown while the rest is on its way, and until then nothing else uses the network.
+    #[test]
+    fn the_first_part_doesnt_wait_for_the_rest() {
+        use std::sync::{Mutex, mpsc::Receiver};
+        static WAITS: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+        static DONE: Mutex<Vec<&str>> = Mutex::new(vec![]);
+        fn did(s: &'static str) { DONE.lock().unwrap().push(s); }
+        fn fetch(c: &Path, _: Aur, early: &dyn Fn()) -> bool {
+            let w = WAITS.lock().unwrap().take().unwrap();
+            w.recv().unwrap();
+            did("part");
+            std::fs::write(c.join("vaur.json.gz"), "x").unwrap();
+            early();
+            w.recv().unwrap();
+            did("all");
+            true
+        }
+        let (go, w) = mpsc::channel();
+        *WAITS.lock().unwrap() = Some(w);
+        let hands = Hands { fetch, make: |_, _| { did("made"); true }, look: |_, _, _| { did("looked"); Fresh::default() } };
+        let d = tempfile::tempdir().unwrap();
+        let (to, from) = mpsc::channel();
+        let w = with(d.path().into(), Aur::Vaur, true, hands, move |n| { to.send(n).ok(); });
+        w.send(Ask::Renew(Duration::ZERO)).unwrap();
+        let shown = || assert!(matches!(from.recv_timeout(Duration::from_secs(60)).unwrap(), News::Stock(..)));
+        shown();
+        assert_eq!(*DONE.lock().unwrap(), ["made"]);
+        go.send(()).unwrap();
+        shown();
+        let mut v = DONE.lock().unwrap().clone();
+        v.retain(|s| *s != "looked");
+        assert_eq!(v, ["made", "part", "made"]);
+        // It isn't over yet.
+        assert!(from.recv_timeout(Duration::from_millis(100)).is_err());
+        go.send(()).unwrap();
+        while !matches!(from.recv_timeout(Duration::from_secs(60)).unwrap(), News::Done(_)) {}
+        assert_eq!(DONE.lock().unwrap().iter().filter(|s| **s == "looked").count(), 1);
     }
     /// Damaged or cut short, it's as if there was none, and what's installed is there all the same.
     #[test]
