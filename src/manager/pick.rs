@@ -161,6 +161,8 @@ impl Manager {
         let at = self.asked_at(&v);
         let is_button = |i: usize| !matches!(v[i].1, Act::Whole | Act::Tick(_));
         let vim = !m.shift;
+        // It may have been scrolled out of sight, and it's to be seen what the key does to it.
+        if at.is_some_and(|i| !is_button(i)) && (*k == Key::Enter || *k == Key::Text(" ".into())) { self.picks.show = true; }
         let to = match k {
             Key::Enter => return ((!held).then(|| self.ask_act()).flatten(), true),
             Key::Text(t) if t == " " => return ((!held).then_some(()).and(at.filter(|i| !is_button(*i))).map(|i| v[i].1.clone()), true),
@@ -285,7 +287,10 @@ mod tests {
         let space = Key::Text(" ".into());
         assert_eq!([&space, &Key::Enter].map(|k| s.ask_key(k, NONE, false).0), [Some(Act::Whole), Some(Act::Whole)]);
         s.ask_key(&Key::Tab, NONE, false);
+        // Scrolled away meanwhile, it's shown again.
+        s.picks.show = false;
         assert_eq!((s.ask_key(&space, NONE, false).0, s.ask_key(&space, NONE, true).0), (Some(Act::Tick(0)), None));
+        assert!(std::mem::take(&mut s.picks.show));
         // On a button it's nothing.
         for _ in 0..4 { s.ask_key(&Key::Tab, NONE, false); }
         assert!(s.is_picked("gone") && s.ask_key(&space, NONE, false) == (None, true) && s.ask_key(&Key::Enter, NONE, false).0 == Some(Act::Gone));

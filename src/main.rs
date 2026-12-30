@@ -73,7 +73,7 @@ fn main() {
     qingqi::set_name("simi");
     let Some(mut a) = std::env::args_os().nth(1) else { return manager::run() };
     match a.to_str() {
-        Some("-h" | "--help") => return print!("{HELP}"),
+        Some("-h" | "--help") => { use std::io::Write; std::io::stdout().write_all(HELP.as_bytes()).ok(); return }
         Some("--read") => return read::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
         Some("--list") => return read::serve_list(),
         Some("--gather") => return manager::gather::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
