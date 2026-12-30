@@ -128,6 +128,10 @@ impl Runs {
 }
 /// The question is there after so long, whatever flatpak still has to say.
 const LATE: Duration = Duration::from_secs(2);
+/// How long the size may take once it's known what goes. Mostly it's there at once, and then it doesn't come in later.
+const SIZE: Duration = Duration::from_millis(150);
+/// The first that's said until then, or what comes right after it.
+fn first(from: &Receiver<Option<Spare>>, end: Instant) -> Option<Option<Spare>> { let s = from.recv_timeout(end.saturating_duration_since(Instant::now())).ok()?; Some(soon(from, end.min(Instant::now() + SIZE)).unwrap_or(s)) }
 /// All that's said until then. None if that's nothing.
 fn soon(from: &Receiver<Option<Spare>>, end: Instant) -> Option<Option<Spare>> { let mut last = None; while let Ok(s) = from.recv_timeout(end.saturating_duration_since(Instant::now())) { last = Some(s); } last }
 impl Found {
@@ -326,7 +330,7 @@ impl Manager {
         let (to, from) = channel();
         let (n, gone, end) = (name.1.clone(), self.going(), Instant::now() + LATE);
         self.looks(move |say| spare::without(&[(n, user)], &gone, &|s| { to.send(s.clone()).ok(); say(Looked::Spare(id, s)); }));
-        self.look(move || Looked::Leave(id, { let mut f = found(&name, &p.cancel, Runs::Look); if let Some(s) = soon(&from, end) { f.spare.hear(s); } f }));
+        self.look(move || Looked::Leave(id, { let mut f = found(&name, &p.cancel, Runs::Look); if let Some(s) = first(&from, end) { f.spare.hear(s); } f }));
     }
     /// Those of flatpak's that the user has already said are to go. If one stays after all, so does what it needs: that's looked at once more before it goes.
     fn going(&self) -> Vec<(String, bool)> { self.tasks.iter().filter(|t| t.name.0 && t.what == What::Remove && matches!(t.at, At::Wait | At::Password | At::Run(_))).filter_map(|t| Some((t.name.1.clone(), self.stock.has(self.stock.find(true, &t.name.1)?)?.user))).collect() }
@@ -1096,6 +1100,13 @@ pub mod tests {
         to.send(Some(free())).unwrap();
         assert_eq!(soon(&from, end()), Some(Some(free())));
         assert!(t.elapsed() < Duration::from_secs(2));
+        // One question isn't held up by the size either, while that's still being counted.
+        let (t, far) = (Instant::now(), Instant::now() + Duration::from_secs(30));
+        to.send(Some(free())).unwrap();
+        assert_eq!(first(&from, far), Some(Some(free())));
+        for v in [Some(free()), Some(Spare { size: Some(9), ..free() })] { to.send(v).unwrap(); }
+        assert_eq!(first(&from, far), Some(Some(Spare { size: Some(9), ..free() })));
+        assert!(t.elapsed() < Duration::from_secs(5) && first(&from, Instant::now()).is_none());
         for v in [Some(free()), None] { to.send(v).unwrap(); }
         std::mem::drop(to);
         // It's over early once all is said, and what's there counts even if it's late already.
