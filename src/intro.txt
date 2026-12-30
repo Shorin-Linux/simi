@@ -27,6 +27,7 @@ net.kuribo64.melonDS | NDS 模拟器
 com.calibre_ebook.calibre | 电子书管理
 com.rtosta.zapzap | WhatsApp 客户端
 com.mojang.Minecraft | 我的世界官方启动器
+hmcl-bin | 我的世界启动器 | HMCL
 it.mijorus.gearlever | 管理 AppImage
 net.cozic.joplin_desktop | 开源笔记
 org.gnome.NetworkDisplays | 无线投屏 | GNOME Network Displays
@@ -43,6 +44,7 @@ kate | 文本编辑器 | Kate
 okular | 文档查看器 | Okular
 gwenview | 图像查看器 | Gwenview
 haruna | 视频播放器 | Haruna
+qbittorrent | BT 下载 | qBittorrent
 filelight | 查看磁盘占用 | Filelight
 kcalc | 计算器 | KCalc
 kolourpaint | 画图 | KolourPaint

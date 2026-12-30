@@ -33,12 +33,10 @@
 游戏 | Lutris | 游戏管理 | lutris
 游戏 | Bottles | 运行 Windows 程序 | flathub:com.usebottles.bottles
 游戏 | Prism Launcher | 我的世界启动器 | prismlauncher
-游戏 | HMCL | 我的世界启动器 | hmcl-bin
 游戏 | XMCL | 我的世界启动器 | flathub:app.xmcl.voxelum
 工具 | Mission Center | 系统监视器 | mission-center
 工具 | 百度网盘 | 网盘客户端 | baidunetdisk-bin, flathub:com.baidu.NetDisk
 工具 | LocalSend | 局域网传文件 | localsend-bin, flathub:org.localsend.localsend_app
-工具 | qBittorrent | BT 下载 | qbittorrent
 工具 | FlClash | 网络代理 | flclash-bin
 工具 | 向日葵 | 远程控制 | sunloginclient
 工具 | virt-manager | 虚拟机 | virt-manager
