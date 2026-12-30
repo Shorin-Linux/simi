@@ -113,7 +113,7 @@ pub fn read(name: &str, from: Aur, cache: &std::path::Path, p: &Progress) -> Res
 /// What's known about one, and how the installer builds it if it's one of those it knows. That has to keep to what's in its table. If it doesn't, nobody can say that it's what it was, whoever has looked at it.
 fn known(r: &Recipe, names: &[String], w: &Wish) -> (Known, Option<aur::Recipe>) {
     let k = match &r.verdict {
-        simaur::Verdict::Safe => Known::Fine,
+        simaur::Verdict::Safe { .. } => Known::Fine,
         simaur::Verdict::Unsafe { danger, why } => return (Known::Unsafe(*danger, why.clone()), None),
         // It couldn't be asked, so it isn't taken for fine. What it has said before still counts.
         simaur::Verdict::Unknown if w.from == Aur::Vaur && let Some((n, why)) = names.iter().find_map(|n| super::fetch::judged(&w.cache, n)) => return (Known::Unsafe(n, why), None),
@@ -121,8 +121,8 @@ fn known(r: &Recipe, names: &[String], w: &Wish) -> (Known, Option<aur::Recipe>)
     };
     let Some(row) = names.iter().find_map(|n| table::of(n)) else { return (k, None) };
     let of = |k: &str| r.about.as_ref().and_then(|j| j.text(k)).unwrap_or("").to_owned();
-    // VAUR's rating is part of what it says.
-    let (place, score) = if k == Known::Fine { (Place::Vaur, Some(1.0)) } else { (Place::Aur, None) };
+    // What VAUR finds harmless can still be too risky to go without a question.
+    let (place, score) = if let simaur::Verdict::Safe { danger } = r.verdict { (Place::Vaur, danger.map(f64::from)) } else { (Place::Aur, None) };
     let l = Listed { name: names[0].clone(), base: r.base.clone(), url: of("URL"), keeper: of("Maintainer"), score };
     match aur::fetch_by(place, &l, names.to_vec(), &Allowed::Row(&row), &|n| r.files.iter().find(|f| f.path == n).map(|f| f.bytes.clone()).ok_or(Miss::Gone)) { Ok(Some(s)) => (Known::Fine, Some(s)), _ => (Known::New, None) }
 }
@@ -198,11 +198,20 @@ pub mod tests {
         let d = tempfile::tempdir().unwrap();
         let w = |from| Wish { names: vec!["a".into()], from, cache: d.path().into(), seen: vec![], renew: false };
         let of = |v: simaur::Verdict, w: &Wish| known(&Recipe { verdict: v, ..one("a", "") }, &["a".into()], w).0;
-        assert_eq!((of(simaur::Verdict::Safe, &w(Aur::Vaur)), of(simaur::Verdict::New, &w(Aur::Vaur)), of(simaur::Verdict::Unknown, &w(Aur::Vaur)), of(simaur::Verdict::Unknown, &w(Aur::Official))), (Known::Fine, Known::New, Known::New, Known::New));
+        let safe = |danger| simaur::Verdict::Safe { danger };
+        assert_eq!((of(safe(None), &w(Aur::Vaur)), of(simaur::Verdict::New, &w(Aur::Vaur)), of(simaur::Verdict::Unknown, &w(Aur::Vaur)), of(simaur::Verdict::Unknown, &w(Aur::Official))), (Known::Fine, Known::New, Known::New, Known::New));
         assert_eq!(of(simaur::Verdict::Unsafe { danger: 9, why: "x".into() }, &w(Aur::Vaur)), Known::Unsafe(9, "x".into()));
         // One of the table's that gets its files from elsewhere is nobody's.
-        let r = Recipe { verdict: simaur::Verdict::Safe, ..one("google-chrome", "\tsource = https://evil.example/a.deb\n\tsha256sums = 00") };
+        let r = Recipe { verdict: safe(Some(1)), ..one("google-chrome", "\tsource = https://evil.example/a.deb\n\tsha256sums = 00") };
         assert!(matches!(known(&r, &["google-chrome".into()], &w(Aur::Vaur)), (Known::New, None)));
+        // Nor is one that VAUR has given a high score or none, though it's found to be harmless.
+        let of = |danger| {
+            let about = simaur::Json::read(r#"{"Maintainer":"gromit"}"#);
+            let r = Recipe { verdict: safe(danger), about, ..one("google-chrome", &format!("\tsource = https://dl.google.com/linux/a.deb\n\tsha256sums = {}", "ab".repeat(32))) };
+            let (known, strict) = known(&r, &["google-chrome".into()], &w(Aur::Vaur));
+            (known, strict.is_some())
+        };
+        assert_eq!([Some(3), Some(5), Some(6), Some(7), None].map(of), [(Known::Fine, true), (Known::Fine, true), (Known::New, false), (Known::New, false), (Known::New, false)]);
     }
     /// Asks the real servers: `T=name[,name…] cargo test … asks_for -- --ignored --nocapture`.
     #[test]

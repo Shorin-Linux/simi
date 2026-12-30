@@ -190,10 +190,13 @@ mod tests {
         let own = format!("programs.{}.part", std::process::id());
         // No process has a number as high.
         for n in [&*own, "programs.4194305.part", "vaur.json.gz.4194305.part", "programs", "x.part", ".part"] { std::fs::write(d.path().join(n), "x").unwrap(); }
+        // The first one sweeps by itself, so it has to be there before the other.
+        let used = simaur::Room::new(&super::super::recipe::room(d.path())).unwrap();
         let killed = super::super::recipe::room(d.path()).join("room-4194305-0");
         std::fs::create_dir_all(killed.join("work")).unwrap();
         sweep(d.path());
-        assert!(!killed.exists());
+        assert!(!killed.exists() && used.path().is_dir());
+        drop(used);
         std::fs::remove_dir(super::super::recipe::room(d.path())).unwrap();
         let mut left: Vec<_> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
         left.sort();
