@@ -240,7 +240,7 @@ impl Manager {
         // Beside an open menu a press only closes that. The right button goes on to open another one there.
         if self.menu.is_some() && self.ui.menu_at(x, y).is_none() { self.menu = None; self.ui.menus.clear(); if b != Button::Right { return; } }
         // Where there's nothing on the bar it moves the window.
-        let on = if self.ui.menu_at(x, y).is_some() { Grip::No } else { self.ui.tree.grip_at(x, y) };
+        let on = if self.ui.menu_at(x, y).is_some() { Grip::No } else { self.ui.tree.grip_at(x, y, &is_ground) };
         if w.grip(on, b, x, y, clicks) { return; }
         let Some((act, key, rect)) = self.ui.under(x, y, &|e| e.action.is_some()).and_then(|e| Some((e.action.clone()?, e.key.clone(), e.rect))) else { return };
         // Beside the list of jobs a press closes that, and still does what it's for.
@@ -682,6 +682,8 @@ impl Program for Manager {
 }
 
 /// How the pointer looks over that.
+/// What's below a dialog and around it. It takes presses so that nothing under it does.
+fn is_ground(e: &El) -> bool { matches!(e.action, Some(Act::Nothing)) || e.action == Some(Act::Close) && e.key != "close" }
 fn cursor(key: &str, act: Option<&Act>) -> Cursor { match act { None | Some(Act::Nothing | Act::Side | Act::Blank | Act::Bar(_)) => Cursor::Default, Some(Act::Close) if key == "over" => Cursor::Default, Some(Act::Field | Act::Line(_)) => Cursor::Text, Some(Act::Grip) => Cursor::ColResize, _ => Cursor::Pointer } }
 
 #[cfg(test)]
@@ -910,7 +912,7 @@ pub mod tests {
                 v.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
                 for (k, r) in &v { let own = k.starts_with("bar-"); assert!(r[0] >= if own { 12.0 } else { from + 10.0 } && r[0] + r[2] <= w - if own { 12.0 } else { to + 10.0 } + 0.01, "{tab:?} {words} {layout} {w} {k}: {r:?}"); }
                 for p in v.windows(2).filter(|p| p[0].0 != "words") { assert!(p[0].1[0] + p[0].1[2] <= p[1].1[0] + 0.01, "{tab:?} {words} {layout} {w}: {p:?}"); }
-                assert_eq!([e.grip_at(4.0, 4.0), e.grip_at(v[0].1[0] + 9.0, 27.0)], [Grip::Free, Grip::No]);
+                assert_eq!([e.grip_at(4.0, 4.0, &is_ground), e.grip_at(v[0].1[0] + 9.0, 27.0, &is_ground)], [Grip::Free, Grip::No]);
             }
         }
     }
