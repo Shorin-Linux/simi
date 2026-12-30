@@ -18,6 +18,7 @@ mod pics;
 mod picture;
 mod build;
 mod pages;
+mod pick;
 mod recipe;
 mod review;
 mod prefs;

@@ -69,6 +69,8 @@ pub struct Task {
 enum Again { /** The one of that name in the list. */ Listed, File(PathBuf), /** What was decided about already, with what may go for it, and what the recipe hadn't said. */ Made(Arc<Make>, Vec<Item>, Vec<Odd>) }
 impl Task {
     pub fn is_on(&self) -> bool { !matches!(self.at, At::Failed(_)) }
+    /// Its button can be pressed. It's there all the time, so that nothing moves, but nothing stops pacman once it writes, nor what's being removed.
+    pub fn can_stop(&self) -> bool { self.is_on() && self.free && (self.what != What::Remove || !self.has_begun()) }
     /// It's its turn.
     pub fn has_begun(&self) -> bool { matches!(self.at, At::Run(_) | At::Done(_)) }
     /// The last lines, if there are others.
@@ -98,7 +100,7 @@ impl Task {
 pub struct Over { pub name: Name, pub title: String, pub say: String }
 
 /// What's asked before a program is removed.
-pub struct Leaving { pub name: Name, id: u64, since: Instant, /** Once that's known. */ pub found: Option<Found>, /** All that goes along is named. */ pub all: bool, #[allow(dead_code)] quit: Quit }
+pub struct Leaving { pub name: Name, pub id: u64, since: Instant, /** Once that's known. */ pub found: Option<Found>, /** All that goes along is named. */ pub all: bool, #[allow(dead_code)] quit: Quit }
 /// Whoever is looking for something stops once this is gone.
 pub struct Quit(Arc<Progress>);
 impl Quit { pub fn new() -> (Self, Arc<Progress>) { let p = Arc::new(Progress::default()); (Quit(p.clone()), p) } }

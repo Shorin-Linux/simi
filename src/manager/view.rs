@@ -16,7 +16,7 @@ use super::setup::Line;
 use super::shelf::Kind;
 use super::signs::{KINDS, Sign};
 use super::state::{Act, Dialog, Manager, Strip};
-use super::stock::{PARTS, Tab, View};
+use super::stock::{Tab, View};
 use super::tone::Tone;
 use crate::look::a;
 
@@ -119,7 +119,7 @@ pub fn face(s: &Manager, l: &Tone, i: u32, size: f32, line: f32) -> El {
 }
 
 /// How a button looks: 安装 and the like, 卸载, the same where it's really done, everything else, and those on cards.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kindly { Main, Red, Gone, Plain, /** On a card, in the accent's colour. */ Card, /** On a card, and quiet. */ Quiet, /** Something is missing first. */ Off }
 pub fn button(s: &Manager, l: &Tone, key: &str, label: &str, how: Kindly, act: Act) -> El { drawn(s, l, key, label, how, matches!(how, Kindly::Main | Kindly::Gone | Kindly::Card | Kindly::Quiet), act) }
 /// One beside others that are bold, or where one of them is at other times.
@@ -387,6 +387,16 @@ pub fn alarm(l: &Tone, what: impl Into<String>, why: &str, c: Color) -> El { col
 pub const SAFE: &str = "安全审查";
 pub fn files(l: &Tone) -> (&'static str, El) { ("构建文件", inline(row().key("read").label("查看构建文件").h(26.0).px(8.0).radius(7.0).center_y().hover(l.hover).on_press(Act::Read).child(t("查看", l.ink)), 26.0, 8.0)) }
 
+/// Those at the bottom of the details.
+pub fn side_buttons(s: &Manager, l: &Tone) -> Vec<El> {
+    s.side_buttons().into_iter().map(|d| {
+        // It stands where 安装 does.
+        let e = if d.key == "install" { strong(s, l, d.key, d.label, d.how, d.act) } else { button(s, l, d.key, d.label, d.how, d.act) }.grow(1.0);
+        lit(s, l, d.key, 12.0, if d.key == "remove" { e.hint("卸载（Delete）") } else { e })
+    }).collect()
+}
+/// Around the button the keys are on, and a little away from it so that it shows on any colour.
+fn lit(s: &Manager, l: &Tone, key: &str, radius: f32, e: El) -> El { if s.is_picked(key) { e.child(el().pin(Some(-4.0), Some(-4.0), Some(-4.0), Some(-4.0)).radius(radius + 4.0).ring(l.accent, 2.0)) } else { e } }
 fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
     if let Some(e) = super::pages::page(s, p, k, l, r) { return e; }
     let e = col().key("side").label("介绍").padding(16.0).gap(14.0).radius(14.0).fill(l.card).scroll(s.ui.side.at).on_press(Act::Nothing);
@@ -417,14 +427,7 @@ fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
         add("网址", k_.url(i).into());
         if kind == Kind::Aur { add("投票", k_.rec(i).votes.to_string()); }
     }
-    let one = |key: &str, n: &str, how: Kindly, act: Act| button(s, l, key, n, how, act).grow(1.0);
-    let act = row().w_full().gap(8.0).children(match (has, bad) {
-        // What programs run on goes once none of them needs it any more.
-        (Some(_), _) if i >= PARTS => vec![],
-        (Some(o), _) => vec![Some(one("remove", "卸载", Kindly::Red, Act::Remove)), o.entry.is_some().then(|| one("start", "打开", Kindly::Plain, Act::Start))],
-        (None, Some(_)) => vec![Some(strong(s, l, "install", "仍然安装", Kindly::Red, Act::Install).grow(1.0))],
-        _ => vec![Some(one("install", "安装", Kindly::Main, Act::Install))],
-    }.into_iter().flatten());
+    let act = row().w_full().gap(8.0).children(side_buttons(s, l));
     let e = e.child(title(s, l, i)).child(words).child(facts(l, v));
     // The buttons are at the bottom, or below everything if there's more than fits.
     let room = r[3] - e.high(p, k, r[2]) - 14.0 - 38.0;
@@ -497,7 +500,7 @@ fn file(s: &Manager, l: &Tone, c: El) -> El {
 }
 /// The buttons of a dialog, at its right.
 pub fn ends(s: &Manager, l: &Tone, v: Vec<(&str, &str, Kindly, Act)>) -> El {
-    row().w_full().pt(4.0).gap(8.0).child(el().grow(1.0)).children(v.into_iter().map(|(key, n, how, act)| button(s, l, key, n, how, act).h(36.0).radius(10.0).w(84f32.max(n.chars().count() as f32 * TEXT + 32.0))))
+    row().w_full().pt(4.0).gap(8.0).child(el().grow(1.0)).children(v.into_iter().map(|(key, n, how, act)| lit(s, l, key, 10.0, button(s, l, key, n, how, act).h(36.0).radius(10.0).w(84f32.max(n.chars().count() as f32 * TEXT + 32.0)))))
 }
 /// Over all of it, on the window's own background, while a file is held over it.
 pub fn drop(s: &Manager) -> El {

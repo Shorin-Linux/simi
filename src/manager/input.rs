@@ -210,7 +210,7 @@ impl Manager {
         f.to((f.at + by).clamp(0.0, (f.total - f.view).max(0.0)));
         f.bar.turn();
     }
-    fn find(&mut self) { if self.dialog.is_none() { self.finding = true; let n = self.words.text.len(); self.words.set_selection(0, n); } }
+    fn find(&mut self) { if self.dialog.is_none() { self.unpick(); self.finding = true; let n = self.words.text.len(); self.words.set_selection(0, n); } }
     /// Opens the menu of a button below it, a little away. `end` has their right edges in one line.
     fn menu_by(&mut self, key: &str, v: Vec<menu::Item>, least: f32, end: bool) {
         let Some(r) = self.ui.tree.find(&|e| e.key == key).map(|e| e.rect) else { return };
@@ -220,6 +220,7 @@ impl Manager {
     fn down(&mut self, b: Button, x: f32, y: f32, clicks: u32, w: &mut Window) {
         // The second press of a double click was meant for what was there at the first, not for a dialog that has come or gone since.
         if self.ui.is_late(clicks, self.dialog) { return; }
+        self.unpick();
         self.ui.hint.enough();
         // Beside an open menu a press only closes that. The right button goes on to open another one there.
         if self.menu.is_some() && self.ui.menu_at(x, y).is_none() { self.menu = None; self.ui.menus.clear(); if b != Button::Right { return; } }
@@ -329,6 +330,7 @@ impl Manager {
             if k != Key::Menu { self.menu = None; self.ui.light(None); }
         }
         self.ui.hint.enough();
+        self.check_picks();
         let cmd = match k {
             Key::Command('1') => Some(Cmd::View(View::Cards)), Key::Command('2') => Some(Cmd::View(View::List)),
             Key::Command('o') => Some(Cmd::File), Key::Command('b') => Some(Cmd::Side), Key::Function(5) => Some(Cmd::Refresh),
@@ -336,7 +338,7 @@ impl Manager {
             _ => None,
         };
         if let Some(c) = cmd.filter(|_| plain) { if !w.is_repeat() { self.run(c, w); } return; }
-        if k == Key::Escape { if !w.is_repeat() { self.back(); } return; }
+        if k == Key::Escape { if !w.is_repeat() { if self.has_pick() && self.dialog.is_none() && !self.panel { self.unpick(); } else { self.back(); } } return; }
         if self.dialog == Some(Dialog::Files) { return self.read_key(&k); }
         if let Some(d) = self.dialog {
             let page = (self.ui.leave.view - LINE).max(LINE);
@@ -344,9 +346,15 @@ impl Manager {
                 let s = &mut self.ui.leave;
                 return s.to((s.at + by).clamp(0.0, (s.total - s.view).max(0.0)));
             }
+            if matches!(d, Dialog::Leave | Dialog::Many) && plain && self.ask_key(&k, m.shift) { return; }
             match k { Key::Enter => if !w.is_repeat() { self.agree(d); }, Key::Tab => { let r = self.prefs.ai; if let Some(s) = &mut self.setup { s.next(r, m.shift); } } _ => self.write_key(&k, w) }
             return;
         }
+        // The search has nothing to the right of the caret.
+        let end = { let e = &self.words; e.preedit.is_empty() && e.sel == (e.text.len(), e.text.len()) };
+        let (act, done) = self.side_key(&k, m, w.is_repeat(), end);
+        if let Some(a) = act { self.act(a, w); }
+        if done { return; }
         // What's asked there comes first.
         if k == Key::Enter && !w.is_repeat() {
             if let Some((id, ask)) = self.shown_task().and_then(|t| match &t.at { At::Ask(_) => Some((t.id, true)), At::Decide(d) => d.is_calm().then_some((t.id, true)), At::Failed(_) => Some((t.id, false)), _ => None }) { return if ask { self.agree_task(id) } else { self.again(id) }; }
@@ -373,7 +381,7 @@ impl Manager {
                 else { self.main(); }
             }
             Key::Enter => {}
-            Key::Delete if empty => if !w.is_repeat() { self.remove(); },
+            Key::Delete if end => if !w.is_repeat() { self.remove(); },
             Key::Tab if list && !m.shift => if let Some(i) = self.at { self.mark(i); self.step_by(1, false); },
             Key::Tab => {}
             Key::Menu => {
@@ -402,14 +410,14 @@ impl Manager {
         if self.panel { self.panel(false, None); } else if self.dialog.is_some() { self.close(); } else if let Some(id) = self.shown_task().filter(|t| matches!(t.at, At::Ask(_) | At::Decide(_) | At::Review(_))).map(|t| t.id) { self.stop_task(id); } else if self.finding { self.stop_finding(); } else if !self.chosen.is_empty() { self.chosen.clear(); self.full = false; } else if self.tab != Tab::Get(0) { self.go(Tab::Get(0)); }
     }
     /// What's asked about goes, if there was time to read that.
-    fn yes(&mut self) {
+    pub fn yes(&mut self) {
         if self.question().is_none() || self.ui.asked.is_none_or(|a| Some(a.0) != self.question() || a.1.elapsed() < READ) { return; }
         if self.dialog == Some(Dialog::Many) { self.all_gone(); } else { self.gone(); }
     }
     /// A frame shows what's asked.
     fn asks(&mut self) { let q = self.question(); if self.ui.asked.map(|a| a.0) != q { self.ui.asked = q.map(|q| (q, Instant::now())); } }
     /// Enter in a dialog.
-    fn agree(&mut self, d: Dialog) { match d { Dialog::Settings | Dialog::Files => {} Dialog::Review => self.chosen_ai(), Dialog::File => self.take_file(), Dialog::Leave | Dialog::Many => self.yes() } }
+    fn agree(&mut self, d: Dialog) { match d { Dialog::Settings | Dialog::Files => {} Dialog::Review => self.chosen_ai(), Dialog::File => self.take_file(), Dialog::Leave | Dialog::Many => self.answer() } }
 
     /// Arrows move the light in a menu, and Enter chooses. False if it means nothing there.
     fn menu_key(&mut self, k: &Key, w: &mut Window) -> bool {
@@ -481,7 +489,7 @@ impl Program for Manager {
                 let any = !t.is_empty();
                 e.preedit = t;
                 self.ui.hint.enough();
-                if any { self.menu = None; if self.dialog.is_none() { self.finding = true; } }
+                if any { self.menu = None; if self.dialog.is_none() { self.unpick(); self.finding = true; } }
             }
             Event::Commit(t) => { let Some((e, _)) = self.edit().filter(|(e, _)| !e.text.is_empty() || !t.trim().is_empty()) else { return }; e.insert(&t); self.ui.hint.enough(); self.menu = None; self.wrote(); }
             Event::Erase(a, b) => { let Some((e, _)) = self.edit() else { return }; let c = e.sel.1; e.set_selection(c.saturating_sub(a), c + b); e.insert(""); self.wrote(); }
@@ -494,6 +502,7 @@ impl Program for Manager {
             Event::Up { .. } | Event::Mods(_) | Event::Released | Event::Focus(_) | Event::Data(..) | Event::DragEnd => return,
         }
         self.ask_next();
+        self.check_picks();
         self.ui.tidy(self.menu.is_some());
         self.later(w);
         w.redraw();
