@@ -192,7 +192,7 @@ impl Manager {
     /// Keys while a text is written that they don't mean anything else to.
     fn write_key(&mut self, k: &Key, w: &mut Window) {
         let Some((e, _)) = self.edit() else { return };
-        match e.press(k, w.mods()) {
+        match e.press(k, w.key_mods()) {
             Did::Typed => self.wrote(),
             Did::Copy(t) if !t.is_empty() => w.copy_text(&t), Did::Cut(t) if !t.is_empty() => { w.copy_text(&t); self.wrote(); }
             Did::Paste => { w.read("text/plain;charset=utf-8"); }
@@ -334,7 +334,7 @@ impl Manager {
     }
 
     fn key(&mut self, k: Key, w: &mut Window) {
-        let m = w.mods();
+        let m = w.key_mods();
         let plain = !m.alt && !m.logo;
         if self.menu.is_some() {
             if self.menu_key(&k, w) { return; }

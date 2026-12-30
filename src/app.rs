@@ -328,7 +328,7 @@ impl App {
             // Nothing else while it's in somebody's hand.
             _ if self.stage_is_held() => if k == Key::Escape { self.stage_up(w, false); },
             Key::Tab => {
-                let (n, back) = (stops.len(), w.mods().shift);
+                let (n, back) = (stops.len(), w.key_mods().shift);
                 let i = self.at.and_then(|a| stops.iter().position(|s| *s == a));
                 // The first one after the button that's meant anyway.
                 self.at = if n == 0 { None } else { Some(stops[match i { None => if back { n - 1 } else { 0 }, Some(i) => (i + if back { n - 1 } else { 1 }) % n }]) };
