@@ -49,6 +49,8 @@ const RULE: f32 = 9.0;
 const MENU_PAD: f32 = 6.0;
 /// Between a menu and the one beside it.
 const APART: f32 = 4.0;
+/// What's between the things in the bar.
+const GAPS: f32 = 4.0;
 /// The search, closed and open.
 pub const FIND: (f32, f32) = (34.0, 300.0);
 /// How wide the details are beside cards and beside the list, and what's around them.
@@ -165,38 +167,40 @@ pub fn view(s: &Manager, p: &mut Painter, k: f32, (w, h): (f32, f32), room: &Roo
     e.children(f.2.old())
 }
 
-fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
+pub fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
     let tight = w <= TIGHT;
-    let (now, open) = (s.ui.find.now(), if tight { w - 20.0 - 34.0 * 2.0 - 4.0 * 3.0 } else { FIND.1 });
-    // As long as any of the search is there.
-    let alone = tight && now > 0.0;
-    let mut v = row().px(10.0).gap(4.0).center_y().child(flat(s, l, "more", "菜单", Sign::More, None, false, Act::More));
-    if !alone {
-        // The number keeps its place beside the name, which gives way first.
-        let n = s.count();
-        let own = wide(p, k, s.title(), HEAD, true).ceil() + 1.0;
-        v = v.child(row().grow(1.0).pl(6.0).gap(8.0).center_y().child(text(s.title(), HEAD, l.ink).bold().w(own)).child(small(n, l.mute).cut(Cut::End).grow(1.0)));
-    }
+    let (part, open) = (s.ui.find.now(), if tight { w - 20.0 - 34.0 * 2.0 - GAPS * 3.0 } else { FIND.1 });
+    let more = flat(s, l, "more", "菜单", Sign::More, None, false, Act::More);
+    // The number keeps its place beside the name, which gives way first.
+    let own = wide(p, k, s.title(), HEAD, true).ceil() + 1.0;
+    let name = row().pl(6.0).gap(8.0).center_y().child(text(s.title(), HEAD, l.ink).bold().w(own)).child(small(s.count(), l.mute).cut(Cut::End).grow(1.0));
     let look = flat(s, l, "find", "搜索（Ctrl+F）", Sign::Find, None, false, Act::Find);
-    let part = now;
     let wide = FIND.0 + (open - FIND.0) * part;
-    v = v.child(if part > 0.0 {
+    let find = if part > 0.0 {
         let hint = if s.tab == Tab::Has { "搜索已安装的软件" } else { "搜索软件" };
-        // What was searched for goes with it. Where it doesn't get smaller, the text fades like the ground.
-        let c = |c: Color| if alone { a(c, f32::from(c[3]) / 255.0 * part) } else { c };
-        let f = field(if s.finding { &s.words } else { &s.ui.said }, hint, TEXT, c(l.ink), c(l.mute), l.select).key("words").label(hint).grow(1.0);
+        // What was searched for goes with it.
+        let f = field(if s.finding { &s.words } else { &s.ui.said }, hint, TEXT, l.ink, l.mute, l.select).key("words").label(hint).grow(1.0);
         let f = if s.finding { f.on_press(Act::Field) } else { f };
-        let e = row().h(38.0).pl(12.0 * part).radius(12.0).center_y().fill(a(l.field, part)).child(f).child(look.pr(8.0)).child(el().w(2.0 * part));
-        // Alone it keeps a little away from the button before it.
-        if alone { row().grow(1.0).pl(4.0).child(e.grow(1.0)) } else { e.w(wide) }
-    } else { look });
-    if alone { return v.child(look_of(s, l)); }
+        row().w(wide).h(38.0).pl(12.0 * part).radius(12.0).center_y().fill(a(l.field, part)).child(f).child(look.pr(8.0)).child(el().w(2.0 * part))
+    } else { look };
     let n = s.stock.updates().len();
     let on = s.tab == Tab::Up && !s.is_searching();
-    if on && s.can_renew_all() { v = v.child(button(s, l, "all", "全部更新", Kindly::Plain, Act::All)).child(el().w(2.0)); }
-    v = v.children(super::pages::switch(s, l));
-    if n > 0 { v = v.child(flat(s, l, "ups", &format!("{n} 个更新"), Sign::Ups, Some(n), on, Act::Ups)); }
-    v.child(look_of(s, l))
+    let mut rest = vec![];
+    if on && s.can_renew_all() { rest.extend([button(s, l, "all", "全部更新", Kindly::Plain, Act::All), el().w(2.0)]); }
+    rest.extend(super::pages::switch(s, l));
+    if n > 0 { rest.push(flat(s, l, "ups", &format!("{n} 个更新"), Sign::Ups, Some(n), on, Act::Ups)); }
+    let v = row().px(10.0).gap(GAPS).center_y().child(more);
+    if !tight || part == 0.0 { return v.child(name.grow(1.0)).child(find).children(rest).child(look_of(s, l)); }
+    if part >= 1.0 { return v.child(row().grow(1.0).pl(GAPS).child(find)).child(look_of(s, l)); }
+    // It grows over what's on both sides of it, which stays where it is and fades.
+    let sides = row().h(38.0).gap(GAPS).center_y().children(rest);
+    let after = sides.wide(p, k, w);
+    let after = if after > 0.0 { after + GAPS } else { 0.0 };
+    let left = |wide: f32, after: f32| (open - wide - after).max(0.0);
+    let cover = |e: El, w: f32| row().w(w).h(38.0).scroll(0.0).child(e.shown(1.0 - part));
+    let name = cover(name.h(38.0).pin(Some(0.0), Some(0.0), None, None).w(left(FIND.0, after)), left(wide, after * (1.0 - part)));
+    let after = cover(sides.pin(None, Some(0.0), Some(0.0), None), after * (1.0 - part));
+    v.child(row().grow(1.0).center_y().child(name).child(el().w(GAPS)).child(find).child(after)).child(look_of(s, l))
 }
 /// What the other view is.
 fn look_of(s: &Manager, l: &Tone) -> El {

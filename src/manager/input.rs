@@ -692,6 +692,34 @@ pub mod tests {
     }
 
     #[test]
+    fn the_search_grows_over_a_narrow_bar() {
+        let mut s = manager(View::List);
+        s.go(Tab::Up);
+        s.settle();
+        s.ui.said = TextEdit::new("abc");
+        let mut p = Painter::new("sans-serif");
+        fn all(e: &El, v: &mut Vec<(String, [f32; 4])>) { if !e.key.is_empty() { v.push((e.key.clone(), e.rect)); } for k in &e.kids { all(k, v); } }
+        for (w, words) in [(600.0, false), (480.0, false), (480.0, true)] {
+            s.finding = words;
+            let mut see = |part: f32| {
+                s.ui.find.put(part);
+                let mut e = view::top(&s, &mut p, 1.0, &s.tone, w);
+                e.layout(&mut p, 1.0, [0.0, 0.0, w, 54.0]);
+                let mut v = vec![];
+                all(&e, &mut v);
+                v
+            };
+            let at = |v: &[(String, [f32; 4])], k: &str| v.iter().find(|x| x.0 == k).map(|x| x.1);
+            let (shut, open) = (see(0.0), see(1.0));
+            assert!(at(&shut, "ups").is_some() && at(&open, "ups").is_none());
+            // What stays is where it was at both ends, and the sign goes from one place to the other without a jump.
+            for (part, v) in [(0.001, &shut), (0.999, &open)] { let n = see(part); for (k, r) in v { let r2 = at(&n, k).unwrap(); assert!((r[0] - r2[0]).abs() < 1.0 && (r[0] + r[2] - r2[0] - r2[2]).abs() < 1.0, "{w} {part} {k}: {r:?} {r2:?}"); } }
+            let signs: Vec<f32> = (0..=50).map(|i| at(&see(i as f32 / 50.0), "find").unwrap()[0]).collect();
+            let most = (signs[50] - signs[0]) / 50.0 + 0.5;
+            assert!(signs[50] > signs[0] + 20.0 && signs.windows(2).all(|w| (0.0..=most).contains(&(w[1] - w[0]))), "{signs:?}");
+        }
+    }
+    #[test]
     fn a_long_search_is_no_burden() {
         let mut s = manager(View::Cards);
         assert!(s.pasted(&format!("  {}\nmore", "alphabeta ".repeat(9000))) && !s.pasted(" \nmore"));
