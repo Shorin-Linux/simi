@@ -121,7 +121,10 @@ pub fn face(s: &Manager, l: &Tone, i: u32, size: f32, line: f32) -> El {
 /// How a button looks: 安装 and the like, 卸载, the same where it's really done, everything else, and those on cards.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kindly { Main, Red, Gone, Plain, /** On a card, in the accent's colour. */ Card, /** On a card, and quiet. */ Quiet, /** Something is missing first. */ Off }
-pub fn button(s: &Manager, l: &Tone, key: &str, label: &str, how: Kindly, act: Act) -> El {
+pub fn button(s: &Manager, l: &Tone, key: &str, label: &str, how: Kindly, act: Act) -> El { drawn(s, l, key, label, how, matches!(how, Kindly::Main | Kindly::Gone | Kindly::Card | Kindly::Quiet), act) }
+/// One beside others that are bold, or where one of them is at other times.
+fn strong(s: &Manager, l: &Tone, key: &str, label: &str, how: Kindly, act: Act) -> El { drawn(s, l, key, label, how, true, act) }
+fn drawn(s: &Manager, l: &Tone, key: &str, label: &str, how: Kindly, bold: bool, act: Act) -> El {
     let hot = s.ui.is_hot(key);
     let on = matches!(how, Kindly::Card | Kindly::Quiet);
     let (back, ink) = match how {
@@ -131,7 +134,7 @@ pub fn button(s: &Manager, l: &Tone, key: &str, label: &str, how: Kindly, act: A
         Kindly::Off => (l.fill, l.mute),
         _ => (if hot { l.full } else { l.fill }, match how { Kindly::Red => l.red, Kindly::Card => l.accent, _ => l.ink }),
     };
-    let label_ = if on || matches!(how, Kindly::Main | Kindly::Gone) { t(label, ink).bold() } else { t(label, ink) };
+    let label_ = if bold { t(label, ink).bold() } else { t(label, ink) };
     let e = row().key(key).label(label).h(if on { 32.0 } else { 38.0 }).px(if on { 13.0 } else { 16.0 }).radius(if on { 10.0 } else { 12.0 }).center().gap(7.0).fill(back).on_press(act).child(label_);
     // A coloured one gets a little lighter.
     if matches!(how, Kindly::Main | Kindly::Gone) { e.hover([255, 255, 255, 18]) } else { e }
@@ -189,7 +192,7 @@ pub fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
     let n = s.stock.updates().len();
     let on = s.tab == Tab::Up && !s.is_searching();
     let mut rest = vec![];
-    if on && s.can_renew_all() { rest.extend([button(s, l, "all", "全部更新", Kindly::Plain, Act::All), el().w(2.0)]); }
+    if on && s.can_renew_all() { rest.extend([strong(s, l, "all", "全部更新", Kindly::Plain, Act::All), el().w(2.0)]); }
     rest.extend(super::pages::switch(s, l));
     if n > 0 { rest.push(flat(s, l, "ups", &format!("{n} 个更新"), Sign::Ups, Some(n), on, Act::Ups)); }
     let v = row().px(10.0).gap(GAPS).center_y().child(more);
@@ -326,7 +329,7 @@ pub fn bar(s: &Manager, p: &mut Painter, k: f32, l: &Tone, room: &Room) -> Optio
     if s.prefs.view != View::List || s.chosen.is_empty() { return None; }
     let n = s.chosen.len();
     let (say, how) = match s.tab { Tab::Has => (format!("卸载 {n} 个"), Kindly::Red), Tab::Up => (format!("更新 {n} 个"), Kindly::Plain), _ => (format!("安装 {n} 个"), Kindly::Main) };
-    let end = wide(p, k, &say, TEXT, how == Kindly::Main).ceil() + 32.0;
+    let end = wide(p, k, &say, TEXT, true).ceil() + 32.0;
     let across = room.list[2] - room.pad.0 - room.pad.1 - 16.0 - end - 38.0 - 12.0;
     let all: Vec<(u32, f32)> = s.chosen.iter().rev().map(|i| (*i, (wide(p, k, s.stock.plain(*i), SMALL, false).ceil() + 20.0).min(200.0).min(across.max(40.0)))).collect();
     let chip = |(i, w): (u32, f32)| row().key(format!("chip-{i}")).label(s.stock.plain(i)).hint("取消选择").size(w, 32.0).px(10.0).center().radius(10.0).fill(if s.ui.is_hot(&format!("chip-{i}")) { l.full } else { l.fill }).on_press(Act::Unmark(i)).child(small(s.stock.plain(i), l.ink).cut(Cut::End));
@@ -355,7 +358,7 @@ pub fn bar(s: &Manager, p: &mut Painter, k: f32, l: &Tone, room: &Room) -> Optio
     let clear = row().size(38.0, 38.0).key("clear").label("全部取消").hint("全部取消").center().radius(10.0).hover(l.hover).on_press(Act::Clear).child(sign(s, Sign::Close, 18.0, if hot { l.ink } else { l.mute }));
     // Beside several lines the buttons are at the last one.
     let low = |e: El| col().h(high).child(el().h(high - 38.0)).child(e);
-    Some((row().key("bar").padding(8.0).gap(6.0).radius(14.0).fill(l.card).on_press(Act::Nothing).child(chips).child(low(clear)).child(low(button(s, l, "many", &say, how, Act::Many))), high + 16.0))
+    Some((row().key("bar").padding(8.0).gap(6.0).radius(14.0).fill(l.card).on_press(Act::Nothing).child(chips).child(low(clear)).child(low(strong(s, l, "many", &say, how, Act::Many))), high + 16.0))
 }
 
 /// Lines of what there is to know, each with a name.
@@ -419,7 +422,7 @@ fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
         // What programs run on goes once none of them needs it any more.
         (Some(_), _) if i >= PARTS => vec![],
         (Some(o), _) => vec![Some(one("remove", "卸载", Kindly::Red, Act::Remove)), o.entry.is_some().then(|| one("start", "打开", Kindly::Plain, Act::Start))],
-        (None, Some(_)) => vec![Some(one("install", "仍然安装", Kindly::Red, Act::Install))],
+        (None, Some(_)) => vec![Some(strong(s, l, "install", "仍然安装", Kindly::Red, Act::Install).grow(1.0))],
         _ => vec![Some(one("install", "安装", Kindly::Main, Act::Install))],
     }.into_iter().flatten());
     let e = e.child(title(s, l, i)).child(words).child(facts(l, v));
