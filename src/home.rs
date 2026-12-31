@@ -293,7 +293,7 @@ fn mend(n: Note) -> bool {
         if let Some(w) = &n.was && !w.is_there() && marked(temp).is_none_or(|m| m != k.stamp) {
             let is_done = k.is_there() && marked(temp).is_some_and(|m| m == w.stamp);
             if (is_done || !back(temp, &k.file(), &k.stamp, None)) && rename(temp, &old).is_err() {
-                let other = old.parent().zip(old.file_name()).and_then(|(d, n)| free(d, &image::bare(&n.to_string_lossy())).ok());
+                let other = old.parent().zip(old.file_name()).and_then(|(d, n)| free(d, image::bare(&n.to_string_lossy())).ok());
                 let Some(p) = other.filter(|p| rename(temp, p).is_ok()) else { return false };
                 old = p;
             }
@@ -506,7 +506,7 @@ pub fn put(n: &New, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<Kept> {
         let mark = match (&picture, had) {
             (Some((d, e, b)), _) => {
                 let there = had.map_or(PathBuf::new(), |o| icons().join(&o.icon));
-                let m = Some(own_icon).filter(|_| !dull).into_iter().chain([id.clone()]).chain((1..100).map(|i| format!("{id}-appimage{}", if i == 1 { String::new() } else { format!("-{i}") }))).find(|n| !is_taken(n, &there)).ok_or(No::Write)?;
+                let m = (!dull).then_some(own_icon).into_iter().chain([id.clone()]).chain((1..100).map(|i| format!("{id}-appimage{}", if i == 1 { String::new() } else { format!("-{i}") }))).find(|n| !is_taken(n, &there)).ok_or(No::Write)?;
                 (k.icon, k.icon_sum) = (format!("{d}/apps/{m}.{e}"), sum(b));
                 m
             }
@@ -731,7 +731,7 @@ pub mod tests {
     /// What we have in the user's folders for desktops, and our notes.
     fn rest() -> Vec<String> { tree(&data_dir()).into_iter().filter(|f| !f.starts_with("Trash/")).collect() }
     fn empty() { for d in [data_dir(), place(), qingqi::home().join("down")] { fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).ok(); fs::remove_dir_all(&d).ok(); fs::create_dir_all(d).unwrap(); } }
-    const NO: AtomicBool = AtomicBool::new(false);
+    static NO: AtomicBool = AtomicBool::new(false);
     const WHOLE: [&str; 4] = ["applications/org.foo.Foo.desktop", "icons/hicolor/scalable/apps/foo.svg", "simi/.lock", "simi/Foo.note"];
 
     #[test]

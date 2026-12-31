@@ -95,7 +95,7 @@ pub fn control(b: &[u8]) -> Option<Facts> {
         let v = clean(v);
         match k.to_ascii_lowercase().as_str() {
             "package" => f.name = v, "version" => f.version = v, "architecture" => f.arch = v, "description" => f.about = v, "homepage" => f.url = v,
-            "vendor" | "maintainer" => if !v.is_empty() { f.by.push(v) },
+            "vendor" | "maintainer" if !v.is_empty() => f.by.push(v),
             _ => {}
         }
     }
@@ -134,7 +134,7 @@ pub fn rpm(f: &File, len: u64) -> Option<(Facts, String, u64)> {
         let v = clean(&String::from_utf8_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(s.len())]));
         match n(0) {
             1000 => o.name = v, 1001 => o.version = v, 1002 => release = v, 1004 => o.about = v, 1020 => o.url = v, 1022 => o.arch = v,
-            1011 | 1015 => if !v.is_empty() { o.by.push(v) },
+            1011 | 1015 if !v.is_empty() => o.by.push(v),
             _ => {}
         }
     }

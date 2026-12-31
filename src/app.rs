@@ -729,7 +729,7 @@ mod tests {
         s.set_face(b"<svg/>");
         let f = s.face.clone().unwrap();
         let d = f.parent().unwrap().to_owned();
-        assert_eq!(std::fs::read_dir(&d).unwrap().flatten().map(|e| e.path()).collect::<Vec<_>>(), [f.clone()]);
+        assert_eq!(std::fs::read_dir(&d).unwrap().flatten().map(|e| e.path()).collect::<Vec<_>>(), std::slice::from_ref(&f));
         s.picture(f, 48.0);
         assert_eq!(from.recv().unwrap(), (true, 4));
         // Everything else is drawn as ever.

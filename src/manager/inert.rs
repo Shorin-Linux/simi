@@ -21,7 +21,7 @@ fn key(mut b: &[u8]) -> Option<()> {
         // Two ways to say what comes and how long that is. One that doesn't say how long it is would go on to the end, whatever that is.
         let (what, long) = if head & 0x40 == 0 { (head >> 2 & 15, number(take(&mut b, *[1, 2, 4].get(usize::from(head & 3))?)?)) } else {
             let a = usize::from(take(&mut b, 1)?[0]);
-            (head & 63, match a { 0..192 => a, 192..224 => (a - 192 << 8) + usize::from(take(&mut b, 1)?[0]) + 192, 255 => number(take(&mut b, 4)?), _ => return None })
+            (head & 63, match a { 0..192 => a, 192..224 => ((a - 192) << 8) + usize::from(take(&mut b, 1)?[0]) + 192, 255 => number(take(&mut b, 4)?), _ => return None })
         };
         let part = take(&mut b, long)?;
         if first && what != KEY { return None; }

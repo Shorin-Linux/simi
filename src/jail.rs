@@ -114,7 +114,7 @@ impl Run {
         let to = folder(&self.at.join("to"))?;
         // Its name, its version in two parts, and what it's for.
         let fits = |f: &str| f.strip_suffix(PACKAGE).and_then(|f| f.rsplitn(4, '-').nth(3)).is_some_and(|f| names.iter().any(|n| n == f));
-        Ok(inside(&to)?.flatten().filter(|e| e.file_name().to_str().is_some_and(&fits)).filter_map(|e| file(&to, &e.file_name())).take(names.len() * TRIES).collect())
+        Ok(inside(&to)?.flatten().filter(|e| e.file_name().to_str().is_some_and(fits)).filter_map(|e| file(&to, &e.file_name())).take(names.len() * TRIES).collect())
     }
 }
 /// It may be kept for a while, and then only for what came out of it.

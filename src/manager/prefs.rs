@@ -108,7 +108,7 @@ mod tests {
         assert_eq!(p, Prefs { get: (Sort::Size, true), age: Duration::from_secs(6 * 3600), ..first });
         assert!(file.starts_with("# mine\n") && second.text_over(&file, &was).matches("sort=").count() == 2 && second.text_over(&file, &was).lines().count() == file.lines().count());
         // What was changed and changed back is a change as well.
-        assert_eq!(Prefs::read(&Prefs::default().text_over("sidebar=0\n", "sidebar=0\n")).side, true);
+        assert!(Prefs::read(&Prefs::default().text_over("sidebar=0\n", "sidebar=0\n")).side);
     }
     #[test]
     fn what_makes_no_sense_changes_nothing() {

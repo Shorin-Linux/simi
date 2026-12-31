@@ -167,7 +167,7 @@ pub fn fetch_by(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed,
     // One it hasn't looked at yet is no better than the AUR's.
     if place == Place::Vaur && l.score.is_none_or(|s| s > ODD) { return no("no score, or one that's too high"); }
     // Whoever takes over a package can put anything in it.
-    if match allowed { Allowed::Row(r) => !r.keepers.iter().any(|k| *k == l.keeper), Allowed::Makers(_) => place == Place::Aur } { return no(&format!("its maintainer is {} now", l.keeper)); }
+    if match allowed { Allowed::Row(r) => !r.keepers.contains(&l.keeper), Allowed::Makers(_) => place == Place::Aur } { return no(&format!("its maintainer is {} now", l.keeper)); }
     let some = |r: Result<Vec<u8>, Miss>| match r { Ok(b) => Ok(Some(b)), Err(Miss::Gone) => Ok(None), Err(e) => Err(e) };
     // Both at once: each takes a second.
     let (build, said) = std::thread::scope(|s| { let a = s.spawn(|| file(".SRCINFO")); (file("PKGBUILD"), a.join().unwrap_or(Err(Miss::Down))) });
@@ -298,7 +298,6 @@ pub fn open(p: &Path) -> Option<fs::File> {
 }
 
 /// Downloads one after the other into `from`, from outside of the jail: that way it can be told how far it is. What can't be had is noted in `rest` if there is one, for those that make do without it.
-#[allow(clippy::too_many_arguments)]
 pub fn download(d: &Path, far: &[Far], asks: bool, p: &Progress, tell: &(dyn Fn(Step) + Sync), log: &(dyn Fn(&str) + Sync), mut rest: Option<&mut Vec<Trouble>>) -> Result<(), Trouble> {
     let stopped = || p.cancel.load(Relaxed);
     let other = |e: &dyn std::fmt::Display| Trouble::Other(e.to_string());

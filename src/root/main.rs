@@ -495,7 +495,7 @@ fn clear(brought: &[Brought]) {
 struct Held(#[allow(dead_code)] File);
 impl Held {
     fn new() -> R<Self> {
-        match fs::OpenOptions::new().write(true).create_new(true).mode(0).open(check::LOCK) { Ok(f) => Ok(Held(f)), Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(No(LOCKED.1.into())), Err(e) => Err(disk(&e)) }
+        match fs::OpenOptions::new().write(true).create_new(true).mode(0o0).open(check::LOCK) { Ok(f) => Ok(Held(f)), Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(No(LOCKED.1.into())), Err(e) => Err(disk(&e)) }
     }
 }
 impl Drop for Held { fn drop(&mut self) { fs::remove_file(check::LOCK).ok(); } }
@@ -807,7 +807,7 @@ mod tests {
         // 20 and 9 bytes, one of them had 8 before; 6 of the next have come, and nothing of the last.
         let loads = [(12, "a".to_owned()), (9, "b".into()), (6, "c".into()), (5, "e".into())];
         fs::write(d.join("a.part"), [0; 8]).unwrap();
-        let before = there(&[d.clone()], &loads);
+        let before = there(std::slice::from_ref(&d), &loads);
         assert_eq!((&before[..], loaded(&before, &before, &loads)), (&[8, 0, 0, 0][..], 0));
         fs::rename(d.join("a.part"), new.join("a.part")).unwrap();
         fs::write(new.join("a.part"), [0; 11]).unwrap();

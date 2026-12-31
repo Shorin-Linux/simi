@@ -231,7 +231,7 @@ fn judge(a: &Json, r: &Recipe, about: &Json, partly: &[String], trust: Trust) ->
     }
     let h = hidden(r);
     if !h.is_empty() && !v.iter().any(|f| f.1 == HIDES) { v.push((Kind::Odd, HIDES.into(), short(&trf!("These addresses aren't in .SRCINFO: {}", ".SRCINFO 中没有这些下载地址：{}", joined(&h))))); }
-    if !partly.is_empty() { v.push((Kind::Partly, "partial_review".into(), short(&joined(&partly)))); }
+    if !partly.is_empty() { v.push((Kind::Partly, "partial_review".into(), short(&joined(partly)))); }
     let has = |k: Kind| v.iter().any(|f| f.0 == k);
     let mut odd: Vec<&str> = v.iter().filter(|f| f.0 == Kind::Odd).map(|f| &*f.1).collect();
     odd.sort();
@@ -300,7 +300,7 @@ mod tests {
         // Many servers, all of them there, and only at the end.
         let many = |to: &str| (0..N / 20).map(|n| format!("{to}=(https://a{n}.b)\n")).collect::<String>();
         let mut r = recipe(&many("source"));
-        r.files[2].bytes = many("source").replace('(', "").replace(')', "").into();
+        r.files[2].bytes = many("source").replace(['(', ')'], "").into();
         r.files.insert(0, File { path: "x".into(), bytes: fill(b"y\n"), runs: false });
         let all: String = (0..N / 20).rev().map(|n| format!("https://a{n}.b ")).take(1000).collect();
         let found: Vec<(String, String)> = (0..400).map(|n| (format!("c{n}"), format!("{n}"))).collect();
@@ -358,8 +358,7 @@ mod tests {
         let v = judge(&says(&[("hidden_logic", "SKIP", &format!("a\n\u{202e}b\u{7}{long}")), ("hidden_logic", "SKIP", "x"), ("hidden_logic", "SKIP", "x")]), &r, &Json::Null, &["big\nfile".into()], Trust::Normal);
         assert_eq!((&*v.says, v.found.len(), v.found[2].clone()), ("it is a", 3, (Kind::Partly, "big file".into())));
         // The worst one counts, however many there are.
-        let mut all = vec![("weak_integrity".to_owned(), "SKIP", "x".to_owned()); 0];
-        for i in 0..MOST { all.push(("weak_integrity".into(), "SKIP", i.to_string())); }
+        let mut all: Vec<(String, _, _)> = (0..MOST).map(|i| ("weak_integrity".into(), "SKIP", i.to_string())).collect();
         all.push(("backdoor_other".into(), "SKIP", "bad".into()));
         let all: Vec<_> = all.iter().map(|f| (&*f.0, f.1, &*f.2)).collect();
         assert_eq!(judged(&all, Trust::Strong).0, Level::High);

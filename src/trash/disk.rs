@@ -357,7 +357,7 @@ impl<'a> Disk<'a> {
     pub fn target<T>(&mut self, r: io::Result<T>) -> io::Result<T> {
         const GONE: [i32; 9] = [libc::EROFS, libc::ENODEV, libc::ENXIO, libc::ENOMEDIUM, libc::ENOTCONN, libc::ESHUTDOWN, libc::ETIMEDOUT, libc::EHOSTDOWN, libc::EHOSTUNREACH];
         const OWN: [i32; 16] = [libc::EEXIST, libc::ENOENT, libc::EINVAL, libc::EACCES, libc::EPERM, libc::ENAMETOOLONG, libc::EFBIG, libc::EILSEQ, libc::ENOTDIR, libc::ELOOP, libc::EOPNOTSUPP, libc::EMFILE, libc::ENFILE, libc::EMLINK, libc::ENOSYS, libc::ENOTTY];
-        r.map_err(|e| {
+        r.inspect_err(|e| {
             match e.raw_os_error() {
                 Some(libc::ENOSPC | libc::EDQUOT) => self.full = true,
                 Some(n) if OWN.contains(&n) || self.each && !GONE.contains(&n) => {}
@@ -365,7 +365,6 @@ impl<'a> Disk<'a> {
                 _ if e.kind() == io::ErrorKind::Interrupted => {}
                 _ => self.lose(),
             }
-            e
         })
     }
 

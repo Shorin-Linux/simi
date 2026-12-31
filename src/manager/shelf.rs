@@ -155,7 +155,6 @@ impl Shelf {
     pub fn names(&self) -> &[u8] { self.part(1) }
     pub fn texts(&self) -> &[u8] { self.part(2) }
     /// Where a line of the names or the texts begins.
-
     fn line(&self, part: usize, at: u32) -> &str {
         let p = self.part(part).get(at as usize..).unwrap_or(&[]);
         // All fields together. Whoever goes through every line shouldn't look for its end for long either.

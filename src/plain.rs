@@ -372,9 +372,9 @@ impl Script<'_> {
         let bare = matches!(w[0], T::Word { bare: true, .. });
         let words = w.iter().all(|t| matches!(t, T::Word { .. }));
         let ok = match a[0] {
-            _ if w.iter().all(|t| sets(&t)) => w.iter().all(|t| self.set(&raw(t), false)),
+            _ if w.iter().all(sets) => w.iter().all(|t| self.set(&raw(t), false)),
             _ if !bare => return self.run(w),
-            "export" => w[1..].iter().all(|t| sets(&t) && self.set(&raw(t), true)),
+            "export" => w[1..].iter().all(|t| sets(t) && self.set(&raw(t), true)),
             "set" => a[1..].iter().all(|a| ["-e", "-u", "-eu", "-euo", "-o", "pipefail"].contains(a)),
             "echo" => words && a.iter().all(|a| !a.contains([SAID, ALL])),
             ":" | "true" => a.len() == 1,
@@ -552,7 +552,7 @@ mod tests {
     #[test]
     fn deep_ones_come_to_an_end() { for s in ["$(", "${", "(", "a() {", "a=(", "<(", "\"$(", "if ", "{ ", "a | ", "a && ", "x=$x$x; ", "x=$x; ", "a=$b; b=$a; ", "cat <<E\n", "'", "[ ", "! "] {
         let t = crate::squash::Limit::spent();
-        for n in [2_000, 20_000] { let s = s.repeat(n); (root(&s), starts(&s), as_root(&s, &GUESS), odd_entry(&format!("[Desktop Entry]\nExec={s}"), &GUESS)); }
+        for n in [2_000, 20_000] { let s = s.repeat(n); root(&s); starts(&s); as_root(&s, &GUESS); odd_entry(&format!("[Desktop Entry]\nExec={s}"), &GUESS); }
         let t = crate::squash::Limit::spent() - t;
         assert!(t < std::time::Duration::from_secs(5), "{s} {t:?}");
     } }

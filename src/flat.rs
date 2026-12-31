@@ -400,7 +400,6 @@ fn terminal() -> Option<(File, File)> {
 /// What came of having flatpak do something.
 struct Went { fine: bool, parts: Vec<Part>, /** With which of them it was. */ at: usize, part: f32, /** That one had come by then. */ full: bool, err: String, /** It wasn't allowed to go on, or asked something nobody has an answer to. */ refused: bool, odd: bool }
 /// Has flatpak do this, for this user or for all, which `may` allows, and tells how far it is. `known` is what each part takes, as far as that's known. `answer` has one to what it may ask.
-#[allow(clippy::too_many_arguments)]
 fn carry(args: &[&str], user: bool, may: &str, known: &[Part], answer: fn(&str) -> Option<&'static [u8]>, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync), tell: &(dyn Fn(News) + Sync)) -> Result<Went, Option<Why>> {
     // It waits until it may, and it's this one that may then. That's over after some minutes, and it only has the password asked for again if it could ask itself, which takes a terminal.
     let (mut to_it, its) = terminal().ok_or(Some(Why::Flat))?;
@@ -581,7 +580,6 @@ fn is_masked(mask: &str, full: &str) -> bool {
 /// flatpak, but only once it's told to go on, so that it may be allowed something before.
 fn waiting() -> Command { let mut c = Command::new("/bin/sh"); c.args(["-c", "read -r _ && exec \"$@\"", "sh"]).arg(program("flatpak")).env("FLATPAK_FANCY_OUTPUT", "0"); c }
 /// Removes a program, for this user or for all. What it has written stays. `spare` is what may go with it once nobody needs that any more, if the user was asked about it, and `with` says what's still to come.
-#[allow(clippy::too_many_arguments)]
 pub fn remove(id: &str, user: bool, spare: Option<&[String]>, with: &dyn Fn() -> Option<Vec<(String, String)>>, stop: &Stop, log: &(dyn Fn(&str, bool) + Sync), tell: &(dyn Fn(News) + Sync)) -> Result<Rest, Option<Why>> {
     let _one = alone().ok_or(Some(Why::Pacman(Trouble::Locked)))?;
     tell(News::Begun);
@@ -909,7 +907,7 @@ pub mod tests {
         assert!(t.elapsed() < Duration::from_secs(10));
         // Only what's its own goes, and only if it wasn't there before. All the rest may be of use to somebody.
         assert_eq!(run(&format!("{}{slow}", comes(&gl, 1)), "", &[], true), (Err(None), vec![gl.clone()], false));
-        assert_eq!(run(&format!("{}{}{}{slow}", comes(&gl, 1), comes(&own, 5), comes(&app, 6)), "", &[], true).1, [gl.clone()]);
+        assert_eq!(run(&format!("{}{}{}{slow}", comes(&gl, 1), comes(&own, 5), comes(&app, 6)), "", &[], true).1, std::slice::from_ref(&gl));
         assert_eq!(run(&format!("echo '{other}' >> user/refs; {}{}{slow}", comes(&gl, 1), comes(&app, 6)), &format!("{own}\n"), &[], true).1, [own.clone(), other.clone(), gl.clone()]);
         // It goes on with each part, though it may not.
         let t = Instant::now();

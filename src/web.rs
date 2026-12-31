@@ -76,7 +76,7 @@ pub fn ask(url: &str, values: &[(&str, &str)], most: usize, seconds: u32) -> Res
     Err(missed(&String::from_utf8_lossy(&o.stderr)))
 }
 /// By the status at the end, which is 000 if there was no answer.
-fn missed(e: &str) -> Miss { match e.get(e.len().saturating_sub(3)..).unwrap_or("") { "404" | "410" => Miss::Gone, s if s >= "400" && s <= "599" => Miss::Server, _ => Miss::Down } }
+fn missed(e: &str) -> Miss { match e.get(e.len().saturating_sub(3)..).unwrap_or("") { "404" | "410" => Miss::Gone, s if ("400"..="599").contains(&s) => Miss::Server, _ => Miss::Down } }
 /// What a download is missing, by what curl says when it failed.
 pub fn failed(out: &str) -> Miss {
     let Some(s) = out.lines().rev().find_map(|l| l.split_once("returned error: ")).and_then(|x| x.1.get(..3)) else { return Miss::Down };

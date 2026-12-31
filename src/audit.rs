@@ -203,7 +203,7 @@ mod tests {
             text("usr/bin/a", "#!/bin/sh\nexec /opt/a/a \"$@\"\n"), text("usr/bin/a", "#!/bin/sh\nexec electron37 /opt/a/resources/app \"$@\"\n"), text("usr/share/applications/a.desktop", "[Desktop Entry]\nExec=/opt/a/a --no-sandbox %U\n"), text("usr/share/applications/com.x.a.desktop", "[Desktop Entry]\nExec=/opt/a/a\n"), Part { text: b"\x89PNG\r\n\x1a\n".to_vec(), ..file("usr/share/icons/hicolor/16x16/apps/a.png", "own") }, text("usr/share/pixmaps/a.svg", "<svg/>"), text("usr/share/licenses/a/LICENSE", "own"), Part { text: b"\x1f\x8b\x08".to_vec(), ..file("usr/share/man/man1/a.1.gz", "own") },
             link("usr/bin/a", "/opt/a/a"), link("usr/bin/a", "../../opt/a/a"), link("usr/lib/systemd/system/b.service", "a.service"), link("opt/a/x.so", "x.so.1"), link("usr/share/a/app", "/opt/a/resources/app"),
             file("usr/bin/a", "bare"), file("usr/share/terminfo/a/a", "bare"), file("usr/lib/udev/rules.d/60-a.rules", "rules"), file("var/lib/a/x", "state"), file("usr/share/b/x", "local"),
-        ] { assert_eq!(ask(&[ok.clone()]), None, "{ok:?}"); }
+        ] { assert_eq!(ask(std::slice::from_ref(&ok)), None, "{ok:?}"); }
         for no in [
             // Changed, or its own, and where others would find it: root, every login, or a program that runs what's in its folder.
             file("opt/a/a.so", "patched"), text("opt/a/resources/app/index.js", "own"), text("opt/a/index.html", "own"), text("opt/a/LICENSE", "own"), text("opt/a/license.js", "own"), text("usr/lib/a/a", "own"), text("usr/share/a/a.txt", "own"), text("usr/lib/systemd/system/a.service", "own"), text("usr/lib/systemd/user/a.service", "own"), text("etc/sudoers.d/a", "own"), text("etc/profile.d/a.sh", "own"), text("etc/cron.d/a", "own"), text("etc/a.conf", "own"), text("usr/lib/tmpfiles.d/a.conf", "f+ /etc/x"), text("usr/lib/sysusers.d/a.conf", "own"), text("usr/lib/udev/rules.d/9.rules", "own"), text("usr/share/polkit-1/actions/a.policy", "own"), text("etc/xdg/autostart/a.desktop", "[Desktop Entry]\nExec=/opt/a/a\n"), text("usr/share/dbus-1/services/a.service", "own"), text("usr/share/bash-completion/completions/a", "own"), text("usr/share/mime/a.xml", "own"), text("usr/share/a.txt", "own"),
@@ -232,7 +232,7 @@ mod tests {
             text("usr/share/applications/firefox.desktop", "[Desktop Entry]\nExec=/opt/a/a\n"), text("usr/share/applications/org/x.desktop", "[Desktop Entry]\nExec=/opt/a/a\n"), text("usr/share/applications/mimeapps.list", "own"), file("usr/share/applications/firefox.desktop", "entry"), text("usr/bin/ls", "#!/bin/sh\nexec /opt/a/a\n"), file("usr/bin/sudo", "prog"), file("usr/bin/node", "node"), link("usr/bin/sudo", "/opt/a/a"), file("usr/bin/b/a", "prog"), file("usr/share/bash-completion/completions/ls", "prog"), file("usr/share/zsh/site-functions/_ls", "prog"), file("usr/share/fish/vendor_completions.d/ls.fish", "prog"),
             // Twice.
             file("opt/a/a", "prog"), text(".PKGINFO/", ABOUT),
-        ] { assert!(ask(&[no.clone()]).is_some(), "{no:?}"); }
+        ] { assert!(ask(std::slice::from_ref(&no)).is_some(), "{no:?}"); }
         // Through a link of its own, which would be fine by itself, as would be what's in it.
         let way = [folder("usr/share/libalpm/hooks"), link("opt/a/b", "/usr/share/libalpm/hooks")];
         assert_eq!((ask(&way), ask(&[file("opt/a/b/x.hook", "prog")])), (None, None));

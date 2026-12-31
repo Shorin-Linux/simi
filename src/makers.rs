@@ -98,7 +98,7 @@ pub fn is_owners(url: &str) -> bool {
         let n = s.find(|c: char| c.is_ascii_digit()).unwrap_or(s.len());
         is_plain(&s, "") && !is_hex(s) && !is_state(s) && n < s.len() && n <= 24 && !s.to_ascii_lowercase().contains("head")
     };
-    let packed = |s: &str| [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".zip"].iter().find_map(|e| s.strip_suffix(e)).is_some_and(|s| named(s));
+    let packed = |s: &str| [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".zip"].iter().find_map(|e| s.strip_suffix(e)).is_some_and(named);
     let given = |v: &[&str]| matches!(v, ["releases", "download", tag, f] if is_plain(tag, "@") && plain(&[f]));
     if !whose.iter().all(|s| is_plain(s, if host == "git.sr.ht" { "~" } else { "" })) { return false; }
     match host {

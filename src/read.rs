@@ -233,8 +233,7 @@ fn tell(file: &File, name: &str, out: &mut Out) -> Result<Option<String>, Broken
     let mut a = Archive::open(&lib, file, 0, len).ok_or(Broken)?;
     // Its own files come first.
     let (mut facts, mut script, mut made, mut n) = (None, String::new(), false, 0);
-    loop {
-        let Some(e) = a.next()?.filter(|e| e.0.starts_with('.') && !e.0.contains('/') && n < 16) else { break };
+    while let Some(e) = a.next()?.filter(|e| e.0.starts_with('.') && !e.0.contains('/') && n < 16) {
         n += 1;
         match e.0.as_str() {
             ".PKGINFO" => facts = formats::pkginfo(&a.read(SMALL)?),

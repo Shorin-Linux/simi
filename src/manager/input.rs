@@ -383,9 +383,8 @@ impl Manager {
     /// Keys for what the list shows. Any other is for the search, which this says.
     fn list_key(&mut self, k: &Key, m: Mods, held: bool, end: bool) -> bool {
         // What's asked there comes first.
-        if *k == Key::Enter && !held {
-            if let Some((id, ask)) = self.shown_task().and_then(|t| match &t.at { At::Ask(_) => Some((t.id, true)), At::Decide(d) => d.is_calm().then_some((t.id, true)), At::Failed(_) => Some((t.id, false)), _ => None }) { if ask { self.agree_task(id); } else { self.again(id); } return true; }
-        }
+        if *k == Key::Enter && !held
+            && let Some((id, ask)) = self.shown_task().and_then(|t| match &t.at { At::Ask(_) => Some((t.id, true)), At::Decide(d) => d.is_calm().then_some((t.id, true)), At::Failed(_) => Some((t.id, false)), _ => None }) { if ask { self.agree_task(id); } else { self.again(id); } return true; }
         let plain = !m.alt && !m.logo;
         let vim = !m.shift && plain;
         let (list, empty) = (self.prefs.view == View::List, self.words.text.is_empty());

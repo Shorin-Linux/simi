@@ -335,7 +335,7 @@ mod tests {
     fn names_alike() {
         let v = alike("Foo-stable");
         assert_eq!(v[..4], ["foo-stable", "foo-stable-bin", "foo", "foo-bin"]);
-        assert!(v.contains(&"foo-desktop".to_string()) && !v.iter().any(|n| n.contains("stable-desktop")));
+        assert!(v.iter().any(|n| n == "foo-desktop") && !v.iter().any(|n| n.contains("stable-desktop")));
         assert_eq!(alike("-bin")[0], "-bin");
     }
 

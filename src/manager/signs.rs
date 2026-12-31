@@ -61,7 +61,7 @@ mod tests {
             assert!(!v.is_empty() && v.iter().flatten().flatten().all(|c| (2.0..=22.0).contains(c)), "{s:?}: {v:?}");
             // Everything in it was understood.
             assert!(v.len() >= s.lines().matches('M').count(), "{s:?}");
-            assert!(s.draw(1, 36, 0.0).data.iter().any(|b| *b == 255));
+            assert!(s.draw(1, 36, 0.0).data.contains(&255));
         }
     }
 }
