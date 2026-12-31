@@ -12,6 +12,8 @@ import hashlib, json, os, re, subprocess, sys, urllib.request
 SERVER, LOG = os.environ["SERVER_URL"], open(os.environ["STUB_LOG"], "a")
 VAUR, AUR = "https://vaur.butterfly.so", "https://aur.archlinux.org"
 off = lambda what: bool(os.environ.get(f"FAKE_{what}_DOWN"))
+WHY = os.environ.get("FAKE_OFFICIAL_SAYS", "offline")  # 官方 AUR 怎么连不上；空的表示只有一部分没有问到
+OF = [] if WHY in ("", "offline") else [AUR.removeprefix("https://")]
 command, args = sys.argv[1], sys.argv[2:]
 print("simaur", *sys.argv[1:], file=LOG, flush=True)
 WITH_VALUE = ("--aur", "--prefer", "--from", "--id", "--only", "--skip", "--unsafe", "--makepkg-conf")
@@ -52,7 +54,7 @@ def find(name, least=""):
         if found and verdict["verdict"] == "safe":
             if not least or vercmp(found["Version"], least) >= 0: return VAUR, found, verdict
             verdict = {"verdict": "new", "danger": 0, "reason": ""}
-    if off("OFFICIAL"): raise No("offline")
+    if off("OFFICIAL"): raise No(WHY or "offline", *OF)
     found = info(name, False)
     if not found: raise No("missing", name)
     return address, found, verdict
@@ -75,8 +77,8 @@ def updates():
             continue
         if vercmp(found["Version"], old) > 0 or name.endswith("-git"):
             out.append({"name": name, "old": old, "new": found["Version"], "moving": name.endswith("-git"), "ignored": False, **verdict})
-    if mine and not out and len(unchecked) == len(mine): fail("offline", code=7)
-    end({"vaur": use_vaur, "updates": out, "missing": missing, "unchecked": unchecked, "aur_error": {"kind": "offline", "names": []} if unchecked else None})
+    if mine and not out and len(unchecked) == len(mine): fail(WHY or "offline", *OF, code=7)
+    end({"vaur": use_vaur, "updates": out, "missing": missing, "unchecked": unchecked, "aur_error": {"kind": WHY, "names": OF} if unchecked and WHY else None})
 
 
 def fetch():

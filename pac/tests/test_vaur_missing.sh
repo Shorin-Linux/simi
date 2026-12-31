@@ -16,7 +16,7 @@ mkdir "$WORK/bin"
 cat > "$WORK/bin/pacman" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
-    -Qm) printf '%s 0.5-1\n' sptest-clean sptest-new sptest-evil sptest-gone ;;
+    -Qm) printf '%s 0.5-1\n' ${FAKE_FOREIGN:-sptest-clean sptest-new sptest-evil sptest-gone} ;;
     *) exec /usr/bin/pacman "$@" ;;
 esac
 SH
@@ -70,6 +70,17 @@ has "官方 AUR 连不上时列出没有检查的" "$out" "警告：无法连接
 has "-Qua 也列出没有检查的" "$("$PAC" -Qua 2>&1)" "未检查更新：sptest-new"
 has "-Si 说明官方 AUR 连不上" "$("$PAC" -Si sptest-new 2>&1)" "无法连接官方 AUR"
 has "预览说明官方 AUR 连不上" "$("$PAC" --aur-info sptest-new "$WORK" 2>&1)" "无法连接官方 AUR"
+left="sptest-new sptest-evil sptest-gone"
+only() { FAKE_FOREIGN="sptest-new sptest-gone" "$PAC" "$@" 2>&1 < /dev/null | plain; }
+is "VAUR 一个都没有时，说明连不上的是官方 AUR" "$(only -Qua)" "错误：无法连接 AUR（https://aur.archlinux.org）。"
+has "-Sua 也是" "$(only -Sua --noconfirm)" "错误：无法连接 AUR（https://aur.archlinux.org）。"
+has "安装时也是" "$("$PAC" -S sptest-new 2>&1 < /dev/null)" "无法连接 AUR（https://aur.archlinux.org）"
+is "只有一部分没有问到时，不说连不上" "$(FAKE_OFFICIAL_SAYS="" "$PAC" -Qua 2>&1 > /dev/null | plain)" "警告：未能检查更新的软件包：$left"
+is "官方 AUR 返回错误时也不说连不上" "$(FAKE_OFFICIAL_SAYS=server "$PAC" -Qua 2>&1 > /dev/null | plain)" "警告：未能检查更新的软件包：$left"
+is "官方 AUR 嫌请求过多" "$(FAKE_OFFICIAL_SAYS=busy "$PAC" -Qua 2>&1 > /dev/null | plain)" "警告：官方 AUR 拒绝了请求，因为请求过多。未检查更新：$left"
+is "都没有问到时也这样说" "$(FAKE_OFFICIAL_SAYS=busy only -Qua)" "错误：AUR（https://aur.archlinux.org）拒绝了请求，因为请求过多。请稍后重试。"
+is "返回错误时也这样说" "$(FAKE_OFFICIAL_SAYS=server only -Qua)" "错误：AUR（https://aur.archlinux.org）未返回有效内容，请稍后重试。"
+is "安装时嫌请求过多" "$(FAKE_OFFICIAL_SAYS=busy "$PAC" -S sptest-new 2>&1 < /dev/null | plain | grep -c "错误：AUR（https://aur.archlinux.org）拒绝了请求")" 1
 unset FAKE_OFFICIAL_DOWN
 rm -f "$CACHE/aur_unsafe.txt"
 has "问不到判定时预览里说明" "$(FAKE_STATUS_DOWN=1 "$PAC" --aur-info sptest-evil "$WORK")" "无法查询 VAUR 对此软件包的判定"

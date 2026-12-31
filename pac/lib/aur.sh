@@ -31,7 +31,7 @@ aur_is_vaur() { [[ "$AUR_URL" == "$AUR_VAUR_URL" ]]; }   # 只认这一个地址
 
 AUR_SOURCE_CHECKED=false
 AUR_FALLBACK=false   # VAUR 连不上，这一次用官方 AUR
-AUR_NO_ANSWER=false  # 检查更新时官方 AUR 没有回应
+AUR_NO_ANSWER=""     # 检查更新时官方 AUR 没有正常回应的原因：offline、server、busy
 aur_select_source() {
     # 访问 AUR 之前调用，每次运行只检查一次。只看服务本身是否可用，查不到某个包不算
     [[ "$AUR_SOURCE_CHECKED" == false ]] || return 0
@@ -279,11 +279,21 @@ aur_from() {
     elif ! aur_is_vaur; then AUR_FROM=(--aur "$AUR_URL" --no-vaur); fi
 }
 
+aur_no_answer() {
+    # aur_no_answer 原因：AUR 没有正常回应。VAUR 有的不受影响，所以使用 VAUR 时出问题的是官方 AUR
+    local url="$AUR_URL" text
+    ! aur_is_vaur || url="$AUR_OFFICIAL_URL"
+    case "$1" in server) text=AUR_ERR_SERVER ;; busy) text=AUR_ERR_BUSY ;; *) text=AUR_ERR_RPC ;; esac
+    printf "${MSG[$text]}\n" "$url" >&2
+}
+
 aur_said() {
     # aur_said JSON文件 错误输出：simaur 没有做成时说明原因。用户按了 Ctrl+C 就直接结束
-    case "$(jq -r '.error.kind // empty' "$1" 2>/dev/null)" in
+    local kind
+    kind=$(jq -r '.error.kind // empty' "$1" 2>/dev/null) || kind=""
+    case "$kind" in
         stopped) exit 130 ;;
-        offline|server) printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2 ;;
+        offline|server|busy) aur_no_answer "$kind" ;;
         *) cat -- "$2" >&2 ;;
     esac
 }
@@ -324,7 +334,7 @@ aur_pick_providers() {
 
 aur_left() {
     # 说明哪些目标包装不了，记进 AUR_UNRESOLVED
-    local name kind first rest down=false
+    local name kind first rest down=""
     while IFS=$'\x1f' read -r name kind first rest; do
         AUR_UNRESOLVED+=("$name")
         case "$kind" in
@@ -336,12 +346,11 @@ aur_left() {
             breaks) printf "${MSG[AUR_ERR_BREAKS]}\n" "$name" "$first${rest:+ $rest}" >&2 ;;
             outdated) printf "${MSG[AUR_ERR_OUTDATED]}\n" >&2 ;;
             recipe) printf "${MSG[AUR_ERR_RECIPE]}\n" "$first" >&2 ;;
-            offline|server) down=true ;;
+            offline|server|busy) down="$kind" ;;
             *) printf "${MSG[AUR_ERR_PLAN]}\n" "$name" "${first:-$kind}" >&2 ;;
         esac
     done < <(jq -r '.left[] | [.name, .error.kind, .error.names[0] // "", (.error.names[1:] | join(" "))] | join("\u001f")' "$AUR_PLAN_FILE")
-    # VAUR 有的不受影响，所以连不上的是官方 AUR
-    [[ "$down" != true ]] || printf "${MSG[AUR_ERR_RPC]}\n" "$(if aur_is_vaur; then echo "$AUR_OFFICIAL_URL"; else echo "$AUR_URL"; fi)" >&2
+    [[ -z "$down" ]] || aur_no_answer "$down"
 }
 
 aur_take_plan() {
@@ -855,7 +864,7 @@ aur_is_wanted() {
 aur_outdated() {
     # AUR_OUTDATED：每项 "包名 本机版本 AUR版本 情况"，只列要告诉用户的外来包；IgnorePkg 里的跳过。情况：
     #   ok 有新版本；unreviewed 有新版本，但 VAUR 还没审查完；unsafe:N VAUR 判为不安全，不升级；
-    #   unchecked 没能检查（官方 AUR 没有回应时 AUR_NO_ANSWER 为 true）；missing AUR 上查不到（-debug 是构建时附带的，本来就没有，不列）
+    #   unchecked 没能检查（官方 AUR 没有正常回应时原因在 AUR_NO_ANSWER）；missing AUR 上查不到（-debug 是构建时附带的，本来就没有，不列）
     local name old new verdict danger pat json="$TMP_DIR/updates.json" down=false
     local -a ignore=()
     AUR_OUTDATED=()
@@ -895,13 +904,15 @@ aur_outdated() {
         printf '\n%b\n' "${MSG[AUR_FALLBACK]}" >&2
         AUR_URL="$AUR_OFFICIAL_URL" AUR_FALLBACK=true AUR_SOURCE_CHECKED=true
     fi
-    AUR_NO_ANSWER=false
-    if aur_is_vaur || [[ "$AUR_URL" == "$AUR_OFFICIAL_URL" ]]; then AUR_NO_ANSWER=$(jq '.aur_error != null' "$json"); fi
+    AUR_NO_ANSWER=""
+    if aur_is_vaur || [[ "$AUR_URL" == "$AUR_OFFICIAL_URL" ]]; then AUR_NO_ANSWER=$(jq -r '.aur_error.kind // empty' "$json"); fi
 }
 
 aur_say_unchecked() {
     # aur_say_unchecked 包名...：aur_outdated 没能检查的
-    if [[ "$AUR_NO_ANSWER" == true ]]; then echo -e "${MSG[UPG_NO_AUR]}$*" >&2; else echo -e "${MSG[UPG_UNCHECKED]}$*" >&2; fi
+    local text=UPG_UNCHECKED
+    case "$AUR_NO_ANSWER" in offline) text=UPG_NO_AUR ;; busy) text=UPG_BUSY ;; esac
+    echo -e "${MSG[$text]}$*" >&2
 }
 
 # --- pac -S / -Ss / -Sc 用到的查询和清理 ---
