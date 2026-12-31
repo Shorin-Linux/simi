@@ -4,14 +4,22 @@ pkgver=0.1.0.r63.gbbdf402
 pkgrel=1
 pkgdesc='Finds and manages software, and installs package files and AppImages with a double click'
 arch=('x86_64')
-# simi is MIT; pac and pacr, the programs for the terminal, are GPL.
-license=('MIT' 'GPL-3.0-or-later')
+url='https://github.com/Shorin-Linux/simi'
+# simi is MIT, pac and pacr, the programs for the terminal, are GPL, and how Chinese characters sound is from Unicode.
+license=('MIT' 'GPL-3.0-or-later' 'Unicode-3.0')
 depends=('glibc' 'libgcc' 'wayland' 'fontconfig' 'freetype2' 'harfbuzz' 'libxkbcommon' 'librsvg' 'cairo' 'gdk-pixbuf2'
          'glib2' 'hicolor-icon-theme' 'coreutils' 'libarchive' 'pacman' 'polkit' 'curl' 'git' 'bubblewrap' 'fakeroot' 'binutils' 'systemd' 'desktop-file-utils' 'archlinux-appstream-data'
          'bash' 'fzf' 'jq' 'less' 'sudo')
 provides=('shorin-pac')
 conflicts=('shorin-pac')
-optdepends=('flatpak: programs from Flathub')
+optdepends=('vulkan-driver: draw with the GPU'
+            'flatpak: programs from Flathub'
+            'claude-code: AI that reviews packages from the AUR'
+            'openai-codex: AI that reviews packages from the AUR'
+            'litemiyu-bin: AI that reviews packages from the AUR'
+            'opencode: AI for pac and pacr'
+            'miyu: AI for pac and pacr'
+            'python: pac takes over the settings of LiteMiyu and Miyu')
 # The smallest build also needs a nightly Rust with its source: rustup component add rust-src
 makedepends=('cargo' 'git' 'lld')
 # The last commit of the checkout this file is in.
@@ -55,7 +63,9 @@ package() {
   # The part that runs as root, only ever started by pkexec.
   install -Dm755 "target/$CARCH-unknown-linux-gnu/release/simi-root" -t "$pkgdir/usr/lib/simi"
   install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/simi"
-  install -Dm644 pac/LICENSE "$pkgdir/usr/share/licenses/simi/LICENSE.pac"
+  install -m644 pac/LICENSE "$pkgdir/usr/share/licenses/simi/LICENSE.pac"
+  install -m644 src/pinyin.LICENSE "$pkgdir/usr/share/licenses/simi/LICENSE.unicode"
+  install -m644 data/apps/LICENSE "$pkgdir/usr/share/licenses/simi/LICENSE.icons"
   pac/packaging/install.sh "$pkgdir"
   cd data
   install -Dm644 org.simi.install.policy -t "$pkgdir/usr/share/polkit-1/actions"

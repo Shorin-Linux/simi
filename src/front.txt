@@ -1,4 +1,4 @@
-# 首页的常用软件，用户 2026-12-29 定的：分类 | 名称 | 介绍 | 来源，前面的优先。名称和介绍写成“中文 / 英文”，两种语言一样的只写一个。开发工具除了 VS Code 不放，开发者会自己搜索。
+# 首页的常用软件：分类 | 名称 | 介绍 | 来源，前面的优先。名称和介绍写成“中文 / 英文”，两种语言一样的只写一个。开发工具除了 VS Code 不放，开发者会自己搜索。
 聊天 | 微信 / WeChat | 腾讯聊天软件 / Chat by Tencent | wechat-bin
 聊天 | QQ | 腾讯聊天软件 / Chat by Tencent | linuxqq, flathub:com.qq.QQ
 聊天 | Telegram | 即时通讯 / Instant messaging | telegram-desktop

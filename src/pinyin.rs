@@ -1,7 +1,7 @@
 //! What Chinese characters sound like, so that they're found by what's typed on a Latin keyboard.
 //!
 //! `pinyin.txt` has the characters of GB 2312 by syllable, without tones, from the readings in Unicode's Unihan database.
-//! That comes under the Unicode License, © 1991-2026 Unicode, Inc., https://www.unicode.org/license.txt.
+//! That comes under the Unicode License, © 1991-2026 Unicode, Inc., which is in `pinyin.LICENSE`.
 
 use std::sync::OnceLock;
 

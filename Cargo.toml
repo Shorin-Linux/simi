@@ -2,7 +2,8 @@
 name = "simi"
 version = "0.2.0"
 edition = "2024"
-license = "MIT"
+license = "MIT AND Unicode-3.0"
+repository = "https://github.com/Shorin-Linux/simi"
 description = "Installs a downloaded package file, or what fits this system in its place"
 
 [[bin]]

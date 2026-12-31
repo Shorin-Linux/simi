@@ -1,0 +1,30 @@
+The icons in this folder belong to the makers of the programs they stand for.
+simi's own licence doesn't cover them. They're here, scaled to 128 x 128 pixels,
+so that a program can be recognised before it's installed.
+Names and icons may be trademarks. simi isn't connected with any of the makers,
+and an icon is taken out again if its owner asks for it.
+
+Under a free licence:
+
+  deckcraft-bin, gridcraft-bin,   MIT or Apache-2.0
+  pdfcraft-bin, photocraft-bin,   https://github.com/storytold
+  wordcraft-bin
+  localsend-bin                   Apache-2.0, https://github.com/localsend/localsend
+  flclash-bin                     GPL-3.0, https://github.com/chen08209/FlClash
+  hmcl-bin                        GPL-3.0, https://github.com/HMCL-dev/HMCL
+
+All rights with the makers:
+
+  baidunetdisk-bin                Baidu
+  bilibili-bin                    Bilibili
+  dingtalk-bin                    DingTalk
+  feishu-bin                      Feishu
+  google-chrome                   Google
+  linuxqq, wechat-bin             Tencent
+  microsoft-edge-stable-bin,      Microsoft
+  visual-studio-code-bin
+  spotify-launcher                Spotify
+  sunloginclient                  Oray
+  typora                          Typora
+  wps-office-cn                   Kingsoft
+  xmind                           XMind

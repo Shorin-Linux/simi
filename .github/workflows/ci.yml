@@ -1,0 +1,63 @@
+# 每次推送和 PR 都在 Arch Linux 中运行 clippy、单元测试和 pac 的测试。
+#
+# 只使用官方 action，不使用任何 secret。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    container:
+      image: archlinux:base-devel
+      # 沙盒的测试需要在容器中创建命名空间。
+      options: --privileged
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -Dwarnings
+    steps:
+      - name: 安装依赖
+        run: |
+          sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          pacman -Syu --noconfirm --needed git rust bubblewrap wayland fontconfig freetype2 harfbuzz libxkbcommon librsvg cairo gdk-pixbuf2 glib2 polkit desktop-file-utils squashfs-tools libisoburn ttf-dejavu
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # makepkg 不能以 root 身份运行，所以测试由普通用户运行。
+      - name: 创建普通用户
+        run: useradd -m tester && chown -R tester .
+      - name: clippy
+        run: setpriv --reuid tester --regid tester --init-groups env HOME=/home/tester cargo clippy --locked --all-targets
+      - name: 单元测试
+        run: setpriv --reuid tester --regid tester --init-groups env HOME=/home/tester cargo test --locked
+
+  pac:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    container: archlinux:base-devel
+    steps:
+      - name: 安装依赖
+        run: pacman -Syu --noconfirm --needed git jq fzf less python shellcheck procps-ng
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: 语法检查和测试
+        run: |
+          useradd -m tester
+          runuser -u tester -- pac/tests/run.sh
+      # 只能在一次性的容器中运行，会真实地安装和卸载软件包。
+      - name: 构建、安装、升级和卸载
+        run: pac/tests/real_install.sh
