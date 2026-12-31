@@ -19,7 +19,7 @@
     <annotate key="org.freedesktop.policykit.exec.argv1">install</annotate>
   </action>
   <action id="org.simi.manage">
-    <description>Install, update and remove software</description>
+    <description>Install, update and uninstall software</description>
     <description xml:lang="zh_CN">安装、更新和卸载软件</description>
     <description xml:lang="zh_TW">安裝、更新和移除軟體</description>
     <message>Your password is needed to manage software</message>

@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=simi
+Name=Install package
 Name[zh_CN]=安装软件包
 Name[zh_TW]=安裝套件
-GenericName=Package Installer
+GenericName=Package installer
 GenericName[zh_CN]=安装软件包
 GenericName[zh_TW]=安裝套件
 Exec=simi %f
