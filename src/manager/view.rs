@@ -316,8 +316,8 @@ fn line(s: &Manager, p: &mut Painter, k: f32, l: &Tone, i: u32, low: bool, from:
     // What's being done is longer in English.
     let most: f32 = match (low, s.step(i).is_some()) { (true, false) if job.is_some() && !lang::zh() => 120.0, (true, false) => 92.0, (true, true) => 150.0, _ => 190.0 };
     let mut end = wide(p, k, &say, SMALL, false).ceil();
-    // Where there's no room for it, it doesn't say how fast.
-    let say = match say.split_once(" · ") { Some((what, _)) if job.is_some() && end > most => { end = wide(p, k, what, SMALL, false).ceil(); what.to_owned() } _ => say };
+    // Where there's no room for it, it doesn't say how fast or how long.
+    let say = match say.split_once(tr(" · ", "\u{3000}")) { Some((what, _)) if job.is_some() && end > most => { end = wide(p, k, what, SMALL, false).ceil(); what.to_owned() } _ => say };
     let end = end.min(most);
     let ticked = matches!(s.tab, Tab::Get(_) | Tab::Hot) && has;
     let marks = if s.sought.is_empty() { vec![] } else { seek::marks(name, &s.sought) };
