@@ -19,7 +19,6 @@ esac
 FAKE
 chmod +x "$WORK/bin/pacman"
 export PATH="$WORK/bin:$PATH"
-fake_sources
 
 SCENES=()
 scene() {

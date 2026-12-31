@@ -3,7 +3,6 @@
 source "$(dirname "$0")/lib.sh"
 start_server
 use_stubs
-fake_sources
 unset SHORIN_PAC_AUR_URL
 PACR="$REPO_DIR/bin/pacr"
 CACHE="$XDG_CACHE_HOME/shorin-pac"

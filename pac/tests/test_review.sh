@@ -21,7 +21,7 @@ widest=$(python3 -c 'import sys, unicodedata as u
 print(max(sum(2 if u.east_asian_width(c) in "WF" else 1 for c in line.rstrip("\n")) for line in sys.stdin if line[0] in "╭│╰"))' <<< "$out")
 is "框里的长句子会换行，每行不超过 90 列" "$(( widest > 60 && widest <= 90 ))" 1
 has "--check 不安装" "$out" "审查完成。"
-is "--check 没有调用 sudo" "$(cat "$STUB_LOG")" ""
+is "--check 没有调用 sudo，也不构建" "$(grep -v '^simaur fetch ' "$STUB_LOG")" ""
 
 big=$(jq -c 'select(.package == "sptest-bigfile") | .evidence.files[] | select(.path == "config.x86_64")' "$WORK/server/ai.log")
 is "大文件送审的是开头和结尾" "$(jq -r '[.truncated, (.content | startswith("CONFIG_BEGIN")), (.content_end | endswith("CONFIG_END=y\n"))] | join(" ")' <<< "$big")" "true true true"

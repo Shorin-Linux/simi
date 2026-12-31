@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""假 simaur：用假服务器上的软件包回答 fetch、build 和 updates，格式和真的一样（见 simaur 的 docs/json.md）。
+
+真的 simaur 只连 https，也不看 PATH，所以没法让它用假服务器；真的在 real_install.sh 里用。
+依赖只看名字以 sptest- 开头的，其余的当作软件库里的。没有写 FAKE_BUILD 时构建都失败，后面的安装步骤不会进行；
+FAKE_BUILD=ok 时成功，FAKE_BUILD=stages 时像没有沙盒那样，需要的 AUR 依赖要先装上。
+"""
+import hashlib, json, os, re, subprocess, sys, urllib.request
+
+SERVER, LOG = os.environ["SERVER_URL"], open(os.environ["STUB_LOG"], "a")
+VAUR, AUR = "https://vaur.butterfly.so", "https://aur.archlinux.org"
+off = lambda what: bool(os.environ.get(f"FAKE_{what}_DOWN"))
+command, args = sys.argv[1], sys.argv[2:]
+print("simaur", *sys.argv[1:], file=LOG, flush=True)
+WITH_VALUE = ("--aur", "--prefer", "--from", "--id", "--only", "--skip", "--unsafe", "--makepkg-conf")
+given, words = {}, []
+while args:
+    a = args.pop(0)
+    if a in WITH_VALUE: given.setdefault(a, []).append(args.pop(0))
+    elif a.startswith("--"): given[a] = True
+    else: words.append(a)
+use_vaur = "--no-vaur" not in given
+address = given.get("--aur", [AUR])[0]
+
+
+def end(j, code=0):
+    print(json.dumps({"format": 1, **j}, ensure_ascii=False))
+    sys.exit(code)
+
+
+def fail(kind, *names, code=1): end({"error": {"kind": kind, "names": list(names)}}, code)
+def ask(path):
+    with urllib.request.urlopen(SERVER + path) as r: return json.load(r)
+def info(name, vaur): return next(iter(ask(("/vaur" if vaur else "") + "/rpc/v5/info?arg[]=" + name)["results"]), None)
+
+
+class No(Exception):
+    pass
+
+
+def find(name, least=""):
+    """来自哪里、信息、判定；VAUR 的版本不够新时用官方 AUR 的"""
+    verdict = {"verdict": "unknown", "danger": 0, "reason": ""}
+    if use_vaur and not off("VAUR"):
+        s = ask("/vaur/api/packages/" + name)
+        found = info(name, True)
+        verdict["verdict"] = {"safe": "safe", "unsafe": "unsafe"}.get(s.get("Status"), "new")
+        if verdict["verdict"] != "new": verdict["danger"] = s["Score"]
+        if verdict["verdict"] == "unsafe": verdict["reason"] = " ".join(s["Findings"])
+        if found and verdict["verdict"] == "safe":
+            if not least or vercmp(found["Version"], least) >= 0: return VAUR, found, verdict
+            verdict = {"verdict": "new", "danger": 0, "reason": ""}
+    if off("OFFICIAL"): raise No("offline")
+    found = info(name, False)
+    if not found: raise No("missing", name)
+    return address, found, verdict
+
+
+def vercmp(a, b): return int(subprocess.run(["vercmp", a, b], capture_output=True, text=True).stdout)
+
+
+def git(d, *a): return subprocess.run(["git", "-C", d, *a], check=True, capture_output=True, text=True, errors="replace").stdout
+
+
+def updates():
+    mine = [l.split() for l in subprocess.run(["pacman", "-Qm"], capture_output=True, text=True).stdout.splitlines()]
+    out, missing, unchecked = [], [], []
+    for name, old in mine:
+        if not name.startswith("sptest"): continue
+        try: _, found, verdict = find(name)
+        except No as e:
+            (missing if e.args[0] == "missing" else unchecked).append(name)
+            continue
+        if vercmp(found["Version"], old) > 0 or name.endswith("-git"):
+            out.append({"name": name, "old": old, "new": found["Version"], "moving": name.endswith("-git"), "ignored": False, **verdict})
+    if mine and not out and len(unchecked) == len(mine): fail("offline", code=7)
+    end({"vaur": use_vaur, "updates": out, "missing": missing, "unchecked": unchecked})
+
+
+def fetch():
+    folder, parts, choices, left, current = words.pop(), {}, [], [], []
+
+    def take(name, least, trail):
+        """name 和它需要的全部放进 parts，需要的在前"""
+        if name in trail: raise No("cycle", *trail[trail.index(name):])
+        if name in parts: return
+        try: site, found, verdict = find(name, least)
+        except No as e: raise No("needs", name + (">=" + least if least else ""), trail[-1]) if trail and e.args[0] == "missing" else e
+        d = os.path.join(folder, name)
+        subprocess.run(["git", "clone", "-q", f"{site}/{name}.git", d], check=True)
+        lines = open(os.path.join(d, ".SRCINFO"), errors="replace").read().splitlines()
+        needs, lacks = [], []
+        for need in [l.split(" = ", 1)[1] for l in lines if l.startswith("\tdepends = ")]:
+            n, _, v = need.partition(">=")
+            if n == "sptest-either":
+                both = given.get("--prefer", []) + ["sptest-lib", "sptest-lib2"]
+                choices.append({"need": n, "by": name, "from": [{"repo": "aur", "name": x, "version": "1.0-1", "votes": 100} for x in dict.fromkeys(both)]})
+                n = both[0]
+            if n.startswith("sptest-") and re.fullmatch(r"[\w@.+-]+", n): take(n, v, trail + [name]); needs.append(n)
+            elif n.startswith("sptest-"): raise No("needs", re.sub(r"[\0-\x1f\x7f]", "", n), name)
+            else: lacks.append(need)
+        log = [l.split("\0") for l in git(d, "log", "--format=%H%x00%at%x00%an%x00%ae%x00%s").splitlines()]
+        parts[name] = {"base": name, "version": found["Version"] if site == VAUR else "1.0-1", "moving": False, "url": f"{site}/{name}.git", "commit": log[0][0], **verdict,
+                       "packages": [{"name": name, "for": "needed" if trail else "asked"}], "needs": needs, "files": [], "lacks": lacks}
+        if "--history" in given:
+            parts[name]["history"] = {"count": len(log), "recent": git(d, "log", "-n3", "-p", "--format=commit %H%n%n    %s%n")[:48 << 10], "since": None,
+                                      "changes": [{"id": i, "time": int(t), "name": n, "mail": m, "subject": s} for i, t, n, m, s in log]}
+            parts[name]["about"] = found
+        subprocess.run(["rm", "-rf", "--", os.path.join(d, ".git")], check=True)
+
+    os.makedirs(folder)
+    for word in dict.fromkeys(words):
+        name, before = word.removeprefix("aur/"), dict(parts)
+        has = subprocess.run(["pacman", "-Q", "--", name], capture_output=True, text=True).stdout.split()
+        if "--rebuild" not in given and has and vercmp("1.0-1", has[1]) <= 0:
+            current.append({"name": name, "version": has[1]})
+            continue
+        try:
+            if not re.fullmatch(r"\w[\w@.+-]*", name): raise No("missing", name)
+            take(name, "", [])
+        except No as e:
+            parts = before
+            left.append({"name": name, "error": {"kind": e.args[0], "names": list(e.args[1:])}})
+    plan = {"id": hashlib.sha256(json.dumps(list(parts)).encode()).hexdigest(), "vaur": use_vaur, "sandbox": os.environ.get("FAKE_BUILD") != "stages",
+            "current": current, "unchecked": [], "aur": list(parts.values()), "left": left, "choices": choices, "error": None}
+    json.dump(plan, open(os.path.join(folder, "plan.json"), "w"))
+    end(plan, 0 if parts else 4)
+
+
+def build():
+    out, only = words.pop(), given["--only"][0]
+    plan = json.load(open(os.path.join(given["--from"][0], "plan.json")))
+    parts = {a["base"]: a for a in plan["aur"]}
+    assert given["--id"] == [plan["id"]] and only not in given.get("--skip", [])
+    unsafe = [n for n, a in parts.items() if a["verdict"] == "unsafe" and n not in given.get("--skip", []) + given.get("--unsafe", [])]
+    if unsafe: fail("unsafe", *unsafe, code=5)
+    os.makedirs(out, exist_ok=True)
+    open(os.path.join(out, ".simaur"), "a").close()
+    made = lambda: [n for n in parts if os.path.exists(os.path.join(out, n + ".pkg.tar.zst"))]
+    log = open(os.environ["STUB_LOG"]).read()
+    there = [n for n in made() if re.search(rf"^sudo pacman -U .*/{re.escape(n)}\.pkg", log, re.M)]
+    lacks = [n for n in parts[only]["needs"] if n in made() and n not in there] if not plan["sandbox"] else []
+
+    def say(names, error, code):
+        end({"lacks": [], "packages": [{"name": n, "file": os.path.join(out, n + ".pkg.tar.zst"), "for": parts[n]["packages"][0]["for"]} for n in names],
+             "remove": [], "current": [], "unchecked": [], "left": [], "failed": [], "log": None, "error": error}, code)
+
+    if lacks: say(lacks, {"kind": "waits", "names": lacks}, 17)
+    print("simaur build in", only, file=LOG, flush=True)
+    print("==> Making package:", only, file=sys.stderr)
+    if os.environ.get("FAKE_BUILD", "") in ("", "not " + only):
+        print(f"[错误] 构建 {only} 失败。", file=sys.stderr)
+        say([n for n in made() if n not in there], {"kind": "build", "names": [only], "why": "failed"}, 8)
+    open(os.path.join(out, only + ".pkg.tar.zst"), "w").close()
+    say([n for n in made() if n not in there], None, 0)
+
+
+{"fetch": fetch, "build": build, "updates": updates}[command]()

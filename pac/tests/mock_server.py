@@ -72,6 +72,8 @@ PACKAGES = [
     package("sptest-riskylib", findings=[finding("upstream_mismatch", "url='https://example.org/sptest-riskylib'")]),
     package("sptest-riskyapp", depends=["sptest-riskylib", "sptest-lib2"]),
     package("sptest-lib2"),
+    package("sptest-either-user", depends=["sptest-either"]),  # sptest-lib 和 sptest-lib2 都能提供，见 stubs/simaur
+    package("sptest-repodep", depends=["zz-not-installed>=2", "sptest-lib"]),
     package("sptest-oldlib"),
     package("sptest-needsnew", depends=["sptest-oldlib>=1.0"]),
     package("sptest-nodep", depends=["sptest-does-not-exist"]),

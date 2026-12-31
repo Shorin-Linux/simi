@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# 假 curl：把 VAUR、官方 AUR 和测试用的镜像都转到假服务器，其余的照常。FAKE_VAUR_DOWN=1 时 VAUR 连不上，
+# FAKE_OFFICIAL_DOWN=1 时官方 AUR 连不上，FAKE_STATUS_DOWN=1 时问不到 VAUR 的判定；请求记进 FAKE_CURL_LOG
+[[ -z "${FAKE_CURL_LOG:-}" ]] || printf '%s\n' "$*" >> "$FAKE_CURL_LOG"
+if [[ -n "${FAKE_VAUR_DOWN:-}" && "$*" == *vaur.butterfly.so* ]]; then exit 7; fi
+if [[ -n "${FAKE_OFFICIAL_DOWN:-}" && "$*" == *aur.archlinux.org* ]]; then exit 7; fi
+if [[ -n "${FAKE_STATUS_DOWN:-}" && "$*" == */api/packages* ]]; then exit 22; fi
+args=("${@//https:\/\/vaur.butterfly.so/$SERVER_URL/vaur}")
+args=("${args[@]//https:\/\/mirror.example.org/$SERVER_URL}")
+exec /usr/bin/curl "${args[@]//https:\/\/aur.archlinux.org/$SERVER_URL}"

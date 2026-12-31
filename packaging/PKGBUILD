@@ -44,9 +44,9 @@ build() {
   export RUSTFLAGS="-Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,-z,relro,-z,now,-z,pack-relative-relocs,--icf=all"
   if [[ $(rustc --version) == *nightly* && -f $std ]]; then
     RUSTFLAGS+=" -Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no" CARGO_PROFILE_RELEASE_PANIC=immediate-abort \
-      cargo build --locked --release --target "$target" -Z panic-immediate-abort -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size
+      cargo build --locked --release -p simi -p simaur --target "$target" -Z panic-immediate-abort -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size
   else
-    cargo build --frozen --release --target "$target"
+    cargo build --frozen --release -p simi -p simaur --target "$target"
   fi
 }
 
@@ -62,6 +62,8 @@ package() {
   install -Dm755 "target/$CARCH-unknown-linux-gnu/release/simi" -t "$pkgdir/usr/bin"
   # The part that runs as root, only ever started by pkexec.
   install -Dm755 "target/$CARCH-unknown-linux-gnu/release/simi-root" -t "$pkgdir/usr/lib/simi"
+  # What pac builds packages from the AUR with, in the revision that Cargo.lock names.
+  install -Dm755 "target/$CARCH-unknown-linux-gnu/release/simaur" -t "$pkgdir/usr/lib/simi"
   install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/simi"
   install -m644 pac/LICENSE "$pkgdir/usr/share/licenses/simi/LICENSE.pac"
   install -m644 src/pinyin.LICENSE "$pkgdir/usr/share/licenses/simi/LICENSE.unicode"

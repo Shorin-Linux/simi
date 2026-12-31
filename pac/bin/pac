@@ -249,10 +249,6 @@ REVIEW_EXCERPT_BYTES=$((16 * 1024))
 # 同时审查几个包
 REVIEW_JOBS=4
 REVIEW_MAX_DOSSIER_BYTES=$((1024 * 1024))
-# 证据里附上最近几次提交的完整 diff：AUR 投毒几乎都是以一次“更新”进来的，
-# 看 diff 才能发现“版本号之外还改了什么”（比如源被换到了仿冒的仓库）。
-REVIEW_RECENT_COMMITS=3
-REVIEW_MAX_RECENT_CHANGES_BYTES=$((48 * 1024))
 
 # 获取脚本自身的绝对路径，确保在 fzf 子进程 reload 时能准确自我调用
 SCRIPT_PATH="$(realpath "$0" 2>/dev/null || echo "$0")"
@@ -460,7 +456,7 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[CLI_QU]="  -Qu                    列出可升级的软件包"
     MSG[CLI_SC]="  -Sc, -Scc              清理缓存"
     MSG[ERR_FZF]="错误：未找到 fzf，请运行 sudo pacman -S fzf 安装。"
-    MSG[ERR_AUR_URL]="错误：AUR 地址必须以 http:// 或 https:// 开头。"
+    MSG[ERR_AUR_URL]="错误：AUR 地址必须以 https:// 开头。"
     MSG[ERR_AUR_RPC]="错误：--aurrpcurl 必须为 %s/rpc。"
     MSG[ERR_SAVE]="错误：--save 必须与 --aururl 一起使用。"
     MSG[ERR_ONLY_AUR]="错误：--aur 不适用于此操作。"
@@ -471,13 +467,18 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[AUR_CLEAN_ASK]="是否删除以上缓存（%s）？[Y/n] "
     MSG[AUR_UP_TO_DATE]="%s 已是最新版本，跳过。"
     MSG[ERR_AUR_LIB]="错误：未找到 lib/aur.sh，请重新安装 shorin-pac。"
+    MSG[ERR_SIMAUR]="错误：未找到 %s，请重新安装 simi。"
     MSG[AUR_RESOLVING]=">> 正在解析 AUR 依赖："
     MSG[AUR_ERR_RPC]="错误：无法连接 AUR（%s）。"
     MSG[AUR_ERR_NOT_FOUND]="错误：未找到 AUR 软件包 %s。"
-    MSG[AUR_ERR_CLONE]="错误：无法下载 %s 的构建文件。"
-    MSG[AUR_ERR_NOT_IN_SRCINFO]="错误：%s 的 .SRCINFO 中没有软件包 %s。"
     MSG[AUR_ERR_DEP_NOT_FOUND]="错误：未找到依赖 %s（%s 需要）。"
-    MSG[AUR_ERR_CYCLE]="错误：%s 与 %s 存在循环依赖，无法构建。"
+    MSG[AUR_ERR_CYCLE]="错误：以下软件包存在循环依赖，无法构建：%s"
+    MSG[AUR_ERR_RECIPE]="错误：%s 的构建文件无效。"
+    MSG[AUR_ERR_ARCH]="错误：%s 不支持当前的处理器架构。"
+    MSG[AUR_ERR_CONFLICT]="错误：%s 与 %s 冲突，不能同时安装。"
+    MSG[AUR_ERR_BREAKS]="错误：安装 %s 会破坏以下已安装软件包的依赖：%s"
+    MSG[AUR_ERR_OUTDATED]="错误：需要先升级系统，请运行 pac -Syu。"
+    MSG[AUR_ERR_PLAN]="错误：无法安装 %s（%s）。"
     MSG[AUR_PROVIDER_ASK]="多个 AUR 软件包可提供 %s（%s 需要）："
     MSG[AUR_PROVIDER_PROMPT]="请输入编号（默认=1）："
     MSG[AUR_VOTES]="得票"
@@ -491,12 +492,11 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[AUR_INSTALL_REPO_DEPS]=">> 正在安装软件库依赖："
     MSG[AUR_REPO_DEPS_FAIL]="错误：无法安装软件库依赖，已取消构建。"
     MSG[AUR_BUILDING]=">> 正在构建 %s"
-    MSG[AUR_BUILD_FAIL]="错误：无法构建 %s。"
-    MSG[AUR_PKG_MISSING]="错误：构建已完成，但未找到 %s 的软件包文件。"
+    MSG[TAG_INFO]="消息"
+    MSG[AUR_NO_SANDBOX]="沙盒不可用，本次在沙盒外构建。"
+    MSG[AUR_UNUSED_SETTINGS]="构建 AUR 软件包时不使用以下 makepkg 设置：%s"
+    MSG[AUR_UNUSED_URL]="AUR 地址必须以 https:// 开头，因此未使用 %s，改用 %s。"
     MSG[AUR_INSTALL_FAIL]="错误：无法安装 %s。"
-    MSG[AUR_PGP_ASK]="校验 %s 的源码需要以下 PGP 公钥："
-    MSG[AUR_PGP_PROMPT]="是否导入？[Y/n] "
-    MSG[AUR_PGP_FAIL]="错误：无法导入 PGP 公钥。"
     MSG[AUR_DONE]=">> 已安装："
     MSG[AUR_FAILED]=">> 未安装："
     MSG[AUR_CLEANUP]=">> 以下构建依赖已不再需要："
@@ -508,13 +508,13 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[UPG_REPO_FAIL]="错误：系统升级未完成，已跳过 AUR 软件包。"
     MSG[UPG_CHECKING]=">> 正在检查 AUR 软件包更新……"
     MSG[UPG_MISSING]="\033[1;33m警告：\033[0m不在 AUR 中的软件包："
-    MSG[UPG_UNCHECKED]="\033[1;33m警告：\033[0m无法连接官方 AUR，未检查更新："
+    MSG[UPG_UNCHECKED]="\033[1;33m警告：\033[0m未能检查更新的软件包："
+    MSG[UPG_LATEST]="最新提交"
     MSG[UPG_UNSAFE]="\033[1;33m警告：\033[0m%s：VAUR 判定为不安全（危险等级 %s），不会升级"
     MSG[UPG_NONE]="没有可升级的 AUR 软件包。"
     MSG[UPG_LIST]=">> 可升级的 AUR 软件包："
     MSG[UPG_ASK]="是否全部升级？[Y/n/s] "
     MSG[UPG_PICK_HEADER]="Tab:选择 | Enter:确认 | Esc:取消"
-    MSG[UPG_VCS_NOTE]="注意：-git 等开发版软件包仅在 AUR 版本号变化时列出。"
     MSG[INSTALLED]="[已安装]"
     MSG[INSTALLING]=">> 正在安装："
     MSG[INSTALLING_FPK]=">> 正在安装 Flatpak 应用："
@@ -546,7 +546,6 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[TAG_UNREVIEWED]="[未审查]"
     MSG[AUR_FALLBACK]="\033[1;33m警告：\033[0m无法连接 VAUR，本次使用官方 AUR。"
     MSG[AUR_OFFICIAL_DOWN]="VAUR 中没有此软件包，且无法连接官方 AUR。"
-    MSG[AUR_ERR_STATUS]="错误：无法查询 VAUR 对 %s 的判定，已跳过。"
     MSG[AI_OFF_CHECK]="AI 功能已关闭，无法审查。请运行 pac config ai on 启用。"
     MSG[REVIEW_ASK_PROMPT_NOAI]="是否跳过审查并安装？[y/N] "
     MSG[INSTALL_RISK_LOW]="🟢低风险"
@@ -627,7 +626,7 @@ else
     MSG[CLI_QU]="  -Qu                    List available upgrades"
     MSG[CLI_SC]="  -Sc, -Scc              Clean caches"
     MSG[ERR_FZF]="Error: fzf not found. Install it with: sudo pacman -S fzf"
-    MSG[ERR_AUR_URL]="Error: the AUR address must start with http:// or https://."
+    MSG[ERR_AUR_URL]="Error: the AUR address must start with https://."
     MSG[ERR_AUR_RPC]="Error: --aurrpcurl must be %s/rpc."
     MSG[ERR_SAVE]="Error: --save requires --aururl."
     MSG[ERR_ONLY_AUR]="Error: --aur does not apply to this operation."
@@ -638,13 +637,18 @@ else
     MSG[AUR_CLEAN_ASK]="Delete the cache above (%s)? [Y/n] "
     MSG[AUR_UP_TO_DATE]="%s is up to date -- skipping."
     MSG[ERR_AUR_LIB]="Error: lib/aur.sh not found. Reinstall shorin-pac."
+    MSG[ERR_SIMAUR]="Error: %s not found. Reinstall simi."
     MSG[AUR_RESOLVING]=">> Resolving AUR dependencies: "
     MSG[AUR_ERR_RPC]="Error: could not connect to the AUR (%s)."
     MSG[AUR_ERR_NOT_FOUND]="Error: AUR package %s not found."
-    MSG[AUR_ERR_CLONE]="Error: could not download the build files of %s."
-    MSG[AUR_ERR_NOT_IN_SRCINFO]="Error: the .SRCINFO of %s has no package named %s."
     MSG[AUR_ERR_DEP_NOT_FOUND]="Error: dependency %s (required by %s) not found."
-    MSG[AUR_ERR_CYCLE]="Error: %s and %s depend on each other and cannot be built."
+    MSG[AUR_ERR_CYCLE]="Error: these packages depend on each other and cannot be built: %s"
+    MSG[AUR_ERR_RECIPE]="Error: the build files of %s are invalid."
+    MSG[AUR_ERR_ARCH]="Error: %s does not support this architecture."
+    MSG[AUR_ERR_CONFLICT]="Error: %s and %s are in conflict and cannot be installed together."
+    MSG[AUR_ERR_BREAKS]="Error: installing %s would break the dependencies of: %s"
+    MSG[AUR_ERR_OUTDATED]="Error: the system has to be upgraded first. Run pac -Syu."
+    MSG[AUR_ERR_PLAN]="Error: could not install %s (%s)."
     MSG[AUR_PROVIDER_ASK]="Several AUR packages provide %s (required by %s):"
     MSG[AUR_PROVIDER_PROMPT]="Enter a number (default=1): "
     MSG[AUR_VOTES]="votes"
@@ -658,12 +662,11 @@ else
     MSG[AUR_INSTALL_REPO_DEPS]=">> Installing repo dependencies: "
     MSG[AUR_REPO_DEPS_FAIL]="Error: could not install the repo dependencies. The build was cancelled."
     MSG[AUR_BUILDING]=">> Building %s"
-    MSG[AUR_BUILD_FAIL]="Error: could not build %s."
-    MSG[AUR_PKG_MISSING]="Error: the build finished, but the package files of %s were not found."
+    MSG[TAG_INFO]="info"
+    MSG[AUR_NO_SANDBOX]="No sandbox available; building outside of one."
+    MSG[AUR_UNUSED_SETTINGS]="These makepkg settings are not used for AUR packages: %s"
+    MSG[AUR_UNUSED_URL]="The AUR address must start with https://, so %s is not used; using %s instead."
     MSG[AUR_INSTALL_FAIL]="Error: could not install %s."
-    MSG[AUR_PGP_ASK]="Verifying the sources of %s requires these PGP keys:"
-    MSG[AUR_PGP_PROMPT]="Import them? [Y/n] "
-    MSG[AUR_PGP_FAIL]="Error: could not import the PGP keys."
     MSG[AUR_DONE]=">> Installed: "
     MSG[AUR_FAILED]=">> Not installed: "
     MSG[AUR_CLEANUP]=">> These build dependencies are no longer required: "
@@ -675,13 +678,13 @@ else
     MSG[UPG_REPO_FAIL]="Error: the system upgrade did not complete. AUR packages were skipped."
     MSG[UPG_CHECKING]=">> Checking for AUR upgrades..."
     MSG[UPG_MISSING]="\033[1;33mwarning:\033[0m packages not found in the AUR: "
-    MSG[UPG_UNCHECKED]="\033[1;33mwarning:\033[0m could not connect to the official AUR; not checked for upgrades: "
+    MSG[UPG_UNCHECKED]="\033[1;33mwarning:\033[0m could not check these packages for updates: "
+    MSG[UPG_LATEST]="latest-commit"
     MSG[UPG_UNSAFE]="\033[1;33mwarning:\033[0m %s: rated unsafe by VAUR (danger level %s), will not be upgraded"
     MSG[UPG_NONE]="No AUR packages to upgrade."
     MSG[UPG_LIST]=">> AUR packages to upgrade:"
     MSG[UPG_ASK]="Upgrade all? [Y/n/s] "
     MSG[UPG_PICK_HEADER]="Tab:select | Enter:confirm | Esc:cancel"
-    MSG[UPG_VCS_NOTE]="Note: development packages such as -git are listed only when their AUR version changes."
     MSG[INSTALLED]="[Installed]"
     MSG[INSTALLING]=">> Installing: "
     MSG[INSTALLING_FPK]=">> Installing Flatpak apps: "
@@ -713,7 +716,6 @@ else
     MSG[TAG_UNREVIEWED]="[Not reviewed]"
     MSG[AUR_FALLBACK]="\033[1;33mwarning:\033[0m could not connect to VAUR; using the official AUR for this run."
     MSG[AUR_OFFICIAL_DOWN]="VAUR does not have this package, and the official AUR could not be reached."
-    MSG[AUR_ERR_STATUS]="Error: could not get VAUR's rating of %s. Skipped."
     MSG[AI_OFF_CHECK]="AI features are off, so nothing can be reviewed. Run 'pac config ai on' to enable them."
     MSG[REVIEW_ASK_PROMPT_NOAI]="Skip the review and install? [y/N] "
     MSG[INSTALL_RISK_LOW]="🟢Low risk"
@@ -809,7 +811,7 @@ EOF_HELP
 fi
 
 # --aururl / --save：先定下 AUR 地址，lib/aur.sh 加载时会读它
-if [[ -n "$OPT_AUR_URL" && ! "$OPT_AUR_URL" =~ ^https?://[^[:space:]/]+(/[^[:space:]]*)?$ ]]; then
+if [[ -n "$OPT_AUR_URL" && ! "$OPT_AUR_URL" =~ ^https://[^[:space:]/]+(/[^[:space:]]*)?$ ]]; then
     echo "${MSG[ERR_AUR_URL]}" >&2
     exit 1
 fi
@@ -817,7 +819,7 @@ if [[ -n "$OPT_AUR_RPC" ]]; then
     OPT_AUR_RPC="${OPT_AUR_RPC%\?}"
     # 要和实际使用的地址一致，先后和 lib/aur.sh 里一样
     AUR_IN_USE="${OPT_AUR_URL:-${SHORIN_PAC_AUR_URL:-$(jq -r '.aur_url // empty' "${XDG_CONFIG_HOME:-$HOME/.config}/shorin-pac/config.json" 2>/dev/null || true)}}"
-    AUR_IN_USE="${AUR_IN_USE:-https://vaur.butterfly.so}"
+    [[ "$AUR_IN_USE" == https://* ]] || AUR_IN_USE="https://vaur.butterfly.so"
     if [[ "${OPT_AUR_RPC%/}" != "${AUR_IN_USE%/}/rpc" ]]; then
         # shellcheck disable=SC2059
         printf "${MSG[ERR_AUR_RPC]}\n" "${AUR_IN_USE%/}" >&2
@@ -906,22 +908,15 @@ fi | awk -v c=\"$(printf '\033[1;36m')\" -v r=\"$(printf '\033[0m')\" '$AWK_PREV
 "
 
 review_history_truncated() {
-    # review_history_truncated BUILD_DIR PKG AUR_RPC_JSON：git 历史是否被截断或重写（返回码）。
+    # review_history_truncated PLAN_JSON：git 历史是否被截断或重写（返回码）。
     # 有的 AUR 镜像只给一个快照提交，这时最早的提交远晚于包的首次提交时间。
     # 2015-06-08 之前上架的包，官方 git 历史从 AUR4 迁移那天开始，所以从那天起算。
-    local build_dir="$1" pkg="$2" rpc="$3" first oldest aur4=1433721600
-    [[ -e "$build_dir/.git/shallow" ]] && return 0
-    first=$(jq -r --arg pkg "$pkg" 'first(.results[] | select(.Name == $pkg)) | .FirstSubmitted // empty' <<< "$rpc" 2>/dev/null) || return 1
-    # 不接 head -n1：head 先退出时 git 会收到 SIGPIPE，在 pipefail 下被当成失败，截断的历史就漏掉了
-    oldest=$(git -C "$build_dir" log --reverse --format='%at' -- . 2>/dev/null) || return 1
-    oldest="${oldest%%$'\n'*}"
-    [[ "$first" =~ ^[0-9]+$ && "$oldest" =~ ^[0-9]+$ ]] || return 1
-    (( first < aur4 )) && first=$aur4
-    (( oldest > first + 30 * 86400 ))
+    jq -e '.about.FirstSubmitted as $first | .history.changes[-1].time as $oldest
+        | ($first | type) == "number" and ($oldest | type) == "number" and $oldest > ([$first, 1433721600] | max) + 30 * 86400' "$1" >/dev/null
 }
 
 collect_aur_git_history() {
-    local build_dir="$1"
+    local plan="$1"
     local history
     local commit_count
 
@@ -929,25 +924,13 @@ collect_aur_git_history() {
         printf '%s' 'UNAVAILABLE: the AUR Git history is truncated or rewritten (its oldest commit is much newer than the package first submission, as served by some AUR mirrors); recent adoption and recent changes cannot be determined.'
         return
     fi
-    if ! command -v git >/dev/null 2>&1 || \
-        [[ "$(git -C "$build_dir" rev-parse --is-inside-work-tree 2>/dev/null || true)" != "true" ]]; then
+    commit_count=$(jq -r '.history.count // 0' "$plan")
+    if (( commit_count == 0 )); then
         printf '%s' 'UNAVAILABLE: AUR Git history was not available; recent adoption cannot be determined.'
         return
     fi
-    if ! commit_count=$(git -C "$build_dir" rev-list --count HEAD -- . 2>/dev/null) || \
-        [[ ! "$commit_count" =~ ^[0-9]+$ ]]; then
-        printf '%s' 'UNAVAILABLE: AUR Git history count could not be verified; recent adoption cannot be determined.'
-        return
-    fi
-    if ! history=$(LC_ALL=C git -C "$build_dir" log --max-count=128 \
-        --format='%H%x09%aI%x09%an <%ae>%x09%s' -- . 2>/dev/null | \
-        iconv -f UTF-8 -t UTF-8); then
-        printf '%s' 'UNAVAILABLE: AUR Git history could not be decoded; recent adoption cannot be determined.'
-        return
-    fi
-    if [[ -z "$history" ]]; then
-        printf '%s' 'UNAVAILABLE: AUR Git history was empty; recent adoption cannot be determined.'
-    elif (( ${#history} > REVIEW_MAX_GIT_HISTORY_BYTES - 512 )); then
+    history=$(jq -r '.history.changes[:128][] | "\(.id)\t\(.time | todate)\t\(.name) <\(.mail)>\t\(.subject)"' "$plan")
+    if (( ${#history} > REVIEW_MAX_GIT_HISTORY_BYTES - 512 )); then
         printf '%s' 'UNAVAILABLE: AUR Git history exceeded the evidence limit; recent adoption cannot be determined.'
     elif (( commit_count > 128 )); then
         printf 'UNAVAILABLE_FOR_CONTINUITY: showing only the newest 128 of %s commits. Author identity and dates are self-asserted Git metadata; use these records only to identify suspicious changes, not to prove ownership continuity.\n%s' \
@@ -959,46 +942,28 @@ collect_aur_git_history() {
 }
 
 collect_recent_changes() {
-    # collect_recent_changes BUILD_DIR：最近几次提交的完整 diff（有上限），不是 git 仓库时为空。
-    # 历史被截断时也为空：那时的“最近一次提交”是整个包的快照，不是真正的改动。
-    [[ "${REVIEW_HISTORY_TRUNCATED:-false}" == true ]] && return 0
-    git -C "$1" log -n "$REVIEW_RECENT_COMMITS" -p --no-color \
-        --format='commit %H%nAuthor: %an <%ae>%nDate: %aI%n%n    %s%n' -- . 2>/dev/null |
-        head -c "$REVIEW_MAX_RECENT_CHANGES_BYTES"
+    # collect_recent_changes PLAN_JSON：最近几次提交的完整 diff（有上限）。
+    # 历史被截断时为空：那时的“最近一次提交”是整个包的快照，不是真正的改动。
+    [[ "${REVIEW_HISTORY_TRUNCATED:-false}" == true ]] || jq -r '.history.recent // ""' "$1"
 }
 
 review_trust_context() {
-    # review_trust_context BUILD_DIR PKG AUR_RPC_JSON：信任背景，由 pac 从 RPC 与 git 历史算出。
+    # review_trust_context PLAN_JSON：信任背景，由 pac 从 AUR 的信息与 git 历史算出。
     #   weak   包不满 90 天，或最新提交者是较长历史里最近 60 天才出现的新人（接手投毒的典型窗口）
     #   strong 包满一年且至少 50 票，并且 git 历史完整
     #   normal 其余（历史被截断时看不出有没有换人，最多到这一级）
     # 只看票数少不算弱：AUR 上绝大多数正常包的票数都很少。
-    local build_dir="$1" pkg="$2" rpc="$3"
-    local now first votes pop maint newest first_seen oldest age span seen=null new_author=false trust
-    local truncated="${REVIEW_HISTORY_TRUNCATED:-false}"
-    now=$(date +%s)
-    { read -r first; read -r votes; read -r pop; read -r maint; } < <(jq -r --arg pkg "$pkg" \
-        'first(.results[] | select(.Name == $pkg)) | .FirstSubmitted, .NumVotes, .Popularity, (.Maintainer // "")' <<< "$rpc")
-    if [[ "$truncated" == true ]]; then
-        new_author=null
-    elif newest=$(git -C "$build_dir" log -1 --format='%ae' -- . 2>/dev/null) && [[ -n "$newest" ]]; then
-        first_seen=$(git -C "$build_dir" log --reverse --format='%ae %at' -- . | awk -v e="$newest" '$1 == e && !n++ { print $2 }')
-        oldest=$(git -C "$build_dir" log --reverse --format='%at' -- .)
-        oldest="${oldest%%$'\n'*}"
-        span=$(( (now - oldest) / 86400 ))
-        seen=$(( (now - first_seen) / 86400 ))
-        (( span > 90 && seen < 60 )) && new_author=true
-    fi
-    age=$(( (now - first) / 86400 ))
-    if (( age < 90 )) || [[ "$new_author" == true ]]; then trust=weak
-    elif (( age >= 365 && votes >= 50 )) && [[ "$truncated" != true ]]; then trust=strong
-    else trust=normal; fi
-    jq -nc --argjson age "$age" --argjson votes "$votes" --argjson pop "$pop" --arg maint "$maint" \
-        --argjson new_author "$new_author" --argjson seen "$seen" --arg trust "$trust" \
-        --argjson truncated "$truncated" \
-        '{package_age_days:$age, votes:$votes, popularity:$pop, orphan:($maint==""),
-          git_history_truncated:$truncated,
-          newest_commit_author_is_new:$new_author, newest_author_first_seen_days_ago:$seen, trust:$trust}'
+    jq -c --argjson truncated "${REVIEW_HISTORY_TRUNCATED:-false}" '
+        def days($t): (now - $t) / 86400 | floor;
+        .about as $a | (if $truncated then [] else .history.changes // [] end) as $c
+        | days($a.FirstSubmitted) as $age | $a.NumVotes as $votes
+        | (if $c == [] then null else $c[0].mail as $m | days(last($c[] | select(.mail == $m)).time) end) as $seen
+        | (if $truncated then null else $seen != null and days($c[-1].time) > 90 and $seen < 60 end) as $new
+        | {package_age_days: $age, votes: $votes, popularity: $a.Popularity, orphan: (($a.Maintainer // "") == ""),
+           git_history_truncated: $truncated,
+           newest_commit_author_is_new: $new, newest_author_first_seen_days_ago: $seen,
+           trust: (if $age < 90 or $new == true then "weak"
+                   elif $age >= 365 and $votes >= 50 and ($truncated | not) then "strong" else "normal" end)}' "$1"
 }
 
 review_srcinfo_check() {
@@ -1021,14 +986,17 @@ review_srcinfo_check() {
 }
 
 build_review_dossier() {
-    # build_review_dossier PKG BUILD_DIR DOSSIER_FILE：收集证据写成一个 JSON，
-    # pac 自己查出来的问题写进 DOSSIER_FILE.checks。
+    # build_review_dossier PKG BUILD_DIR DOSSIER_FILE PLAN_JSON：收集证据写成一个 JSON，
+    # pac 自己查出来的问题写进 DOSSIER_FILE.checks。PLAN_JSON 是安装计划里这个 pkgbase 的部分。
+    # 证据里附上最近几次提交的完整 diff：AUR 投毒几乎都是以一次“更新”进来的，
+    # 看 diff 才能发现“版本号之外还改了什么”（比如源被换到了仿冒的仓库）。
     local pkg="$1"
     local build_dir="$2"
     local dossier_file="$3"
+    local plan="$4"
     local manifest_file="${dossier_file}.manifest"
     local entries_file="${dossier_file}.files.ndjson"
-    local rpc_info pretty_rpc git_history recent_changes trust_context
+    local pretty_rpc git_history recent_changes trust_context
     local entry relative size mode hash target resolved_target target_scope dossier_size
     local head_file tail_file text_file text type kind
     local total_bytes=0
@@ -1039,46 +1007,36 @@ build_review_dossier() {
         return 1
     fi
 
-    if ! rpc_info=$(curl --silent --show-error --fail \
-        --connect-timeout 10 --max-time 30 \
-        --max-filesize "$REVIEW_MAX_DOSSIER_BYTES" \
-        --get --data-urlencode "arg[]=${pkg}" \
-        "$(aur_base_url "${AUR_PKG_BASE[$pkg]:-}")/rpc/v5/info"); then
-        echo "${MSG[ERR_REVIEW_METADATA]}" >&2
-        return 1
-    fi
-
-    # 只保留 aurweb 官方 RPC 的字段：有的镜像会加上自己的字段（例如声称“已由某 AI 审查”），
+    # 只保留 aurweb 官方 RPC 的字段：VAUR 会加上自己的字段（例如它的判定），
     # 这些不是 AUR 的数据，放进证据里只会干扰审查。
-    if ! pretty_rpc=$(printf '%s' "$rpc_info" | jq -e --arg pkg "$pkg" '
-        if (.results | type == "array") and any(.results[]; .Name == $pkg)
-        then .results |= map(with_entries(select(.key | IN(
+    if ! pretty_rpc=$(jq -e '
+        if (.about.FirstSubmitted | type) == "number" and (.about.NumVotes | type) == "number"
+        then {resultcount: 1, results: [.about | with_entries(select(.key | IN(
             "ID","Name","PackageBaseID","PackageBase","Version","Description","URL","NumVotes",
             "Popularity","OutOfDate","Maintainer","Submitter","CoMaintainers","FirstSubmitted",
             "LastModified","URLPath","Depends","MakeDepends","CheckDepends","OptDepends",
-            "Conflicts","Provides","Replaces","Groups","License","Keywords"))))
-        else error("AUR RPC did not return the selected package")
+            "Conflicts","Provides","Replaces","Groups","License","Keywords")))]}
+        else error("no metadata")
         end
-    '); then
+    ' "$plan"); then
         echo "${MSG[ERR_REVIEW_METADATA]}" >&2
         return 1
     fi
 
     REVIEW_HISTORY_TRUNCATED=false
-    if review_history_truncated "$build_dir" "$pkg" "$pretty_rpc"; then
+    if review_history_truncated "$plan"; then
         REVIEW_HISTORY_TRUNCATED=true
     fi
-    git_history=$(collect_aur_git_history "$build_dir")
-    recent_changes=$(collect_recent_changes "$build_dir")
+    git_history=$(collect_aur_git_history "$plan")
+    recent_changes=$(collect_recent_changes "$plan")
 
-    if ! trust_context=$(review_trust_context "$build_dir" "$pkg" "$pretty_rpc") ||
+    if ! trust_context=$(review_trust_context "$plan") ||
         ! review_srcinfo_check "$build_dir" > "${dossier_file}.checks"; then
         echo "${MSG[ERR_REVIEW_METADATA]}" >&2
         return 1
     fi
 
     if ! find -P "$build_dir" -xdev \
-        -path "$build_dir/.git" -prune -o \
         \( -type f -o -type l \) -print0 > "$manifest_file" ||
         ! LC_ALL=C sort -z "$manifest_file" -o "$manifest_file"; then
         echo "${MSG[ERR_REVIEW_FILES]}" >&2
@@ -1723,9 +1681,10 @@ aur_manual_confirm() {
                 # PKGBUILD 排在最前
                 files=()
                 for base in "$@"; do
-                    mapfile -t -O "${#files[@]}" files < <({ echo PKGBUILD; git -C "${AUR_BASE_DIR[$base]}" ls-files | grep -vx PKGBUILD; } | sed "s|^|$base/|")
+                    files+=("$base/PKGBUILD")
+                    mapfile -t -O "${#files[@]}" files < <(cd "$AUR_PLAN_DIR" && find "$base" -type f ! -path "$base/PKGBUILD" | sort)
                 done
-                (cd "$AUR_BUILD_ROOT" && LC_ALL="$ORIGINAL_LANG" ${PAGER:-less} -- "${files[@]}") || true
+                (cd "$AUR_PLAN_DIR" && LC_ALL="$ORIGINAL_LANG" ${PAGER:-less} -- "${files[@]}") || true
                 ;;
             *)
                 for base in "$@"; do AUR_DECISION[$base]=skip; done
@@ -1755,8 +1714,9 @@ review_job() {
     local base="$1" pkg file
     pkg=$(aur_base_label "$base")
     file=$(review_file "$base")
-    build_review_dossier "$pkg" "${AUR_BASE_DIR[$base]}" "$file.dossier" &&
-        run_aur_review "$pkg" "${AUR_BASE_DIR[$base]}" "$file.dossier" "$file.json" &&
+    jq --arg b "$base" 'first(.aur[] | select(.base == $b))' "$AUR_PLAN_FILE" > "$file.plan" &&
+        build_review_dossier "$pkg" "$AUR_PLAN_DIR/$base" "$file.dossier" "$file.plan" &&
+        run_aur_review "$pkg" "$AUR_PLAN_DIR/$base" "$file.dossier" "$file.json" &&
         score_review_result "$file.json" "$file.dossier"
 }
 
@@ -2048,7 +2008,12 @@ prepare_ai() {
 }
 
 vaur_notice() {
-    # 没有自己选过 AUR 地址的，第一次用到默认的 VAUR 时说明一次
+    # 设置的 AUR 地址不能用时说明一次；没有自己选过地址的，第一次用到默认的 VAUR 时说明一次
+    if [[ -n "$AUR_BAD_URL" ]]; then
+        # shellcheck disable=SC2059
+        note_once unused_aur_url "$AUR_BAD_URL" "$(printf "${MSG[AUR_UNUSED_URL]}" "$AUR_BAD_URL" "$AUR_URL")"
+        return 0
+    fi
     aur_is_vaur && [[ -z "${SHORIN_PAC_AUR_URL:-}" && -z "$(aur_configured_url)" && -n "$AI_LIB" ]] || return 0
     [[ "$(jq -r '.aur_notice_done' "${XDG_CONFIG_HOME:-$HOME/.config}/shorin-pac/config.json" 2>/dev/null)" != true ]] || return 0
     echo -e "\n${MSG[VAUR_NOTICE]}"
@@ -2056,12 +2021,31 @@ vaur_notice() {
     ( source "$AI_LIB"; ai_init && ai_config_update '.aur_notice_done = true' ) >/dev/null 2>&1 || true
 }
 
+note_once() {
+    # note_once 键 内容 文字：同样的内容只说明一次，说明过什么记在 config.json 里
+    [[ "$(jq -r --arg k "$1" '.[$k] // empty' "${XDG_CONFIG_HOME:-$HOME/.config}/shorin-pac/config.json" 2>/dev/null)" != "$2" ]] || return 0
+    echo
+    pac_note "$3"
+    # shellcheck source=/dev/null
+    ( [[ -z "$AI_LIB" ]] || { source "$AI_LIB"; ai_init && ai_config_update '.[$k] = $v' --arg k "$1" --arg v "$2"; } ) >/dev/null 2>&1 || true
+}
+
+makepkg_notice() {
+    # 设置了、但不起作用的 makepkg 设置
+    local v names=""
+    while IFS= read -r v; do names+="${names:+${MSG[SOURCE_SEP]}}$v"; done < <(aur_unused_settings)
+    if [[ -n "$names" ]]; then
+        # shellcheck disable=SC2059
+        note_once unused_makepkg_settings "$names" "$(printf "${MSG[AUR_UNUSED_SETTINGS]}" "$names")"
+    fi
+}
+
 install_aur_packages() {
-    # install_aur_packages TARGET...：解析依赖、逐个审查、按顺序构建安装
+    # install_aur_packages TARGET...：解析依赖、逐个审查、按顺序构建，然后一起安装
     AI_LOADED=false
     AI_OFF=false
-    aur_select_source
     vaur_notice
+    [[ "$CHECK_ONLY" == true ]] || makepkg_notice
     # 来自 VAUR 的不再用 AI 审查，要等解析完才知道有没有别的；用 --check 或 --ai 明确要求时全部审查
     VAUR_TRUST=false
     if aur_is_vaur && [[ "$CHECK_ONLY" != true && -z "$AI_SPEC$AI_MODEL_OVERRIDE" ]]; then VAUR_TRUST=true; fi
@@ -2074,6 +2058,7 @@ install_aur_packages() {
     fi
 
     aur_resolve "$@" || exit 1
+    (( ${#AUR_BASE_LIST[@]} )) || return 0   # 都已经是最新版本
     aur_print_plan
     aur_review_plan
 
@@ -2111,20 +2096,15 @@ run_upgrade() {
 
 pick_aur_upgrades() {
     # pick_aur_upgrades [包名...]：列出 AUR 上有新版本的包，问要升级哪些，写进 PICKED；给了包名就只看这几个
-    local answer="" line name old new state only="$*" vcs_note=""
+    local answer="" line name old new state only="$*"
     local -a outdated=() names=() missing=() unchecked=() rows=()
     PICKED=()
-    aur_select_source
+    AUR_REBUILD=false
     vaur_notice
-    # 装有开发版软件包时才需要说明它们的版本号规则
-    grep -qE -- '-(git|svn|hg|bzr|fossil)$' <<< "$(pacman -Qmq 2>/dev/null)" && vcs_note="${MSG[UPG_VCS_NOTE]}"
     echo
     echo -e "\033[35m${MSG[UPG_CHECKING]}\033[0m"
-    if ! line=$(aur_outdated); then
-        printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
-        exit 1
-    fi
-    [[ -n "$line" ]] && mapfile -t outdated <<< "$line"
+    aur_outdated || exit 1
+    outdated=("${AUR_OUTDATED[@]}")
     if [[ -n "$only" ]]; then
         local -a kept=()
         for line in "${outdated[@]}"; do
@@ -2150,7 +2130,6 @@ pick_aur_upgrades() {
     (( ${#unchecked[@]} == 0 )) || echo -e "${MSG[UPG_UNCHECKED]}${unchecked[*]}" >&2
     if (( ${#outdated[@]} == 0 )); then
         echo -e "\033[32m${MSG[UPG_NONE]}\033[0m"
-        [[ -z "$vcs_note" ]] || echo -e "\033[90m${vcs_note}\033[0m"
         return 0
     fi
 
@@ -2165,7 +2144,6 @@ pick_aur_upgrades() {
         rows+=("$name $old -> $new${state:+  $state}")
     done
     echo
-    [[ -z "$vcs_note" ]] || echo -e "\033[90m${vcs_note}\033[0m\n"
     printf '%s' "${MSG[UPG_ASK]}"
     pac_read answer || answer="n"
     case "${answer:-Y}" in
@@ -2184,8 +2162,8 @@ pick_aur_upgrades() {
 
 cli_sync() {
     # pac -S[y][u] [目标...]：官方源里有的交给 pacman，其余的走 AUR 那一套
-    local t name line
-    local -a repo_pkgs=() aur=() cmd=()
+    local t line
+    local -a repo_pkgs=() aur=() cmd=() PICKED=()
     local refresh="${OP_FLAGS//[!y]/}" up="${OP_FLAGS//[!u]/}" rest="${OP_FLAGS//[yu]/}"
     if [[ -z "$refresh$up" && ${#QUERY_ARGS[@]} -eq 0 ]]; then
         aur_pacman "-S$rest" "${OP_OPTS[@]}"
@@ -2218,26 +2196,6 @@ cli_sync() {
         fi
     fi
 
-    if [[ "$NEEDED" == true && ${#aur[@]} -gt 0 ]]; then
-        # --needed：AUR 上的版本不比本机新就不用重新构建
-        local info ver have
-        local -a kept=()
-        aur_select_source
-        if ! info=$(aur_rpc_info "${aur[@]}"); then
-            printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
-            return 1
-        fi
-        for name in "${aur[@]}"; do
-            ver=$(jq -r --arg n "$name" 'first(.[] | select(.Name == $n) | .Version) // empty' <<< "$info")
-            have=$(pacman -Q -- "$name" 2>/dev/null | cut -d' ' -f2) || have=""
-            if [[ -n "$ver" && -n "$have" ]] && (( $(vercmp "$ver" "$have") <= 0 )); then
-                printf "${MSG[AUR_UP_TO_DATE]}\n" "$name"
-            else
-                kept+=("$name")
-            fi
-        done
-        aur=("${kept[@]}")
-    fi
     if [[ -n "$up" && "$ONLY" != repo ]]; then
         pick_aur_upgrades
         for line in "${PICKED[@]}"; do
@@ -2245,6 +2203,8 @@ cli_sync() {
         done
     fi
     (( ${#aur[@]} )) || return 0
+    # 和 pacman 一样，点名的包已经是最新版本时也重新安装，--needed 才跳过
+    if [[ "$NEEDED" == true ]] || (( ${#aur[@]} == ${#PICKED[@]} )); then AUR_REBUILD=false; else AUR_REBUILD=true; fi
     install_aur_packages "${aur[@]}"
 }
 
@@ -2298,13 +2258,10 @@ cli_query_upgrades() {
     fi
     # -n 只看官方源的包
     [[ "$ONLY" != repo && "$OP_FLAGS" != *n* ]] || return "$found"
-    aur_select_source
-    if ! line=$(aur_outdated); then
-        printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
-        return 1
-    fi
+    aur_outdated || return 1
     if [[ -t 1 ]]; then bold=$'\033[1m' green=$'\033[1;32m' off=$'\033[0m'; fi
-    while read -r name old new state; do
+    for line in "${AUR_OUTDATED[@]}"; do
+        read -r name old new state <<< "$line"
         [[ ${#QUERY_ARGS[@]} -eq 0 || " ${QUERY_ARGS[*]} " == *" $name "* ]] || continue
         [[ "$state" != unchecked ]] || failed+=" $name"
         [[ "$state" == ok || "$state" == unreviewed ]] || continue
@@ -2314,7 +2271,7 @@ cli_query_upgrades() {
         else
             echo "$bold$name $green$old$off -> $green$new$off"
         fi
-    done <<< "$line"
+    done
     [[ -z "$failed" ]] || echo -e "${MSG[UPG_UNCHECKED]}${failed# }" >&2
     return "$found"
 }

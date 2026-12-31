@@ -165,8 +165,8 @@ pub fn why(f: Fail) -> Why {
 }
 /// These would have to go, and others that stay need them.
 pub fn never(gone: &[String], hurt: &[String]) -> Why { Why::Never(trf!("Conflicts with {}, which is needed by {}", "与 {} 冲突，而 {} 需要它", some(gone), some(hurt))) }
-/// What's installed once that one is built the way the installer does.
-pub fn as_built(r: &Recipe, b: aur::Built) -> Built { Built { base: r.base.clone(), file: b.file, size: b.size, sum: b.sum, local: simaur::Local { version: b.version, ..r.info.as_local(&b.name) }, odd: vec![] } }
+/// What's installed once that one is built the way the installer does. Its processor and date only matter for what's kept in a folder.
+pub fn as_built(r: &Recipe, b: aur::Built) -> Built { Built { base: r.base.clone(), file: b.file, size: b.size, sum: b.sum, local: simaur::Local { version: b.version, ..r.info.as_local(&b.name) }, arch: String::new(), date: 0, odd: vec![] } }
 
 #[cfg(test)]
 pub mod tests {

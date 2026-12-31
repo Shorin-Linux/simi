@@ -47,10 +47,17 @@ jobs:
   pac:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
-    container: archlinux:base-devel
+    container:
+      image: archlinux:base-devel
+      # simaur 在沙盒中构建软件包，需要在容器中创建命名空间。
+      options: --privileged
+    env:
+      CARGO_TERM_COLOR: always
     steps:
       - name: 安装依赖
-        run: pacman -Syu --noconfirm --needed git jq fzf less python shellcheck procps-ng
+        run: |
+          sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          pacman -Syu --noconfirm --needed git jq fzf less python shellcheck procps-ng rust bubblewrap
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -58,6 +65,9 @@ jobs:
         run: |
           useradd -m tester
           runuser -u tester -- pac/tests/run.sh
+      # 和软件包中的 simaur 是同一个版本，由 Cargo.lock 指定。
+      - name: 构建 simaur
+        run: cargo build --locked -p simaur --bin simaur
       # 只能在一次性的容器中运行，会真实地安装和卸载软件包。
       - name: 构建、安装、升级和卸载
-        run: pac/tests/real_install.sh
+        run: SHORIN_PAC_SIMAUR=$PWD/target/debug/simaur pac/tests/real_install.sh

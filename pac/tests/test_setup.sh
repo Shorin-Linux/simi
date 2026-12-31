@@ -6,7 +6,6 @@ use_stubs
 PAC="$REPO_DIR/bin/pac"
 CONFIG="$XDG_CONFIG_HOME/shorin-pac/config.json"
 run() { python3 "$TESTS_DIR/pty_run.py" -t 40 "$@" 2>&1 | plain; return "${PIPESTATUS[0]}"; }
-built() { grep -oE 'in sptest-[a-z0-9]+' "$STUB_LOG" | cut -d' ' -f2 | sort | xargs; }
 reset() { : > "$STUB_LOG"; }
 
 # --- 换源、清缓存：yay 的命令能直接照搬 ---

@@ -1293,7 +1293,7 @@ config_msg() {
             AUR_CUSTOM) printf '%s' "自定义地址……" ;;
             AUR_CUSTOM_TAG) printf '%s' "自定义" ;;
             AUR_ASK_URL) printf '%s' "AUR 地址：" ;;
-            AUR_BAD_URL) printf '%s' "错误：AUR 地址必须以 http:// 或 https:// 开头。" ;;
+            AUR_BAD_URL) printf '%s' "错误：AUR 地址必须以 https:// 开头。" ;;
             AUR_CHECKING) printf '%s' "正在检查" ;;
             AUR_CHECK_FAIL) printf '%s' "错误：无法使用此地址，配置未更改。" ;;
             AUR_SAVED) printf '%s' "AUR 地址已更改为：" ;;
@@ -1338,7 +1338,7 @@ config_msg() {
             AUR_CUSTOM) printf '%s' "Custom address..." ;;
             AUR_CUSTOM_TAG) printf '%s' "custom" ;;
             AUR_ASK_URL) printf '%s' "AUR address: " ;;
-            AUR_BAD_URL) printf '%s' "Error: the AUR address must start with http:// or https://." ;;
+            AUR_BAD_URL) printf '%s' "Error: the AUR address must start with https://." ;;
             AUR_CHECKING) printf '%s' "Checking" ;;
             AUR_CHECK_FAIL) printf '%s' "Error: this address cannot be used. The settings were not changed." ;;
             AUR_SAVED) printf '%s' "AUR address changed to: " ;;
@@ -1421,7 +1421,7 @@ config_toggle() {
 
 # ------------------------------------------------------------------------------
 # AUR 地址：存在 config.json 的 aur_url 里，没有就是 VAUR。lib/aur.sh 读它；
-# 环境变量 SHORIN_PAC_AUR_URL 优先。包列表、RPC、git 克隆都从这一个地址派生。
+# 环境变量 SHORIN_PAC_AUR_URL 优先。只接受 https。包列表、RPC、git 仓库都从这一个地址派生。
 # ------------------------------------------------------------------------------
 
 CONFIG_AUR_OFFICIAL="https://aur.archlinux.org"
@@ -1434,7 +1434,7 @@ config_aur_saved() {
 
 config_aur_current() {
     local url="${SHORIN_PAC_AUR_URL:-$(config_aur_saved)}"
-    url="${url:-$CONFIG_AUR_VAUR}"
+    [[ "$url" == https://* ]] || url="$CONFIG_AUR_VAUR"
     printf '%s' "${url%/}"
 }
 
@@ -1455,7 +1455,7 @@ config_aur_set() {
         vaur|default) url="$CONFIG_AUR_VAUR" ;;
     esac
     url="${url%/}"
-    if [[ ! "$url" =~ ^https?://[^[:space:]/]+(/[^[:space:]]*)?$ ]]; then
+    if [[ ! "$url" =~ ^https://[^[:space:]/]+(/[^[:space:]]*)?$ ]]; then
         echo "$(config_msg AUR_BAD_URL)" >&2
         return 1
     fi

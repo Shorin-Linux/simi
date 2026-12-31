@@ -3,14 +3,12 @@
 source "$(dirname "$0")/lib.sh"
 start_server
 use_stubs
-fake_sources
 unset SHORIN_PAC_AUR_URL
 PAC="$REPO_DIR/bin/pac"
 CONFIG="$XDG_CONFIG_HOME/shorin-pac/config.json"
 CACHE="$XDG_CACHE_HOME/shorin-pac"
 AI_LOG="$WORK/server/ai.log"; touch "$AI_LOG"
 run() { python3 "$TESTS_DIR/pty_run.py" -t 40 "$@" 2>&1 | plain; return "${PIPESTATUS[0]}"; }
-built() { grep -oE 'in sptest-[a-z0-9]+' "$STUB_LOG" | cut -d' ' -f2 | sort | xargs; }
 asked() { wc -l < "$AI_LOG"; }
 reset() { : > "$STUB_LOG"; before=$(asked); }
 
@@ -76,7 +74,8 @@ is "存下来的列表不完整时重新生成" "$(listed)" "$all"
 until_true idle; "$PAC" --aururl https://aur.archlinux.org > /dev/null 2>&1 < /dev/null; rm -f "$CACHE/aur_unsafe.txt"
 is "不换成别的地址的列表" "$(FAKE_STATUS_DOWN=1 listed_live)" ""
 # 有 remote、实时查询失败，但有缓存
-cat > "$WORK/sources/flatpak" <<'SH'
+mkdir "$WORK/bin"; PATH="$WORK/bin:$PATH"
+cat > "$WORK/bin/flatpak" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
     remotes*) echo flathub ;;
@@ -84,11 +83,11 @@ case "$*" in
     *remote-ls*) exit 1 ;;
 esac
 SH
-chmod +x "$WORK/sources/flatpak"
+chmod +x "$WORK/bin/flatpak"
 old_list
 is "Flatpak 刷新失败时，Ctrl+R 仍然换成新的 AUR 列表" "$(listed_live ctrl-r)" "换成新的列表：reload-sync sptest-clean"
 has "并保留缓存里的 Flatpak" "$(plain < "$CACHE/list.all.txt")" "org.example.App"
-rm -f "$WORK/sources/flatpak"
+rm -f "$WORK/bin/flatpak"
 unset FAKE_CURL_LOG
 
 # --- 预览 ---
@@ -101,7 +100,7 @@ reset; out=$(run -a '是否构建并安装' y -- "$PAC" -S sptest-clean)
 has "第一次说明默认使用 VAUR" "$out" "pac config aur official"
 has "VAUR：说明已经过审查" "$out" "已经过 AI 审查"
 is "VAUR：不请求 AI，确认后安装" "$(asked):$(built)" "$before:sptest-clean"
-has "VAUR 有的从 VAUR 下载" "$out" "git clone https://vaur.butterfly.so/sptest-clean.git"
+has "VAUR 有的从 VAUR 下载" "$out" "   https://vaur.butterfly.so/sptest-clean.git"
 reset; out=$(run -a '个 AUR 软件包？' y -- "$PAC" -S sptest-clean sptest-binary)
 is "多个软件包只确认一次" "$(grep -c '是否构建并安装' <<< "$out"):$(asked):$(built)" "1:$before:sptest-binary sptest-clean"
 hasnt "只说明一次" "$out" "pac config aur official"

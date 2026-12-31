@@ -3,14 +3,12 @@
 source "$(dirname "$0")/lib.sh"
 start_server
 use_stubs
-fake_sources
 unset SHORIN_PAC_AUR_URL
 PAC="$REPO_DIR/bin/pac"
 CONFIG="$XDG_CONFIG_HOME/shorin-pac/config.json"
 CACHE="$XDG_CACHE_HOME/shorin-pac"
 AI_LOG="$WORK/server/ai.log"; touch "$AI_LOG"
 run() { python3 "$TESTS_DIR/pty_run.py" -t 40 "$@" 2>&1 | plain; return "${PIPESTATUS[0]}"; }
-built() { grep -oE 'in sptest-[a-z0-9]+' "$STUB_LOG" | cut -d' ' -f2 | sort | xargs; }
 asked() { wc -l < "$AI_LOG"; }
 reset() { : > "$STUB_LOG"; before=$(asked); }
 
@@ -33,7 +31,7 @@ is "不安全：默认不安装，也不审查" "$(asked):$(built)" "$before:"
 reset; out=$(run -a '是否仍要安装' y -- "$PAC" -S sptest-evil)
 is "不安全：同意之后直接安装，不再审查" "$(asked):$(built)" "$before:sptest-evil"
 hasnt "不安全：同意之后不再询问审查" "$out" "是否审查？"
-has "从官方 AUR 下载" "$out" "git clone https://aur.archlinux.org/sptest-evil.git"
+has "从官方 AUR 下载" "$out" "   https://aur.archlinux.org/sptest-evil.git"
 reset; out=$(run -a '是否仍要安装' y -a '是否审查？' y -a '是否仍要安装' n -- "$PAC" -S --ai mock sptest-evil)
 is "不安全：使用 --ai 时仍然审查" "$(( $(asked) > before )):$(built)" "1:"
 reset; out=$(run -a '是否仍要安装 sptest-riskylib' y -a '是否审查？' y -a '是否安装' y -a '是否构建并安装' y -- "$PAC" -S sptest-riskyapp)
@@ -61,15 +59,15 @@ hasnt "--ignore 的不警告" "$("$PAC" -Sua --noconfirm --ignore sptest-evil 2>
 
 # --- VAUR 的版本不够新 ---
 reset; out=$(run -a '是否审查？' y -a '是否安装' y -a '是否构建并安装' y -- "$PAC" -S sptest-needsnew)
-has "VAUR 的依赖版本不够新时用官方 AUR 的" "$out" "git clone https://aur.archlinux.org/sptest-oldlib.git"
+has "VAUR 的依赖版本不够新时用官方 AUR 的" "$out" "   https://aur.archlinux.org/sptest-oldlib.git"
 is "只审查官方 AUR 的依赖，并先构建它" "$(( $(asked) - before )):$(built)" "1:sptest-oldlib"
 has "其余的仍然来自 VAUR" "$out" "以下软件包来自 VAUR，已经过 AI 审查：sptest-needsnew"
 
 # --- 官方 AUR 连不上，或者问不到 VAUR 的判定 ---
 export FAKE_OFFICIAL_DOWN=1
 out=$("$PAC" -Sua --noconfirm 2>&1 < /dev/null | plain)
-has "官方 AUR 连不上时列出没有检查的" "$out" "警告：无法连接官方 AUR，未检查更新：sptest-new sptest-evil sptest-gone"
-has "-Qua 也列出没有检查的" "$("$PAC" -Qua 2>&1)" "未检查更新：sptest-new"
+has "官方 AUR 连不上时列出没有检查的" "$out" "警告：未能检查更新的软件包：sptest-new sptest-evil sptest-gone"
+has "-Qua 也列出没有检查的" "$("$PAC" -Qua 2>&1)" "未能检查更新的软件包：sptest-new"
 has "-Si 说明官方 AUR 连不上" "$("$PAC" -Si sptest-new 2>&1)" "无法连接官方 AUR"
 has "预览说明官方 AUR 连不上" "$("$PAC" --aur-info sptest-new "$WORK" 2>&1)" "无法连接官方 AUR"
 unset FAKE_OFFICIAL_DOWN
@@ -93,5 +91,5 @@ has "连不上时，-Ss 仍然标出不安全" "$("$PAC" -Ss --aur sptest-evil 2
 reset; out=$(run -a '是否审查？' y -a '是否安装' y -- "$PAC" -S sptest-clean)
 has "连不上时说明" "$out" "警告：无法连接 VAUR，本次使用官方 AUR。"
 is "连不上时恢复 AI 审查" "$(( $(asked) > before )):$(built)" "1:sptest-clean"
-has "连不上时从官方 AUR 下载" "$out" "git clone https://aur.archlinux.org/sptest-clean.git"
+has "连不上时从官方 AUR 下载" "$out" "   https://aur.archlinux.org/sptest-clean.git"
 is "设置没有改变" "$(jq -r '.aur_url // "默认"' "$CONFIG")" "默认"

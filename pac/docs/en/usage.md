@@ -17,7 +17,7 @@ Type to search. Press `Tab` to select several packages, `Enter` to install, `Ctr
 
 The list is saved and shown right away the next time you open it. If packages have changed or the AUR data is more than an hour old, `pac` also updates the list in the background and switches to the new list when it is ready. Your search and the packages you have selected are kept.
 
-Run `pac` as a regular user, because makepkg does not allow building packages as root. `pac` calls `sudo` when it needs administrator rights.
+Run `pac` as a regular user, because AUR packages cannot be built as root. `pac` calls `sudo` when it needs administrator rights.
 
 To review AUR packages without installing them, run:
 
@@ -35,9 +35,11 @@ pac -Syu
 
 `pac` first upgrades the packages from the repos, then lists the AUR packages that can be upgraded and asks `Upgrade all?`. Enter `s` to select which packages to upgrade.
 
-> `pac` only compares the version numbers on the AUR, so development packages such as `-git` are listed only when their AUR version changes. Packages in `IgnorePkg` in `pacman.conf` are skipped.
+For development packages such as `-git`, `pac` checks the latest upstream commit. If there are new commits, the version is shown as `latest-commit`, because it is only known after the build.
 
-Some packages are not in the AUR, such as packages you built yourself. `pac` cannot check them for upgrades, so it shows a warning with their names. Add them to `IgnorePkg` to hide the warning.
+> Packages in `IgnorePkg` in `pacman.conf` are skipped.
+
+Some packages are not in the AUR, such as packages you built yourself. `pac` cannot check them for upgrades, so it shows a warning with their names. Add them to `IgnorePkg` to hide the warning. If only some packages cannot be checked, for example because the official AUR cannot be reached, `pac` lists them and upgrades the others as usual.
 
 ## Using pacman options
 
@@ -50,7 +52,7 @@ Some packages are not in the AUR, such as packages you built yourself. `pac` can
 | `pac -Ss <keywords>` | Search the repos and the AUR. |
 | `pac -Si <package>` | Show package information. |
 | `pac -Qu` | List packages that can be upgraded. `-Qua` lists AUR packages only. |
-| `pac -Sc` | Clean the pacman cache and the AUR build directory. `-Scc` also removes downloaded AUR sources and the saved list. |
+| `pac -Sc` | Clean the pacman cache and AUR packages whose installation was not completed. `-Scc` also removes downloaded AUR sources, the build cache and the saved list. |
 | `pac -R`, `-Q`, `-U`, `-F`, `-D`, `-T` | Handled by pacman. |
 
 You can also add these options:
@@ -105,6 +107,8 @@ pac -Scc --aur --save \
 
 Without `--save`, `--aururl` applies to this run only.
 
+> The address must start with `https://`. If another address is set, `pac` says so once and uses VAUR.
+
 ## How AUR packages are installed
 
 After you select AUR packages, `pac` goes through these steps:
@@ -121,13 +125,27 @@ After you select AUR packages, `pac` goes through these steps:
 
 3. Build and install
 
-    Install the dependencies from the repos, then build and install the AUR packages in dependency order. If a PGP key needed to verify the sources is missing, `pac` asks whether to import it.
+    Install the dependencies from the repos, build the AUR packages in a sandbox in dependency order, then install all of them at once. AUR dependencies that are only needed for building are not installed on the system. PGP keys needed to verify the sources are downloaded automatically and are not imported into your keyring.
+
+    The files that are built are the ones that were reviewed; if a file has changed, `pac` does not build it. To save time, the packages' own tests are not run.
 
 4. Clean up build dependencies
 
     List the build dependencies that are no longer needed and ask whether to remove them.
 
-If a package cannot be downloaded, fails to build, or you choose not to install it, `pac` skips it and the packages that need it, and continues with the others.
+If a package cannot be downloaded, fails to build, or you choose not to install it, `pac` skips it and the packages that need it, and continues with the others. Packages that were built but not installed are kept for a day and used when you run the same command again.
+
+### Sandbox
+
+A build script can only change its own build directory. It cannot read your home directory or reach services on this computer and in the local network. Builds do not use the network by default; if a package has to download dependencies during the build, access to the internet is allowed automatically.
+
+If the system does not support the sandbox, `pac` says so and builds outside of it.
+
+### makepkg settings
+
+`pac` uses these settings from `/etc/makepkg.conf` and your own `makepkg.conf`: `MAKEFLAGS`, `NINJAFLAGS`, `CFLAGS`, `CXXFLAGS`, `CPPFLAGS`, `LDFLAGS`, `LTOFLAGS`, `RUSTFLAGS`, `PACKAGER` and `OPTIONS`.
+
+Other settings have no effect, for example `PKGDEST`, `SRCDEST`, `BUILDDIR`, `ccache` and `COMPRESSZST`. If any of them are set, `pac` says so once.
 
 ## Removing packages and leftover files
 
@@ -160,8 +178,9 @@ These options are available:
 | Path | Contents |
 |---|---|
 | `~/.config/shorin-pac/config.json` | The configuration file. It contains API keys and only you can read it. |
-| `~/.cache/shorin-pac/build/` | Build directories for AUR packages, downloaded again for every install. |
-| `~/.cache/shorin-pac/sources/` | Downloaded sources. If `SRCDEST` is set in `makepkg.conf`, that directory is used instead. |
+| `~/.cache/shorin-pac/build/` | AUR packages that have been built. They are deleted after they are installed. |
+| `~/.cache/shorin-pac/sources/` | Downloaded sources. |
+| `~/.cache/shorin-pac/simaur/` | The build cache. It is downloaded again if you delete it. |
 | `list.*` and `aur_*` in `~/.cache/shorin-pac/` | The saved package list and AUR data. They are fetched again if you delete them. |
 
 ## Using it with shorin-contrib

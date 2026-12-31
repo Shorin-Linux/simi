@@ -4,7 +4,6 @@ source "$(dirname "$0")/lib.sh"
 start_server
 use_stubs
 run() { python3 "$TESTS_DIR/pty_run.py" -t 40 "$@" 2>&1 | plain; return "${PIPESTATUS[0]}"; }
-built() { grep -oE 'in sptest-[a-z0-9]+' "$STUB_LOG" | cut -d' ' -f2 | tr '\n' ' '; }
 
 out=$("$REPO_DIR/bin/pac" -x 2>&1); is "不认识的选项报错" "$?" 1
 out=$("$REPO_DIR/bin/pacr" -Rns foo 2>&1); is "pacr -Rns 报错" "$?" 1

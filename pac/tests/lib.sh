@@ -19,7 +19,7 @@ trap finish EXIT
 
 export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/home/.config" XDG_CACHE_HOME="$WORK/home/.cache" XDG_DATA_HOME="$WORK/home/.local/share"
 export TMPDIR="$WORK/tmp" LC_ALL=zh_CN.UTF-8 LANG=zh_CN.UTF-8
-unset SHORIN_PAC_AI SHORIN_PAC_AUR_URL SRCDEST PKGDEST
+unset SHORIN_PAC_AI SHORIN_PAC_AUR_URL SRCDEST PKGDEST BUILDDIR PACKAGER MAKEFLAGS MAKEPKG_CONF
 mkdir -p "$XDG_CONFIG_HOME/shorin-pac" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$TMPDIR"
 
 start_server() {
@@ -32,34 +32,21 @@ start_server() {
         sleep 0.1
     done
     [[ -s "$WORK/server/port" ]] || { echo "假服务器没有启动"; cat "$WORK/server.err"; exit 1; }
+    # 地址都是 https 的，由假 curl 和 git 的设置转到假服务器
     SERVER_URL="http://127.0.0.1:$(cat "$WORK/server/port")"
-    export SHORIN_PAC_AUR_URL="$SERVER_URL"
+    export SERVER_URL SHORIN_PAC_AUR_URL="https://mirror.example.org" GIT_CONFIG_COUNT=3
+    export GIT_CONFIG_KEY_0="url.$SERVER_URL/vaur/.insteadOf" GIT_CONFIG_VALUE_0=https://vaur.butterfly.so/
+    export GIT_CONFIG_KEY_1="url.$SERVER_URL/.insteadOf" GIT_CONFIG_VALUE_1=https://aur.archlinux.org/
+    export GIT_CONFIG_KEY_2="url.$SERVER_URL/.insteadOf" GIT_CONFIG_VALUE_2=https://mirror.example.org/
     jq -n --arg url "$SERVER_URL/ai" --arg key "$TEST_KEY" '{version: 1, selected: {provider: "mock", model: "m"},
         ai_enabled: true, allow_tools: false, import_miyu: false,
         providers: [{id: "mock", display_name: "Mock", protocol: "openai-chat", base_url: $url, api_key: $key, models: ["m"]}]}' \
         > "$XDG_CONFIG_HOME/shorin-pac/config.json"
 }
 
-use_stubs() { export PATH="$TESTS_DIR/stubs:$PATH" STUB_LOG="$WORK/stub.log"; : > "$STUB_LOG"; }
-
-fake_sources() {
-    # 把 VAUR 和官方 AUR 的地址转到假服务器；FAKE_VAUR_DOWN=1 时 VAUR 连不上，
-    # FAKE_OFFICIAL_DOWN=1 时官方 AUR 连不上，FAKE_STATUS_DOWN=1 时问不到 VAUR 的判定
-    mkdir -p "$WORK/sources"
-    cat > "$WORK/sources/curl" <<'FAKE'
-#!/usr/bin/env bash
-[[ -z "${FAKE_CURL_LOG:-}" ]] || printf '%s\n' "$*" >> "$FAKE_CURL_LOG"
-if [[ -n "${FAKE_VAUR_DOWN:-}" && "$*" == *vaur.butterfly.so* ]]; then exit 7; fi
-if [[ -n "${FAKE_OFFICIAL_DOWN:-}" && "$*" == *aur.archlinux.org* ]]; then exit 7; fi
-if [[ -n "${FAKE_STATUS_DOWN:-}" && "$*" == */api/packages* ]]; then exit 22; fi
-args=("${@//https:\/\/vaur.butterfly.so/$SERVER_URL/vaur}")
-exec /usr/bin/curl "${args[@]//https:\/\/aur.archlinux.org/$SERVER_URL}"
-FAKE
-    chmod +x "$WORK/sources/curl"
-    export SERVER_URL PATH="$WORK/sources:$PATH" GIT_CONFIG_COUNT=2
-    export GIT_CONFIG_KEY_0="url.$SERVER_URL/vaur/.insteadOf" GIT_CONFIG_VALUE_0=https://vaur.butterfly.so/
-    export GIT_CONFIG_KEY_1="url.$SERVER_URL/.insteadOf" GIT_CONFIG_VALUE_1=https://aur.archlinux.org/
-}
+# sudo、fzf、flatpak、curl 和 simaur 是假的，见 stubs/ 里各自的说明
+use_stubs() { export PATH="$TESTS_DIR/stubs:$PATH" STUB_LOG="$WORK/stub.log" SHORIN_PAC_SIMAUR="$TESTS_DIR/stubs/simaur"; : > "$STUB_LOG"; }
+built() { sed -n 's/^simaur build in //p' "$STUB_LOG" | sort | xargs; }   # 构建过哪些 pkgbase
 
 select_aur() {
     # select_aur 包名...：假 fzf 返回这些 AUR 包

@@ -1,33 +1,31 @@
 # shellcheck shell=bash
-# lib/aur.sh — pac 自带的 AUR 安装：解析依赖、克隆、构建、安装，不依赖 paru / yay。
+# lib/aur.sh — pac 的 AUR 部分：搜索、列表、预览，以及安装和升级，不依赖 paru / yay。
 #
-# 由 bin/pac source，用到 pac 里的 MSG、CACHE_DIR、ORIGINAL_LANG。
-# 依赖解析只读 .SRCINFO（静态文本），审查通过之前绝不 source PKGBUILD；
-# 第一次执行 PKGBUILD 里的代码是用户点头之后的 makepkg。
-#
-# 解析一个依赖串的顺序：
-#   本机已满足（pacman -T）→ 已经规划要装的 AUR 包能满足 → 官方源能满足（pacman -Sddp）
-#   → AUR 里同名的包 → AUR 里 provides 它的包（多个时让用户选）。
-# 规划以 pkgbase 为单位（一个 pkgbase 克隆、审查、构建一次），按依赖拓扑序构建，
-# 每构建完一个就装上，后面的包构建时就能找到它。
+# 由 bin/pac source，用到 pac 里的 MSG、CACHE_DIR、TMP_DIR、ORIGINAL_LANG。
+# 解析依赖、下载构建文件、在沙盒中构建、检查更新都由 simaur 完成，问不问、装不装由 pac 决定：
+#   simaur fetch   把安装计划和构建文件存进一个目录，审查的就是这个目录里的文件
+#   simaur build   从这个目录构建，文件有改动就不构建；它不安装任何东西
+#   sudo pacman    先装软件库里的依赖，最后一次装上构建出的软件包，只有这里需要 root
+# 计划以 pkgbase 为单位，一个 pkgbase 审查、构建一次。
 
-# AUR 地址：环境变量 SHORIN_PAC_AUR_URL > pac config aur 里存的 aur_url > VAUR。
-# 包列表（packages.gz）、RPC（/rpc/v5）、git 克隆（/<pkgbase>.git）都从这一个地址派生，
+# AUR 地址：环境变量 SHORIN_PAC_AUR_URL > pac config aur 里存的 aur_url > VAUR。只接受 https。
+# 包列表（packages.gz）、RPC（/rpc/v5）、git 仓库（/<pkgbase>.git）都从这一个地址派生，
 # 所以只接受实现了 aurweb 这三样接口的镜像。
 #
 # VAUR 只收录审查过的包，所以用它时每个包各有来源（JSON 里的 Source、AUR_BASE_SOURCE）：
-#   vaur  VAUR 有的，从 VAUR 下载，不再用 AI 审查；
-#   aur   VAUR 没有、官方 AUR 有的，从官方 AUR 下载。先问 VAUR 原因：判为不安全的要用户明确同意，同意后不再审查；
-#         其余是还没审查完的，照常用 AI 审查。
-# VAUR 连不上时，这一次全部用官方 AUR；上次取到的不安全名单仍然有效。
+#   vaur  VAUR 审查过的，从 VAUR 下载，不再用 AI 审查；
+#   aur   其余的，从官方 AUR 下载。VAUR 判为不安全的要用户明确同意，同意后不再审查；还没审查完的照常用 AI 审查。
+# VAUR 连不上时用官方 AUR，上次取到的不安全名单仍然有效。
 AUR_OFFICIAL_URL="https://aur.archlinux.org"
 AUR_VAUR_URL="https://vaur.butterfly.so"
 aur_configured_url() {
     jq -r '.aur_url // empty' "${XDG_CONFIG_HOME:-$HOME/.config}/shorin-pac/config.json" 2>/dev/null || true
 }
 AUR_URL="${SHORIN_PAC_AUR_URL:-$(aur_configured_url)}"
-AUR_URL="${AUR_URL:-$AUR_VAUR_URL}"
 AUR_URL="${AUR_URL%/}"
+AUR_BAD_URL=""   # 设置了、但不能用的地址，见 bin/pac 的 vaur_notice
+if [[ -n "$AUR_URL" && "$AUR_URL" != https://* ]]; then AUR_BAD_URL="$AUR_URL" AUR_URL=""; fi
+AUR_URL="${AUR_URL:-$AUR_VAUR_URL}"
 
 aur_is_vaur() { [[ "$AUR_URL" == "$AUR_VAUR_URL" ]]; }   # 只认这一个地址，必须是 https
 
@@ -44,32 +42,33 @@ aur_select_source() {
     AUR_FALLBACK=true
     printf '\n%b\n' "${MSG[AUR_FALLBACK]}" >&2
 }
-AUR_ARCH="$(uname -m)"
-AUR_BUILD_ROOT="${CACHE_DIR}/build"
-AUR_SRC_ROOT="${CACHE_DIR}/sources"
+# 只用和 pac 一起安装的 simaur，它的版本由打包时定下
+AUR_SIMAUR="${SHORIN_PAC_SIMAUR:-/usr/lib/simi/simaur}"
+AUR_BUILD_ROOT="${CACHE_DIR}/build"     # 构建出的软件包，装上以后就删掉
+AUR_SRC_ROOT="${CACHE_DIR}/sources"     # 下载的源码，每个 pkgbase 一个目录
 
-declare -A AUR_PKG_BASE=()       # 规划要装的 AUR 包名 → pkgbase
-declare -A AUR_PKG_PROVIDES=()   # 包名 → .SRCINFO 里的 provides（换行分隔）
+declare -A AUR_PKG_BASE=()       # 计划里的 AUR 包名 → pkgbase
 declare -A AUR_IS_TARGET=()      # 用户点名要装的包名 → 1
-declare -A AUR_BASE_DIR=()       # pkgbase → 克隆目录
-declare -A AUR_BASE_NAMES=()     # pkgbase → 要装的包名（空格分隔）
+declare -A AUR_BASE_NAMES=()     # pkgbase → 要用到的包名（空格分隔）
 declare -A AUR_BASE_EDGES=()     # pkgbase → 它依赖的其他 pkgbase（空格分隔）
 declare -A AUR_BASE_REQBY=()     # pkgbase → 最先需要它的包名；目标包为空
-declare -A AUR_BASE_VERSION=()   # pkgbase → epoch:pkgver-pkgrel
-declare -A AUR_BASE_REPO_DEPS=() # pkgbase → 要从官方源装的依赖串（换行分隔）
+declare -A AUR_BASE_VERSION=()   # pkgbase → 版本
+declare -A AUR_BASE_REPO_DEPS=() # pkgbase → 要从软件库装的依赖串（换行分隔）
 declare -A AUR_DECISION=()       # pkgbase → reviewed | unreviewed | skip
-AUR_BASE_LIST=()                 # pkgbase，按规划先后
+AUR_BASE_LIST=()                 # pkgbase，你选的在前
 AUR_BASE_ORDER=()                # 构建顺序：被依赖的在前
-AUR_QUEUE=()
-declare -A AUR_BAD=()            # 装不了的 pkgbase → 1（依赖找不到、下载失败、循环依赖）
-AUR_UNRESOLVED=()                # 因此跳过的目标包名
+AUR_UNRESOLVED=()                # 装不了而跳过的目标包名
+AUR_PLAN_DIR=""                  # 安装计划和构建文件所在的目录，每个 pkgbase 一个子目录
+AUR_PLAN_FILE=""                 # simaur 输出的计划，比目录里的 plan.json 多了修改历史
+AUR_REBUILD=true                 # 已经是最新版本的也重新构建
+AUR_OUTDATED=()                  # 见 aur_outdated
 # 下面几项只在使用 VAUR 时有内容
-declare -A AUR_NAME_SOURCE=()    # 包名 → vaur | aur
 declare -A AUR_BASE_SOURCE=()    # pkgbase → vaur | aur
 declare -A AUR_BASE_DANGER=()    # VAUR 判为不安全的 pkgbase → 危险等级（1–10）
-declare -A AUR_BASE_FINDINGS=()  # 同上 → 原因（换行分隔）
+declare -A AUR_BASE_FINDINGS=()  # 同上 → 原因
 
 aur_gray() { printf '\033[90m%s\033[0m\n' "$*"; }
+pac_note() { printf '\033[1;34m[%s]\033[0m %s\n' "${MSG[TAG_INFO]}" "$*"; }
 
 aur_pacman() {
     # 需要 root 的 pacman 操作；本身就是 root 时不套 sudo
@@ -145,24 +144,6 @@ aur_rpc_info() {
     jq -sc '(.[0] | map(.Source = "vaur")) + (.[1] | map(.Source //= "aur"))' <<< "$res"$'\n'"$more"
 }
 
-aur_rpc_provides() {
-    # aur_rpc_provides NAME → stdout：provides 里有 NAME 的 AUR 包（info 的完整字段）。VAUR 里有就不看官方 AUR
-    local name="$1" res url
-    local -a names=() urls=("$AUR_URL")
-    aur_valid_name "$name" || { printf '[]\n'; return 0; }
-    ! aur_is_vaur || urls+=("$AUR_OFFICIAL_URL")
-    for url in "${urls[@]}"; do
-        res=$(aur_curl --get --data-urlencode "by=provides" "$url/rpc/v5/search/$name") || return 1
-        mapfile -t names < <(jq -r 'if .type == "error" then empty else .results[].Name end' <<< "$res")
-        (( ${#names[@]} == 0 )) || break
-    done
-    if (( ${#names[@]} == 0 )); then
-        printf '[]\n'
-        return 0
-    fi
-    aur_rpc_info "${names[@]}"
-}
-
 aur_vaur_status() {
     # aur_vaur_status NAME... → stdout：VAUR 对这些包的判定 [{Name, Status, Score, Findings}]，顺序和参数一致。
     # Status 是 unsafe 才算不安全；没有记录的记成 unknown。问不到时返回 1，不能当成没有问题
@@ -184,16 +165,6 @@ aur_known_danger() {
     # aur_known_danger NAME → stdout：上次取到的名单里的危险等级，没有就是空
     awk -v n="$1" '$1 == n { print $2; exit }' "$(aur_unsafe_file)" 2>/dev/null || true
 }
-
-aur_note_sources() {
-    # aur_note_sources INFO_JSON：记下每个包的来源，aur_plan 克隆时用
-    local name src
-    while IFS=$'\t' read -r name src; do
-        [[ -z "$name" ]] || AUR_NAME_SOURCE[$name]="$src"
-    done < <(jq -r '.[] | select(.Name != "" and .Source) | [.Name, .Source] | @tsv' <<< "$1")
-}
-
-aur_base_url() { if [[ "${AUR_BASE_SOURCE[${1:-?}]:-}" == aur ]]; then printf '%s' "$AUR_OFFICIAL_URL"; else printf '%s' "$AUR_URL"; fi; }
 
 # --- 软件包列表 ---
 
@@ -287,352 +258,140 @@ aur_list() {
     [[ ! -s "$own" ]] || awk '!/^#/ && NF { print "aur", $1 }' "$own"
 }
 
-# --- 依赖串与版本 ---
+# --- 解析依赖 ---
 
-aur_dep_split() {
-    # 依赖串 "name>=1.0" → DEP_NAME DEP_OP DEP_VER（全局，调用后立刻取走）
-    if [[ "$1" =~ ^([^\<\>=]+)(\<=|\>=|=|\<|\>)(.+)$ ]]; then
-        DEP_NAME="${BASH_REMATCH[1]}"
-        DEP_OP="${BASH_REMATCH[2]}"
-        DEP_VER="${BASH_REMATCH[3]}"
-    else
-        DEP_NAME="$1"
-        DEP_OP=""
-        DEP_VER=""
+aur_simaur() {
+    # aur_simaur 命令 参数...：缓存放在 pac 自己的目录里，其中的源码就是 AUR_SRC_ROOT
+    if [[ ! -x "$AUR_SIMAUR" ]]; then
+        printf "${MSG[ERR_SIMAUR]}\n" "$AUR_SIMAUR" >&2
+        return 127
     fi
+    mkdir -p -- "$AUR_SRC_ROOT" "$CACHE_DIR/simaur"
+    [[ -e "$CACHE_DIR/simaur/sources" ]] || ln -sfn ../sources "$CACHE_DIR/simaur/sources"
+    LC_ALL="$ORIGINAL_LANG" XDG_CACHE_HOME="$CACHE_DIR" "$AUR_SIMAUR" "$@"
 }
 
-aur_ver_ok() {
-    # aur_ver_ok OP WANT HAVE：HAVE 是否满足 "OP WANT"；OP 为空时总是满足
-    local op="$1" want="$2" have="$3" c
-    [[ -n "$op" ]] || return 0
-    c=$(vercmp "$have" "$want")
-    case "$op" in
-        '>=') (( c >= 0 )) ;;
-        '<=') (( c <= 0 )) ;;
-        '=')  (( c == 0 )) ;;
-        '>')  (( c > 0 )) ;;
-        '<')  (( c < 0 )) ;;
-        *) return 1 ;;
+aur_from() {
+    # 告诉 simaur 用哪个 AUR，写进 AUR_FROM
+    AUR_FROM=()
+    if [[ "$AUR_URL" == "$AUR_OFFICIAL_URL" ]]; then AUR_FROM=(--no-vaur)
+    elif ! aur_is_vaur; then AUR_FROM=(--aur "$AUR_URL" --no-vaur); fi
+}
+
+aur_said() {
+    # aur_said JSON文件 错误输出：simaur 没有做成时说明原因。用户按了 Ctrl+C 就直接结束
+    case "$(jq -r '.error.kind // empty' "$1" 2>/dev/null)" in
+        stopped) exit 130 ;;
+        offline|server) printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2 ;;
+        *) cat -- "$2" >&2 ;;
     esac
 }
 
-aur_satisfies() {
-    # aur_satisfies DEP NAME VERSION PROVIDES：包 NAME（版本 VERSION，provides 换行分隔）能否满足 DEP。
-    # 和 pacman 一样：不带版本的 provides 满足不了带版本约束的依赖。
-    local dep="$1" name="$2" ver="$3" provides="$4" dn dop dv p
-    aur_dep_split "$dep"
-    dn="$DEP_NAME" dop="$DEP_OP" dv="$DEP_VER"
-    if [[ "$name" == "$dn" ]] && aur_ver_ok "$dop" "$dv" "$ver"; then
-        return 0
-    fi
-    while IFS= read -r p; do
-        [[ "${p%%=*}" == "$dn" ]] || continue
-        [[ -n "$dop" ]] || return 0
-        [[ "$p" == *=* ]] || continue
-        aur_ver_ok "$dop" "$dv" "${p#*=}" && return 0
-    done <<< "$provides"
-    return 1
-}
-
-# --- .SRCINFO ---
-
-aur_srcinfo() {
-    # aur_srcinfo FILE PKGNAME KEY... → 每行一个值。
-    # 包名段里只要写了某个 key（哪怕是空值），就整体替换 pkgbase 段里的同名 key，
-    # 和 makepkg 的规则一致；PKGNAME 为空时只取 pkgbase 段。
-    LC_ALL=C awk -v want="$2" -v keys="${*:3}" '
-        BEGIN { n = split(keys, ks, " "); for (i = 1; i <= n; i++) wanted[ks[i]] = 1 }
-        {
-            line = $0
-            sub(/^[ \t]+/, "", line)
-            sub(/[ \t\r]+$/, "", line)
-            gsub(/[\001-\010\013-\037\177]|\302[\200-\237]/, "", line)   # 这些值会显示在终端里，去掉控制字符
-            if (line == "" || line ~ /^#/) next
-            eq = index(line, " = ")
-            if (eq) { k = substr(line, 1, eq - 1); v = substr(line, eq + 3) }
-            else { k = line; sub(/[ \t]*=.*$/, "", k); v = "" }
-            if (k == "pkgbase") { sec = "base"; next }
-            if (k == "pkgname") { sec = (v == want) ? "pkg" : "other"; next }
-            if (!(k in wanted)) next
-            if (sec == "base") base[k] = base[k] v "\n"
-            else if (sec == "pkg") { pkg[k] = pkg[k] v "\n"; over[k] = 1 }
-        }
-        END {
-            for (i = 1; i <= n; i++) {
-                k = ks[i]
-                printf "%s", (k in over) ? pkg[k] : base[k]
-            }
-        }
-    ' "$1" | { grep -v '^$' || true; }
-}
-
-aur_srcinfo_has_pkg() {
-    awk -v n="$2" '$1 == "pkgname" && $3 == n { f = 1 } END { exit !f }' "$1"
-}
-
-# --- 规划 ---
-
 aur_reset_plan() {
-    AUR_PKG_BASE=() AUR_PKG_PROVIDES=() AUR_IS_TARGET=()
-    AUR_BASE_DIR=() AUR_BASE_NAMES=() AUR_BASE_EDGES=() AUR_BASE_REQBY=()
+    AUR_PKG_BASE=() AUR_IS_TARGET=()
+    AUR_BASE_NAMES=() AUR_BASE_EDGES=() AUR_BASE_REQBY=()
     AUR_BASE_VERSION=() AUR_BASE_REPO_DEPS=() AUR_DECISION=()
-    AUR_BASE_LIST=() AUR_BASE_ORDER=() AUR_QUEUE=()
-    AUR_BAD=() AUR_UNRESOLVED=()
-    AUR_NAME_SOURCE=() AUR_BASE_SOURCE=() AUR_BASE_DANGER=() AUR_BASE_FINDINGS=()
+    AUR_BASE_LIST=() AUR_BASE_ORDER=() AUR_UNRESOLVED=()
+    AUR_BASE_SOURCE=() AUR_BASE_DANGER=() AUR_BASE_FINDINGS=()
 }
 
-aur_clone() {
-    # 每次都重新完整克隆：审查要看完整的 Git 历史，目录里也不能有上次构建留下的文件
-    local base="$1" dir="${AUR_BUILD_ROOT}/$1" url
-    aur_valid_name "$base" || return 1
-    url="$(aur_base_url "$base")/$base.git"
-    rm -rf -- "$dir"
-    mkdir -p -- "$AUR_BUILD_ROOT"
-    aur_gray "   \$ git clone $url"
-    GIT_TERMINAL_PROMPT=0 git clone --quiet -- "$url" "$dir" >&2 || return 1
-    [[ -f "$dir/.SRCINFO" && -f "$dir/PKGBUILD" ]] || return 1
-    AUR_BASE_DIR[$base]="$dir"
-}
-
-aur_note_danger() {
-    # aur_note_danger NAME PKGBASE：VAUR 没有这个包，问它是不是判为不安全。问不到时返回 1
-    local st
-    if [[ "$AUR_FALLBACK" == true ]]; then
-        st=$(aur_known_danger "$1")
-        [[ -z "$st" ]] || AUR_BASE_DANGER[$2]="$st"
-        return 0
-    fi
-    if ! st=$(aur_vaur_status "$1"); then
-        printf "${MSG[AUR_ERR_STATUS]}\n" "$1" >&2
-        return 1
-    fi
-    [[ "$(jq -r '.[0].Status' <<< "$st")" == unsafe ]] || return 0
-    AUR_BASE_DANGER[$2]=$(jq -r '.[0].Score // "?"' <<< "$st")
-    # shellcheck disable=SC2034  # bin/pac 提问时列出
-    AUR_BASE_FINDINGS[$2]=$(jq -r '.[0].Findings[]' <<< "$st")
-}
-
-aur_plan() {
-    # aur_plan NAME PKGBASE REQUIRED_BY：把一个 AUR 包排进计划，没克隆过的 pkgbase 先克隆
-    local name="$1" base="$2" reqby="$3" srcinfo epoch
-    [[ -z "${AUR_PKG_BASE[$name]:-}" ]] || return 0
-    if [[ -z "${AUR_BASE_DIR[$base]:-}" ]]; then
-        AUR_BASE_SOURCE[$base]="${AUR_NAME_SOURCE[$name]:-}"
-        if [[ "${AUR_BASE_SOURCE[$base]}" == aur || "$AUR_FALLBACK" == true ]]; then aur_note_danger "$name" "$base" || return 1; fi
-        if ! aur_clone "$base"; then
-            printf "${MSG[AUR_ERR_CLONE]}\n" "$base" >&2
-            return 1
-        fi
-        AUR_BASE_LIST+=("$base")
-        # shellcheck disable=SC2034  # bin/pac 的审查提示里用
-        AUR_BASE_REQBY[$base]="$reqby"
-        AUR_BASE_NAMES[$base]=""
-        AUR_BASE_EDGES[$base]=""
-        AUR_BASE_REPO_DEPS[$base]=""
-        srcinfo="${AUR_BASE_DIR[$base]}/.SRCINFO"
-        epoch=$(aur_srcinfo "$srcinfo" "" epoch)
-        AUR_BASE_VERSION[$base]="${epoch:+$epoch:}$(aur_srcinfo "$srcinfo" "" pkgver)-$(aur_srcinfo "$srcinfo" "" pkgrel)"
-    fi
-    srcinfo="${AUR_BASE_DIR[$base]}/.SRCINFO"
-    if ! aur_srcinfo_has_pkg "$srcinfo" "$name"; then
-        printf "${MSG[AUR_ERR_NOT_IN_SRCINFO]}\n" "$base" "$name" >&2
-        return 1
-    fi
-    AUR_PKG_BASE[$name]="$base"
-    AUR_BASE_NAMES[$base]+="${AUR_BASE_NAMES[$base]:+ }$name"
-    AUR_PKG_PROVIDES[$name]=$(aur_srcinfo "$srcinfo" "$name" provides "provides_$AUR_ARCH")
-    AUR_QUEUE+=("$name")
-}
-
-aur_planned_satisfier() {
-    # 已经在计划里的 AUR 包能满足 DEP 时打印那个包名
-    local dep="$1" n
-    for n in "${!AUR_PKG_BASE[@]}"; do
-        if aur_satisfies "$dep" "$n" "${AUR_BASE_VERSION[${AUR_PKG_BASE[$n]}]}" "${AUR_PKG_PROVIDES[$n]}"; then
-            printf '%s' "$n"
-            return 0
-        fi
-    done
-    return 1
-}
-
-aur_add_edge() {
-    local from="${AUR_PKG_BASE[$1]}" to="${AUR_PKG_BASE[$2]}"
-    [[ "$from" != "$to" ]] || return 0
-    [[ " ${AUR_BASE_EDGES[$from]} " == *" $to "* ]] && return 0
-    AUR_BASE_EDGES[$from]+="${AUR_BASE_EDGES[$from]:+ }$to"
-}
-
-aur_filter_candidates() {
-    # aur_filter_candidates DEP INFO_JSON：能满足 DEP 的，按票数从高到低写进调用方的 ok
-    local name ver base votes provides
-    while IFS=$'\t' read -r name ver base votes provides; do
-        [[ -n "$name" ]] || continue
-        if aur_satisfies "$1" "$name" "$ver" "${provides//$'\x1f'/$'\n'}"; then
-            ok+=("$name"$'\t'"$ver"$'\t'"$base"$'\t'"$votes")
-        fi
-    done < <(jq -r 'sort_by(-.NumVotes) | .[] |
-        [.Name, .Version, .PackageBase, (.NumVotes | tostring), ((.Provides // []) | join("\u001f"))] | @tsv' <<< "$2")
-}
-
-aur_pick_provider() {
-    # aur_pick_provider DEP REQUIRED_BY INFO_JSON → AUR_PICK_NAME AUR_PICK_BASE
-    # 先找同名的包，没有再找 provides 它的；版本对不上的不算。多个候选时让用户选。
-    local dep="$1" reqby="$2" info="$3" dn cands="" name ver base votes provides answer from=""
-    local -a ok=()
-    aur_dep_split "$dep"
-    dn="$DEP_NAME"
-    while IFS=$'\t' read -r name ver base provides; do
-        [[ -n "$name" ]] || continue
-        if aur_satisfies "$dep" "$name" "$ver" "${provides//$'\x1f'/$'\n'}"; then
-            AUR_PICK_NAME="$name" AUR_PICK_BASE="$base"
-            return 0
-        fi
-    done < <(jq -r --arg n "$dn" '.[] | select(.Name == $n) |
-        [.Name, .Version, .PackageBase, ((.Provides // []) | join("\u001f"))] | @tsv' <<< "$info")
-
-    if ! cands=$(aur_rpc_provides "$dn"); then
-        printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
-        return 1
-    fi
-    aur_note_sources "$cands"
-    aur_filter_candidates "$dep" "$cands"
-    if (( ${#ok[@]} == 0 )) && aur_is_vaur; then
-        # VAUR 的更新比较晚，它的版本可能还不够新：官方 AUR 有够新的就用官方的，和其他没审查过的包一样处理
-        cands=$(AUR_URL="$AUR_OFFICIAL_URL"; { aur_rpc_query "$AUR_URL" "$dn" && aur_rpc_provides "$dn"; } 2>/dev/null \
-            | jq -sc 'add // [] | unique_by(.Name)') || cands='[]'
-        aur_filter_candidates "$dep" "$cands"
-        # 同名的包优先，不用选
-        for name in "${ok[@]}"; do [[ "${name%%$'\t'*}" != "$dn" ]] || { ok=("$name"); break; }; done
-        from=aur
-    fi
-
-    if (( ${#ok[@]} == 0 )); then
-        printf "${MSG[AUR_ERR_DEP_NOT_FOUND]}\n" "$dep" "$reqby" >&2
-        return 1
-    fi
-    answer=1
-    if (( ${#ok[@]} > 1 )); then
+aur_pick_providers() {
+    # 多个 AUR 包都能满足同一个依赖时让用户选，默认是计划选用的那个（票数最多）；选了别的就写进 prefer，返回 1，要重新解析
+    local need by name ver votes answer i rc=0 cands
+    while IFS=$'\t' read -r -u 8 need by cands; do
+        [[ -z "${asked[$need|$by]:-}" ]] || continue
+        asked[$need|$by]=1
+        local -a ok=()
+        IFS=$'\x1f' read -r -a ok <<< "$cands"
         echo
-        printf "\033[35m${MSG[AUR_PROVIDER_ASK]}\033[0m\n" "$dep" "$reqby"
-        local i
+        printf "\033[35m${MSG[AUR_PROVIDER_ASK]}\033[0m\n" "$need" "$by"
         for i in "${!ok[@]}"; do
-            IFS=$'\t' read -r name ver base votes <<< "${ok[i]}"
+            read -r name ver votes <<< "${ok[i]}"
             printf "  %d) %s %s \033[90m(%s %s)\033[0m\n" "$((i + 1))" "$name" "$ver" "${MSG[AUR_VOTES]}" "$votes"
         done
         printf '%s' "${MSG[AUR_PROVIDER_PROMPT]}"
         pac_read answer || answer=1
-        [[ "$answer" =~ ^[0-9]+$ ]] && (( answer >= 1 && answer <= ${#ok[@]} )) || answer=1
-    fi
-    IFS=$'\t' read -r AUR_PICK_NAME ver AUR_PICK_BASE votes <<< "${ok[answer - 1]}"
-    [[ -z "$from" ]] || AUR_NAME_SOURCE[$AUR_PICK_NAME]="$from"
+        [[ "$answer" =~ ^[0-9]{1,3}$ ]] && (( 10#$answer >= 1 && 10#$answer <= ${#ok[@]} )) || answer=1
+        (( 10#$answer > 1 )) || continue
+        read -r name _ <<< "${ok[10#$answer - 1]}"
+        prefer+=(--prefer "$name")
+        rc=1
+    done 8< <(jq -r '.choices[] | select(.from | length > 1 and .[0].repo == "aur")
+        | [.need, .by, (.from | map("\(.name) \(.version) \(.votes)") | join("\u001f"))] | @tsv' "$AUR_PLAN_FILE")
+    return "$rc"
 }
 
-aur_expand() {
-    # 展开一个已规划的包：查它的依赖，排进计划或记成官方源依赖
-    local name="$1" base="${AUR_PKG_BASE[$1]}" srcinfo dep sat info=""
-    local -a deps=() missing=() need=() dnames=()
-    srcinfo="${AUR_BASE_DIR[$base]}/.SRCINFO"
-    mapfile -t deps < <(aur_srcinfo "$srcinfo" "$name" \
-        depends "depends_$AUR_ARCH" makedepends "makedepends_$AUR_ARCH" \
-        checkdepends "checkdepends_$AUR_ARCH" | awk '!seen[$0]++')
-    (( ${#deps[@]} )) || return 0
-    # pacman -T 打印本机满足不了的依赖，全满足时什么也不打
-    mapfile -t missing < <(pacman -T -- "${deps[@]}" || true)
-
-    for dep in "${missing[@]}"; do
-        [[ -n "$dep" ]] || continue
-        if sat=$(aur_planned_satisfier "$dep"); then
-            aur_add_edge "$name" "$sat"
-        elif pacman -Sddp --print-format '%n' -- "$dep" >/dev/null 2>&1; then
-            if ! grep -qxF -- "$dep" <<< "${AUR_BASE_REPO_DEPS[$base]}"; then
-                AUR_BASE_REPO_DEPS[$base]+="$dep"$'\n'
-            fi
-        else
-            need+=("$dep")
-            aur_dep_split "$dep"
-            dnames+=("$DEP_NAME")
-        fi
-    done
-    (( ${#need[@]} )) || return 0
-
-    if ! info=$(aur_rpc_info "${dnames[@]}"); then
-        printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
-        return 1
-    fi
-    aur_note_sources "$info"
-    for dep in "${need[@]}"; do
-        # 同一批里前面的依赖可能已经把它带进来了
-        if sat=$(aur_planned_satisfier "$dep"); then
-            aur_add_edge "$name" "$sat"
-            continue
-        fi
-        aur_pick_provider "$dep" "$name" "$info" || return 1
-        aur_plan "$AUR_PICK_NAME" "$AUR_PICK_BASE" "$name" || return 1
-        aur_add_edge "$name" "$AUR_PICK_NAME"
-    done
-    return 0
+aur_left() {
+    # 说明哪些目标包装不了，记进 AUR_UNRESOLVED
+    local name kind first rest down=false
+    while IFS=$'\x1f' read -r name kind first rest; do
+        AUR_UNRESOLVED+=("$name")
+        case "$kind" in
+            missing) aur_not_found "$name" '[]' ;;
+            needs) printf "${MSG[AUR_ERR_DEP_NOT_FOUND]}\n" "$first" "$rest" >&2 ;;
+            cycle) printf "${MSG[AUR_ERR_CYCLE]}\n" "$first $rest" >&2 ;;
+            arch) printf "${MSG[AUR_ERR_ARCH]}\n" "$first" >&2 ;;
+            conflict) printf "${MSG[AUR_ERR_CONFLICT]}\n" "$first" "$rest" >&2 ;;
+            breaks) printf "${MSG[AUR_ERR_BREAKS]}\n" "$name" "$first${rest:+ $rest}" >&2 ;;
+            outdated) printf "${MSG[AUR_ERR_OUTDATED]}\n" >&2 ;;
+            recipe) printf "${MSG[AUR_ERR_RECIPE]}\n" "$first" >&2 ;;
+            offline|server) down=true ;;
+            *) printf "${MSG[AUR_ERR_PLAN]}\n" "$name" "${first:-$kind}" >&2 ;;
+        esac
+    done < <(jq -r '.left[] | [.name, .error.kind, .error.names[0] // "", (.error.names[1:] | join(" "))] | join("\u001f")' "$AUR_PLAN_FILE")
+    # VAUR 有的不受影响，所以连不上的是官方 AUR
+    [[ "$down" != true ]] || printf "${MSG[AUR_ERR_RPC]}\n" "$(if aur_is_vaur; then echo "$AUR_OFFICIAL_URL"; else echo "$AUR_URL"; fi)" >&2
 }
 
-aur_toposort() {
-    # 排出构建顺序 AUR_BASE_ORDER；遇到循环依赖时把其中一个记进 AUR_BAD，返回 1
-    AUR_BASE_ORDER=()
-    local -A state=()
-    local b
-    _aur_visit() {
-        local v="$1" e
-        state[$v]=1
-        for e in ${AUR_BASE_EDGES[$v]}; do
-            case "${state[$e]:-0}" in
-                1) printf "${MSG[AUR_ERR_CYCLE]}\n" "$v" "$e" >&2; AUR_BAD[$v]=1; return 1 ;;
-                0) _aur_visit "$e" || return 1 ;;
-            esac
-        done
-        state[$v]=2
-        AUR_BASE_ORDER+=("$v")
-    }
-    for b in "${AUR_BASE_LIST[@]}"; do
-        if [[ "${state[$b]:-0}" == 0 ]]; then
-            _aur_visit "$b" || return 1
-        fi
-    done
-    return 0
-}
+aur_take_plan() {
+    # 把 simaur 的计划读进 AUR_BASE_*
+    local base version verdict danger names needs lacks reason name dep i
+    while IFS=$'\x1f' read -r base version verdict danger names needs lacks reason; do
+        AUR_BASE_ORDER+=("$base")
+        AUR_BASE_VERSION[$base]="$version"
+        AUR_BASE_NAMES[$base]="$names"
+        AUR_BASE_EDGES[$base]="$needs"
+        AUR_BASE_REPO_DEPS[$base]="${lacks:+${lacks// /$'\n'}$'\n'}"
+        AUR_BASE_REQBY[$base]=""
+        for name in $names; do AUR_PKG_BASE[$name]="$base"; done
+        aur_is_vaur || [[ "$AUR_FALLBACK" == true ]] || continue
+        case "$verdict" in
+            safe) AUR_BASE_SOURCE[$base]=vaur ;;
+            unknown)
+                # 这一次没有问到 VAUR，看上次取到的名单
+                AUR_FALLBACK=true
+                AUR_BASE_SOURCE[$base]=""
+                for name in $names; do
+                    danger=$(aur_known_danger "$name")
+                    [[ -z "$danger" ]] || AUR_BASE_DANGER[$base]="$danger"
+                done
+                ;;
+            *)
+                AUR_BASE_SOURCE[$base]=aur
+                [[ "$verdict" == unsafe ]] || continue
+                [[ "$danger" != 0 ]] || danger="?"
+                AUR_BASE_DANGER[$base]="$danger"
+                # VAUR 逐条列出的原因，问不到就用计划里合成一句的。bin/pac 提问时列出
+                # shellcheck disable=SC2034
+                AUR_BASE_FINDINGS[$base]=$(aur_vaur_status "${names%% *}" | jq -er '.[0].Findings[]' 2>/dev/null) || AUR_BASE_FINDINGS[$base]="$reason"
+                ;;
+        esac
+    done < <(jq -r 'def clean: gsub("\\p{Cc}+"; " ");
+        .aur[] | [.base, .version, .verdict, .danger, (.packages | map(.name) | join(" ")), (.needs | join(" ")), (.lacks | join(" ")), (.reason | clean)] | map(tostring) | join("\u001f")' "$AUR_PLAN_FILE")
 
-aur_prune_plan() {
-    # 从计划里去掉装不了的 pkgbase：AUR_BAD 里的、依赖它们的，以及只有它们才需要的依赖
-    local b e changed=true
-    local -a keep=() stack=()
-    local -A seen=()
-    while [[ "$changed" == true ]]; do
-        changed=false
-        for b in "${AUR_BASE_LIST[@]}"; do
-            [[ -z "${AUR_BAD[$b]:-}" ]] || continue
-            for e in ${AUR_BASE_EDGES[$b]}; do
-                if [[ -n "${AUR_BAD[$e]:-}" ]]; then
-                    AUR_BAD[$b]=1
-                    changed=true
-                    break
-                fi
-            done
+    # 你选的在前，再按被需要的先后
+    for name in "$@"; do
+        base="${AUR_PKG_BASE[$name]:-}"
+        [[ -z "$base" || " ${AUR_BASE_LIST[*]} " == *" $base "* ]] || AUR_BASE_LIST+=("$base")
+    done
+    for (( i = 0; i < ${#AUR_BASE_LIST[@]}; i++ )); do
+        for dep in ${AUR_BASE_EDGES[${AUR_BASE_LIST[i]}]}; do
+            [[ " ${AUR_BASE_LIST[*]} " != *" $dep "* ]] || continue
+            AUR_BASE_LIST+=("$dep")
+            # shellcheck disable=SC2034  # bin/pac 的审查提示里用
+            AUR_BASE_REQBY[$dep]=$(aur_base_label "${AUR_BASE_LIST[i]}")
         done
     done
-    # 从还能装的目标包出发，走得到的才留下
-    for b in "${AUR_BASE_LIST[@]}"; do
-        if [[ -z "${AUR_BAD[$b]:-}" ]] && aur_base_is_target "$b"; then stack+=("$b"); fi
-    done
-    while (( ${#stack[@]} )); do
-        b="${stack[-1]}"
-        unset 'stack[-1]'
-        [[ -z "${seen[$b]:-}" ]] || continue
-        seen[$b]=1
-        for e in ${AUR_BASE_EDGES[$b]}; do stack+=("$e"); done
-    done
-    for b in "${AUR_BASE_LIST[@]}"; do
-        if [[ -n "${seen[$b]:-}" ]]; then keep+=("$b"); fi
-    done
-    AUR_BASE_LIST=("${keep[@]}")
 }
 
 aur_not_found() {
@@ -646,39 +405,39 @@ aur_not_found() {
 }
 
 aur_resolve() {
-    # aur_resolve TARGET...：规划要装的所有 AUR 包（含 AUR 依赖），结果在 AUR_BASE_* 里。
-    # 某个包解析不了时只跳过它和依赖它的包（记进 AUR_UNRESOLVED），一个都装不了才返回 1。
-    local info name base qi=0
+    # aur_resolve TARGET...：解析要装的所有 AUR 包（含 AUR 依赖）并下载构建文件，结果在 AUR_BASE_* 里。
+    # 某个包装不了时只跳过它和需要它的包（记进 AUR_UNRESOLVED），一个都装不了才返回 1。
+    local name url n=0 rc err="$TMP_DIR/simaur.err" fell="$AUR_FALLBACK"
+    local -a how=(--json --keep-going) prefer=() skipped=()
+    local -A asked=()
     aur_reset_plan
+    for name in "$@"; do AUR_IS_TARGET[$name]=1; done
     echo
     echo -e "\033[35m${MSG[AUR_RESOLVING]}\033[0m$*"
-    if ! info=$(aur_rpc_info "$@"); then
-        printf "${MSG[AUR_ERR_RPC]}\n" "$AUR_URL" >&2
-        return 1
-    fi
-    aur_note_sources "$info"
-    for name in "$@"; do
-        base=$(jq -r --arg n "$name" 'first(.[] | select(.Name == $n) | .PackageBase) // empty' <<< "$info")
-        if [[ -z "$base" ]]; then
-            aur_not_found "$name" "$info"
-            continue
+    # 修改历史只给 AI 审查用
+    [[ "${NO_AI:-false}" == true || "${AI_OFF:-false}" == true ]] || how+=(--history)
+    [[ "$AUR_REBUILD" != true ]] || how+=(--rebuild)
+    aur_from
+    while :; do
+        n=$((n + 1)) rc=0
+        AUR_PLAN_DIR="$TMP_DIR/plan-$n" AUR_PLAN_FILE="$TMP_DIR/plan-$n.json"
+        aur_simaur fetch "${how[@]}" "${AUR_FROM[@]}" "${prefer[@]}" "${@/#/aur/}" "$AUR_PLAN_DIR" > "$AUR_PLAN_FILE" 2> "$err" || rc=$?
+        if ! jq -e '.aur' "$AUR_PLAN_FILE" >/dev/null 2>&1; then
+            aur_said "$AUR_PLAN_FILE" "$err"
+            return 1
         fi
-        AUR_IS_TARGET[$name]=1
-        aur_plan "$name" "$base" "" || true
+        ! aur_pick_providers || break
     done
-    while (( qi < ${#AUR_QUEUE[@]} )); do
-        name="${AUR_QUEUE[qi]}"
-        aur_expand "$name" || AUR_BAD[${AUR_PKG_BASE[$name]}]=1
-        qi=$((qi + 1))
-    done
-    aur_prune_plan
-    until aur_toposort; do aur_prune_plan; done
-
-    for name in "$@"; do
-        base="${AUR_PKG_BASE[$name]:-}"
-        if [[ -z "$base" || -n "${AUR_BAD[$base]:-}" ]]; then AUR_UNRESOLVED+=("$name"); fi
-    done
-    (( ${#AUR_BASE_LIST[@]} )) || return 1
+    AUR_PLAN_ID=$(jq -r .id "$AUR_PLAN_FILE")
+    while IFS= read -r url; do aur_gray "   $url"; done < <(jq -r '.aur[].url' "$AUR_PLAN_FILE")
+    aur_take_plan "$@"
+    [[ "$AUR_FALLBACK" == "$fell" ]] || printf '\n%b\n' "${MSG[AUR_FALLBACK]}" >&2
+    aur_left
+    # 已经是最新版本的
+    mapfile -t skipped < <(jq -r '.unchecked[]' "$AUR_PLAN_FILE")
+    (( ${#skipped[@]} == 0 )) || echo -e "${MSG[UPG_UNCHECKED]}${skipped[*]}" >&2
+    while IFS= read -r name; do printf "${MSG[AUR_UP_TO_DATE]}\n" "$name"; done < <(jq -r '(.current | map(.name)) - .unchecked | .[]' "$AUR_PLAN_FILE")
+    if (( ${#AUR_BASE_LIST[@]} == 0 )); then return $(( ${#AUR_UNRESOLVED[@]} > 0 )); fi
     if (( ${#AUR_UNRESOLVED[@]} )); then
         printf "\033[33m${MSG[AUR_SKIP_UNRESOLVED]}\033[0m\n" "${AUR_UNRESOLVED[*]}"
     fi
@@ -860,143 +619,180 @@ aur_preflight() {
     return 0
 }
 
-aur_pgp_keys() {
-    # .SRCINFO 里 validpgpkeys 列出的公钥本机没有时，makepkg 校验签名会失败；问用户要不要导入
-    local base="$1" k answer=""
-    local -a missing=()
-    while IFS= read -r k; do
-        [[ -n "$k" ]] || continue
-        gpg --list-keys -- "$k" >/dev/null 2>&1 || missing+=("$k")
-    done < <(aur_srcinfo "${AUR_BASE_DIR[$base]}/.SRCINFO" "" validpgpkeys)
-    (( ${#missing[@]} )) || return 0
-    printf "\033[33m${MSG[AUR_PGP_ASK]}\033[0m\n" "$base"
-    printf '   %s\n' "${missing[@]}"
-    printf '%s' "${MSG[AUR_PGP_PROMPT]}"
-    pac_read answer || answer=n
-    case "${answer:-Y}" in
-        y|Y|yes|YES) ;;
-        *) return 1 ;;
-    esac
-    aur_gray "\$ gpg --recv-keys ${missing[*]}"
-    if LC_ALL="$ORIGINAL_LANG" gpg --recv-keys -- "${missing[@]}"; then
-        return 0
-    fi
-    # gpg 默认的 keys.openpgp.org 不发布没验证过邮箱的用户 ID，很多 AUR 上游的公钥在那里取不到
-    aur_gray "\$ gpg --keyserver hkps://keyserver.ubuntu.com --recv-keys ${missing[*]}"
-    if LC_ALL="$ORIGINAL_LANG" gpg --keyserver hkps://keyserver.ubuntu.com --recv-keys -- "${missing[@]}"; then
-        return 0
-    fi
-    echo -e "\033[31m${MSG[AUR_PGP_FAIL]}\033[0m" >&2
-    return 1
-}
-
-aur_srcdest_configured() {
-    # 用户自己在 makepkg.conf 或环境里设了 SRCDEST 就尊重它
-    [[ -n "${SRCDEST:-}" ]] && return 0
+aur_makepkg_conf() {
+    # 你自己的 makepkg 配置文件，没有就不输出。和 makepkg 找的地方一样
     local f
-    for f in /etc/makepkg.conf /etc/makepkg.conf.d/*.conf \
-        "${XDG_CONFIG_HOME:-$HOME/.config}/pacman/makepkg.conf" "$HOME/.makepkg.conf"; do
-        [[ -r "$f" ]] && grep -qE '^[[:space:]]*SRCDEST=' "$f" && return 0
+    if [[ -n "${MAKEPKG_CONF:-}" ]]; then printf '%s' "$MAKEPKG_CONF"; return 0; fi
+    for f in "${XDG_CONFIG_HOME:-$HOME/.config}/pacman/makepkg.conf" "$HOME/.makepkg.conf"; do
+        if [[ -r "$f" ]]; then printf '%s' "$f"; return 0; fi
     done
-    return 1
 }
 
-aur_build_one() {
-    # 构建一个 pkgbase 并装上需要的包；失败返回 1
-    local base="$1" dir="${AUR_BASE_DIR[$1]}" f n
-    local -a files=() picked=() asdeps=() wanted=()
-    read -r -a wanted <<< "${AUR_BASE_NAMES[$base]}"
+aur_unused_settings() {
+    # stdout：设置了、但构建 AUR 软件包时不起作用的 makepkg 设置，每行一个。
+    # 编译和打包的选项（MAKEFLAGS、CFLAGS……）照常起作用；软件包和源码放在哪里、用不用 ccache 这些不起作用
+    bash -c '
+        value() { local r="$1[@]"; is="${!r@A}"; }
+        source /etc/makepkg.conf
+        for f in /etc/makepkg.conf.d/*.conf; do [[ ! -r "$f" ]] || source "$f"; done
+        declare -A was=()
+        for v in $(compgen -v | grep "^[A-Z]"); do value "$v"; was[$v]=$is; done
+        [[ ! -r "$1" ]] || source "$1"
+        for v in PKGDEST SRCDEST BUILDDIR; do [[ -z "${!v:-}" ]] || echo "$v"; done
+        for v in "${BUILDENV[@]}"; do case "$v" in ccache|distcc|sign) echo "$v" ;; esac; done
+        for v in $(compgen -v | grep "^[A-Z]"); do
+            case "$v" in
+                MAKEFLAGS|NINJAFLAGS|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS|LTOFLAGS|RUSTFLAGS|PACKAGER|OPTIONS) continue ;;
+                PKGDEST|SRCDEST|BUILDDIR|BUILDENV|BASH*|EPOCH*|RANDOM|SRANDOM|SECONDS|LINENO|FUNCNAME|PIPESTATUS|OLDPWD) continue ;;
+            esac
+            value "$v"
+            [[ "$is" == "${was[$v]:-}" ]] || echo "$v"
+        done
+    ' pac "$(aur_makepkg_conf)" 2>/dev/null </dev/null || true
+}
 
+aur_write_conf() {
+    # 交给 simaur 的 makepkg 配置，先后和 makepkg 一样：配置文件里没有写 MAKEFLAGS 时用环境变量的，PACKAGER 以环境变量为准
+    local conf v
+    conf=$(aur_makepkg_conf)
+    if [[ -n "$conf" ]] && ! bash -n -- "$conf"; then return 1; fi
+    {
+        for v in MAKEFLAGS NINJAFLAGS; do [[ -z "${!v:-}" ]] || printf '%s=${%s:-%q}\n' "$v" "$v" "${!v}"; done
+        [[ -z "$conf" ]] || printf 'source %q\n' "$conf"
+        [[ -z "${PACKAGER:-}" ]] || printf 'PACKAGER=%q\n' "$PACKAGER"
+    } > "$TMP_DIR/makepkg.conf"
+}
+
+aur_open_shelf() {
+    # aur_open_shelf TARGET...：定下构建出的软件包放在哪里（AUR_SHELF）。装上以后就删掉；上次没有做完的，这次接着用。
+    # 如果在那之后系统里装过、升级过别的软件包，它们用的可能是旧的库，就重新构建
+    local d name
+    name=$(printf '%s\n' "$@" | sort -u)
+    if [[ "$name" == *$'\n'* ]]; then name="${name%%$'\n'*}+$(cksum <<< "$name" | cut -d' ' -f1)"; fi
+    AUR_SHELF="$AUR_BUILD_ROOT/$name"
+    mkdir -p -- "$AUR_BUILD_ROOT"
+    while IFS= read -r -d '' d; do aur_drop_shelf "$d"; done < <(find "$AUR_BUILD_ROOT" -mindepth 1 -maxdepth 1 -mmin +1440 -print0)
+    if [[ ! -e "$AUR_SHELF/.simaur" || /var/lib/pacman/local -nt "$AUR_SHELF" ]]; then aur_drop_shelf "$AUR_SHELF"; fi
+}
+
+aur_drop_shelf() {
+    # aur_drop_shelf 目录：正在被另一个 pac 使用的不删
+    [[ -e "$1" ]] || return 0
+    # Go 的模块缓存是只读目录，不先加上写权限删不掉
+    flock -n -- "$1" sh -c 'chmod -R u+w -- "$1" && rm -rf -- "$1"' sh "$1" 2>/dev/null || true
+}
+
+aur_install_deps() {
+    # aur_install_deps 依赖串...：从软件库安装，标记为依赖
     echo
-
-    printf "\033[32m${MSG[AUR_BUILDING]}\033[0m\n" "$base"
+    echo -e "\033[32m${MSG[AUR_INSTALL_REPO_DEPS]}\033[0m$*"
     echo "----------------------------------------"
-    aur_pgp_keys "$base" || return 1
-
-    aur_gray "\$ cd $dir && makepkg -sf"
-    if ! (
-        cd "$dir" || exit 1
-        # 源码按 pkgbase 分开缓存，下次构建（升级、-git 包）不用重新下载
-        if ! aur_srcdest_configured; then
-            export SRCDEST="${AUR_SRC_ROOT}/$base"
-            mkdir -p -- "$SRCDEST"
-        fi
-        LC_ALL="$ORIGINAL_LANG" makepkg -sf
-    ); then
-        printf "\033[31m${MSG[AUR_BUILD_FAIL]}\033[0m\n" "$base" >&2
+    aur_gray "\$ sudo pacman -S --needed --asdeps $*"
+    if ! aur_pacman -S --needed --asdeps -- "$@"; then
+        echo -e "\033[31m${MSG[AUR_REPO_DEPS_FAIL]}\033[0m" >&2
         return 1
     fi
+}
 
-    mapfile -t files < <(cd "$dir" && makepkg --packagelist 2>/dev/null)
-    for f in "${files[@]}"; do
-        [[ -f "$f" ]] || continue
-        n=$(pacman -Qqp -- "$f" 2>/dev/null) || continue
-        if [[ " ${wanted[*]} " == *" $n "* ]]; then
-            picked+=("$f")
-            # 新装的依赖记成「作为依赖安装」；已经装着的包保持原来的安装原因
-            if [[ -z "${AUR_IS_TARGET[$n]:-}" || "${AUR_ASDEPS:-false}" == true ]] && ! pacman -Qq -- "$n" >/dev/null 2>&1; then
-                asdeps+=("$n")
-            fi
+aur_install_built() {
+    # 一次装上 AUR_BUILT 里现在要装的软件包，装好的包名记进调用方的 done_pkgs
+    local n
+    local -a names=() files=() asdeps=()
+    mapfile -t names < <(jq -r '.packages[].name' "$AUR_BUILT")
+    mapfile -t files < <(jq -r '.packages[].file' "$AUR_BUILT")
+    (( ${#files[@]} )) || return 0
+    for n in "${names[@]}"; do
+        # 新装的依赖记成「作为依赖安装」；已经装着的包保持原来的安装原因
+        if [[ -z "${AUR_IS_TARGET[$n]:-}" || "${AUR_ASDEPS:-false}" == true ]] && ! pacman -Qq -- "$n" >/dev/null 2>&1; then
+            asdeps+=("$n")
         fi
     done
-    if (( ${#picked[@]} != ${#wanted[@]} )); then
-        printf "\033[31m${MSG[AUR_PKG_MISSING]}\033[0m\n" "${AUR_BASE_NAMES[$base]}" >&2
-        return 1
-    fi
-
-    aur_gray "\$ sudo pacman -U ${picked[*]}"
-    if ! aur_pacman -U -- "${picked[@]}"; then
-        printf "\033[31m${MSG[AUR_INSTALL_FAIL]}\033[0m\n" "${AUR_BASE_NAMES[$base]}" >&2
+    echo
+    echo -e "\033[32m${MSG[INSTALLING]}\033[0m${names[*]}"
+    echo "----------------------------------------"
+    aur_gray "\$ sudo pacman -U ${files[*]}"
+    if ! aur_pacman -U -- "${files[@]}"; then
+        printf "\033[31m${MSG[AUR_INSTALL_FAIL]}\033[0m\n" "${names[*]}" >&2
         return 1
     fi
     if (( ${#asdeps[@]} )); then
         aur_pacman -D --asdeps -- "${asdeps[@]}" >/dev/null || true
     fi
-    return 0
+    done_pkgs+=("${names[@]}")
+}
+
+aur_build_one() {
+    # 构建一个 pkgbase；失败返回 1，软件库里的依赖没有装上返回 2。软件包留在 AUR_SHELF，最后一起安装。
+    # 不能使用沙盒时，它需要的 AUR 依赖要先装上，simaur 会列出是哪些
+    local rc
+    local -a deps=()
+    echo
+    printf "\033[32m${MSG[AUR_BUILDING]}\033[0m\n" "$1"
+    echo "----------------------------------------"
+    while :; do
+        rc=0
+        aur_simaur build "${build[@]}" --only "$1" "$AUR_SHELF" > "$AUR_BUILT.new" || rc=$?
+        # 命令本身出错时没有软件包的列表，上一次的仍然有效
+        if jq -e '.packages' "$AUR_BUILT.new" >/dev/null 2>&1; then mv -f -- "$AUR_BUILT.new" "$AUR_BUILT"; fi
+        case "$rc" in
+            0) return 0 ;;
+            17) ;;
+            130) exit 130 ;;
+            *) return 1 ;;
+        esac
+        mapfile -t deps < <(jq -r '.lacks[]' "$AUR_BUILT")
+        if (( ${#deps[@]} )); then aur_install_deps "${deps[@]}" || return 2; else aur_install_built || return 1; fi
+    done
 }
 
 aur_build_all() {
-    # 按构建顺序构建 AUR_DECISION 为 reviewed / unreviewed 的 pkgbase。
-    # 先一次装好所有官方源依赖，最后把只在构建时用到、现在没人需要的包列出来问要不要卸。
-    local b e before after repo_deps
-    local -a todo=() deps=() done_pkgs=() failed=("${AUR_UNRESOLVED[@]}") orphans=()
+    # 构建 AUR_DECISION 为 reviewed / unreviewed 的 pkgbase，然后一起安装。
+    # 先一次装好所有软件库依赖，最后把只在构建时用到、现在没人需要的包列出来问要不要卸。
+    local b e n before after repo_deps rc AUR_SHELF AUR_BUILT="$TMP_DIR/built.json"
+    local -a todo=() deps=() done_pkgs=() failed=("${AUR_UNRESOLVED[@]}") orphans=() build=()
     local -A failed_set=()
+    build=(--json --from "$AUR_PLAN_DIR" --id "$AUR_PLAN_ID" --keep-sources --makepkg-conf "$TMP_DIR/makepkg.conf")
     for b in "${AUR_BASE_ORDER[@]}"; do
-        case "${AUR_DECISION[$b]:-}" in reviewed|unreviewed) todo+=("$b") ;; esac
+        case "${AUR_DECISION[$b]:-}" in
+            reviewed|unreviewed)
+                todo+=("$b")
+                # 走到这里的都已经由用户同意
+                for n in ${AUR_BASE_NAMES[$b]}; do [[ -z "${AUR_BASE_DANGER[$b]:-}" ]] || build+=(--unsafe "$n"); done
+                ;;
+            *) build+=(--skip "$b") ;;
+        esac
     done
     (( ${#todo[@]} )) || return $(( ${#failed[@]} > 0 ))
+    aur_write_conf || return 1
+    aur_open_shelf "${!AUR_IS_TARGET[@]}"
+    echo '{"packages": []}' > "$AUR_BUILT"
+    if [[ "$(jq .sandbox "$AUR_PLAN_FILE")" != true ]]; then echo; pac_note "${MSG[AUR_NO_SANDBOX]}"; fi
 
     before=$(pacman -Qq | sort)
 
     repo_deps=""
     for b in "${todo[@]}"; do repo_deps+="${AUR_BASE_REPO_DEPS[$b]}"; done
     mapfile -t deps < <(printf '%s' "$repo_deps" | awk 'NF && !seen[$0]++')
-    if (( ${#deps[@]} )); then
-        echo
-        echo -e "\033[32m${MSG[AUR_INSTALL_REPO_DEPS]}\033[0m${deps[*]}"
-        echo "----------------------------------------"
-        aur_gray "\$ sudo pacman -S --needed --asdeps ${deps[*]}"
-        if ! aur_pacman -S --needed --asdeps -- "${deps[@]}"; then
-            echo -e "\033[31m${MSG[AUR_REPO_DEPS_FAIL]}\033[0m" >&2
-            return 1
-        fi
-    fi
+    if (( ${#deps[@]} )); then aur_install_deps "${deps[@]}" || return 1; fi
 
     for b in "${todo[@]}"; do
         for e in ${AUR_BASE_EDGES[$b]}; do
             if [[ -n "${failed_set[$e]:-}" ]]; then
                 printf "\033[33m${MSG[AUR_SKIP_DEP]}\033[0m\n" "$(aur_base_label "$b")" "$(aur_base_label "$e")"
                 failed_set[$b]=1
-                failed+=("${AUR_BASE_NAMES[$b]}")
                 continue 2
             fi
         done
-        if aur_build_one "$b"; then
-            done_pkgs+=("${AUR_BASE_NAMES[$b]}")
-        else
-            failed_set[$b]=1
-            failed+=("${AUR_BASE_NAMES[$b]}")
-        fi
+        aur_build_one "$b" || failed_set[$b]=1
+    done
+    aur_install_built || true
+
+    for b in "${todo[@]}"; do
+        for n in ${AUR_BASE_NAMES[$b]}; do
+            [[ " ${done_pkgs[*]} " != *" $n "* ]] || continue
+            # 只用于构建的依赖本来就不安装，构建失败才算
+            if [[ -n "${failed_set[$b]:-}" ]] || aur_is_wanted "$n"; then failed+=("$n"); fi
+        done
     done
 
     echo
@@ -1012,62 +808,61 @@ aur_build_all() {
         aur_gray "\$ sudo pacman -Rns ${orphans[*]}"
         aur_pacman -Rns -- "${orphans[@]}" || true
     fi
+    # 都装上了就不用再留；没有装完的，记下是在这之后留着的
+    if (( ${#failed[@]} == 0 )); then aur_drop_shelf "$AUR_SHELF"; else touch -c -- "$AUR_SHELF"; fi
     (( ${#failed[@]} == 0 ))
+}
+
+aur_is_wanted() {
+    # aur_is_wanted NAME：它最后要装在系统里，不是只用于构建
+    jq -e --arg n "$1" 'any(.aur[].packages[]; .name == $n and .for != "build")' "$AUR_PLAN_FILE" >/dev/null
 }
 
 # --- 升级 ---
 
 aur_outdated() {
-    # stdout：每行 "包名 本机版本 AUR版本 情况"，只列要告诉用户的外来包；IgnorePkg 里的跳过。情况：
-    #   ok 有新版本；unreviewed 有新版本，但 VAUR 还没审查完；
-    #   unsafe:N VAUR 判为不安全，不升级；unchecked VAUR 没有，官方 AUR 又连不上；missing AUR 上查不到（-debug 是构建时附带的，本来就没有，不列）
-    local info status name local_ver remote source pat down=false
-    local -a names=() ignore=() ask=()
-    local -A have=() danger=()
-    while read -r name local_ver; do
-        [[ -n "$name" ]] || continue
-        have[$name]="$local_ver"
-        names+=("$name")
-    done < <(pacman -Qm)
-    (( ${#names[@]} )) || return 0
+    # AUR_OUTDATED：每项 "包名 本机版本 AUR版本 情况"，只列要告诉用户的外来包；IgnorePkg 里的跳过。情况：
+    #   ok 有新版本；unreviewed 有新版本，但 VAUR 还没审查完；unsafe:N VAUR 判为不安全，不升级；
+    #   unchecked 没能检查；missing AUR 上查不到（-debug 是构建时附带的，本来就没有，不列）
+    local name old new verdict danger pat json="$TMP_DIR/updates.json" down=false
+    local -a ignore=()
+    AUR_OUTDATED=()
+    aur_from
+    if ! aur_simaur updates --json "${AUR_FROM[@]}" > "$json" 2> "$TMP_DIR/simaur.err"; then
+        aur_said "$json" "$TMP_DIR/simaur.err"
+        return 1
+    fi
     mapfile -t ignore < <(pacman-conf IgnorePkg 2>/dev/null || true)
     ignore+=("${AUR_IGNORE[@]:-}")   # 命令行上的 --ignore
-    for name in "${!have[@]}"; do
+    while read -r name old new verdict danger; do
         for pat in "${ignore[@]}"; do
             # shellcheck disable=SC2053
-            if [[ -n "$pat" && "$name" == $pat ]]; then unset "have[$name]"; break; fi
+            [[ -z "$pat" || "$name" != $pat ]] || continue 2
         done
-    done
-    info=$(aur_rpc_info "${names[@]}") || return 1
-    ! jq -e 'any(.[]; .Source == "error")' <<< "$info" >/dev/null || down=true
-    # VAUR 没有、官方 AUR 有的，先问清楚是不是不安全
-    while IFS= read -r name; do [[ -z "${have[$name]:-}" ]] || ask+=("$name"); done \
-        < <(jq -r '.[] | select(.Source == "aur") | .Name' <<< "$info")
-    if (( ${#ask[@]} )); then
-        if status=$(aur_vaur_status "${ask[@]}"); then
-            while read -r name remote; do danger[$name]="$remote"; done \
-                < <(jq -r '.[] | select(.Status == "unsafe") | "\(.Name) \(.Score // "?")"' <<< "$status")
-        else
-            printf "${MSG[AUR_ERR_STATUS]}\n" "${ask[*]}" >&2
-            for name in "${ask[@]}"; do unset "have[$name]"; done
+        [[ "$verdict" != missing || "$name" != *-debug ]] || continue
+        # 从上游的最新提交构建的，构建之后才知道版本
+        [[ "$new" != . ]] || new="${MSG[UPG_LATEST]}"
+        if aur_is_vaur; then
+            case "$verdict" in
+                safe) verdict=ok ;;
+                new) verdict=unreviewed ;;
+                unsafe) verdict="unsafe:$danger" ;;
+                unknown) down=true ;;
+            esac
         fi
-    fi
-    if [[ "$AUR_FALLBACK" == true && -s "$(aur_unsafe_file)" ]]; then
-        while read -r name remote; do danger[$name]="$remote"; done < "$(aur_unsafe_file)"
-    fi
-    while IFS=$'\t' read -r name remote source; do
-        [[ -n "${have[$name]:-}" ]] || continue
-        if [[ "$remote" == - ]]; then
-            [[ "$name" != *-debug ]] || continue
-            if [[ "$down" == true ]]; then source=unchecked; else source=missing; fi
-            printf '%s %s - %s\n' "$name" "${have[$name]}" "$source"
-        elif [[ -n "${danger[$name]:-}" ]]; then
-            printf '%s %s %s unsafe:%s\n' "$name" "${have[$name]}" "$remote" "${danger[$name]}"
-        elif (( $(vercmp "$remote" "${have[$name]}") > 0 )); then
-            if [[ "$source" == aur ]]; then source=unreviewed; else source=ok; fi
-            printf '%s %s %s %s\n' "$name" "${have[$name]}" "$remote" "$source"
+        if [[ "$verdict" == unknown ]]; then
+            danger=""
+            if [[ "$down" == true || "$AUR_FALLBACK" == true ]]; then danger=$(aur_known_danger "$name"); fi
+            verdict="${danger:+unsafe:$danger}"
         fi
-    done < <(jq -r '(.[] | select(.Name != "") | [.Name, .Version, .Source // "-"]), (($ARGS.positional - map(.Name))[] | [., "-", "-"]) | @tsv' --args -- "${names[@]}" <<< "$info")
+        AUR_OUTDATED+=("$name $old $new ${verdict:-ok}")
+    done < <(jq -r '(.updates[] | [.name, .old, if .moving then "." else .new end, .verdict, (if .danger == 0 then "?" else .danger end)]),
+        (.missing[] | [., "-", "-", "missing"]), (.unchecked[] | [., "-", "-", "unchecked"]) | join(" ")' "$json")
+    if [[ "$down" == true ]]; then
+        # 问不到 VAUR，这次运行不再问它
+        printf '\n%b\n' "${MSG[AUR_FALLBACK]}" >&2
+        AUR_URL="$AUR_OFFICIAL_URL" AUR_FALLBACK=true AUR_SOURCE_CHECKED=true
+    fi
 }
 
 # --- pac -S / -Ss / -Sc 用到的查询和清理 ---
@@ -1129,10 +924,10 @@ aur_search() {
 }
 
 aur_clean_cache() {
-    # aur_clean_cache ALL：问过以后清掉构建目录；ALL=true（-Scc）时连同下载的源码和包列表
+    # aur_clean_cache ALL：问过以后清掉没有装完的软件包；ALL=true（-Scc）时连同下载的源码、simaur 的缓存和包列表
     local all="$1" answer="" size p
     local -a paths=("$AUR_BUILD_ROOT") found=()
-    [[ "$all" != true ]] || paths+=("$AUR_SRC_ROOT" "$CACHE_DIR"/aur_packages*.gz.txt* "$(aur_unsafe_file)"* "$CACHE_DIR"/list.*)
+    [[ "$all" != true ]] || paths+=("$AUR_SRC_ROOT" "$CACHE_DIR/simaur" "$CACHE_DIR"/aur_packages*.gz.txt* "$(aur_unsafe_file)"* "$CACHE_DIR"/list.*)
     for p in "${paths[@]}"; do [[ -e "$p" ]] && found+=("$p"); done
     if (( ${#found[@]} == 0 )); then
         echo "${MSG[AUR_CLEAN_EMPTY]}"
@@ -1146,7 +941,6 @@ aur_clean_cache() {
     printf "\n${MSG[AUR_CLEAN_ASK]}" "$size"
     pac_read answer || answer=n
     case "${answer:-Y}" in y|Y|yes|YES) ;; *) return 0 ;; esac
-    # Go 的模块缓存是只读目录，不先加上写权限删不掉
     chmod -R u+w -- "${found[@]}" 2>/dev/null || true
     rm -rf -- "${found[@]}"
 }
