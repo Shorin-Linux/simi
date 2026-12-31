@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn it_can_only_write_where_it_may() {
         let Some(d) = room() else { return };
-        let (_, out) = sh(d.path(), "for f in /build/recipe /usr /etc /build/from; do touch $f/x 2>/dev/null && echo $f; done; mv /build/from /build/y 2>/dev/null || rmdir /build/from 2>/dev/null || echo stays; ls /proc/$$/fd | tr '\\n' ' '").unwrap();
+        let (_, out) = sh(d.path(), "for f in /build/recipe /usr /etc /build/from; do touch $f/x 2>/dev/null && echo $f; done; mv /build/from /build/y 2>/dev/null || rmdir /build/from 2>/dev/null || echo stays; ls /proc/$$/fd > /build/from/x; cat /build/from/x").unwrap();
         assert_eq!(out.split_whitespace().collect::<Vec<_>>().join(" ").replace(" 255", ""), "/etc /build/from stays 0 1 2");
         assert!(d.path().join("from/x").exists() && fs::read_dir(d.path()).unwrap().count() == 2);
     }
