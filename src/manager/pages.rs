@@ -207,7 +207,7 @@ pub fn leave(s: &Manager, p: &mut Painter, k: f32, l: &Tone, (w, h): (f32, f32),
                 let (rest, hot) = (folded(along.len()), s.ui.is_hot("all"));
                 let some = if v.all || rest == 0 { &along[..] } else { &along[..FEW] };
                 let more = (rest > 0).then(|| row().w_full().child(el().grow(1.0)).child(lit(s, l, "all", (0.0, 0.0), 7.0, row().key("all").h(26.0).px(8.0).radius(7.0).center_y().fill(if hot { l.hover } else { [0; 4] }).on_press(Act::Whole).child(small(if v.all { tr("Show less", "收起").into() } else { trf!("{rest} more", "还有 {rest} 个") }, if hot { l.ink } else { l.mute }))).pin(None, Some(0.0), Some(-8.0), None)).h(LINE));
-                e = e.child(facts(l, vec![(tr("Also uninstalled", "一同卸载"), col().grow(1.0).child(names(some, 99, l)).children(more))]));
+                e = e.child(facts(l, vec![(tr("Also uninstalls", "一同卸载"), col().grow(1.0).child(names(some, 99, l)).children(more))]));
             }
             if !left.is_empty() {
                 let home = qingqi::home();
@@ -233,7 +233,7 @@ pub fn asked(s: &Manager) -> Vec<(&'static str, &'static str, Kindly, Act)> { s.
 /// Several are to go, and take others along.
 pub fn many(s: &Manager, l: &Tone, h: f32, c: El) -> El {
     let Some(m) = s.many.first() else { return c };
-    c.child(text(count!(m.count(), "Uninstall {} package?", "Uninstall {} packages?", "卸载 {} 个软件？", m.count()), HEAD, l.ink).bold().line(21.6)).children((!m.along.is_empty()).then(|| facts(l, vec![(tr("Also uninstalled", "一同卸载"), names(&m.along, (((h - REST) / LINE) as usize).max(3), l).grow(1.0))]))).children(m.spare.iter().flat_map(|(v, on)| spare(s, l, v, *on))).child(ends(s, l, asked(s)))
+    c.child(text(count!(m.count(), "Uninstall {} package?", "Uninstall {} packages?", "卸载 {} 个软件？", m.count()), HEAD, l.ink).bold().line(21.6)).children((!m.along.is_empty()).then(|| facts(l, vec![(tr("Also uninstalls", "一同卸载"), names(&m.along, (((h - REST) / LINE) as usize).max(3), l).grow(1.0))]))).children(m.spare.iter().flat_map(|(v, on)| spare(s, l, v, *on))).child(ends(s, l, asked(s)))
 }
 
 #[cfg(test)]
