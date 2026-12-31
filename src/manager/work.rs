@@ -157,7 +157,12 @@ impl<F: Fn(News)> Worker<F> {
 fn sweep(cache: &Path) {
     qingqi::process::TempDir::sweep(cache);
     simaur::sweep(&super::recipe::room(cache));
-    for e in std::fs::read_dir(cache).into_iter().flatten().flatten() {
+    halves(cache);
+    // Tests have no business with anybody's settings.
+    if !cfg!(test) { halves(&qingqi::config_dir().join("simi")); }
+}
+fn halves(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name();
         let whose = name.to_str().and_then(|n| n.strip_suffix(".part")?.rsplit_once('.')?.1.parse::<u32>().ok());
         if whose.is_some_and(|p| !Path::new("/proc").join(p.to_string()).exists()) { std::fs::remove_file(e.path()).ok(); }
