@@ -37,8 +37,8 @@ use std::sync::{Arc, Mutex};
 
 /// More would only be faster if many threads asked for memory all the time.
 const HEAPS: i32 = 2;
-/// The window, until it's closed.
-pub fn run() {
+/// The window, until it's closed. It may come to the front with the token.
+pub fn run(token: Option<String>) {
     // Nobody else of this user's may look over our shoulder.
     // SAFETY: only tells the kernel.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0); }
@@ -65,6 +65,7 @@ pub fn run() {
     let lanes = s.lanes.clone();
     let r = qingqi::window::run("simi-manager", "软件管理", None, whole(view::SIZE), whole(view::LEAST), &family, |w| {
         *waker.lock().unwrap() = Some(w.waker());
+        if token.is_some() { w.activate(token.as_deref()); }
         // What was sent before there was one.
         w.waker().wake();
         state::Manager::new(theme, s.prefs, pics, w.waker(), (s.to, s.from), (Some(s.work), Some(s.lanes)), s.cache, began)

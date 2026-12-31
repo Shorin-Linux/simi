@@ -72,7 +72,9 @@ simi，软件管理和软件安装器
 
 fn main() {
     qingqi::set_name("simi");
-    let Some(mut a) = std::env::args_os().nth(1) else { return manager::run() };
+    // Before there are threads, or programs that would find it too.
+    let token = qingqi::apps::own_token();
+    let Some(mut a) = std::env::args_os().nth(1) else { return manager::run(token) };
     match a.to_str() {
         Some("-h" | "--help") => { use std::io::Write; std::io::stdout().write_all(HELP.as_bytes()).ok(); return }
         Some("--read") => return read::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
@@ -87,12 +89,10 @@ fn main() {
         Some("--icon") => { shut::shut_in(shut::Needs::Nothing); return pictures::serve(true, |_| None) }
         Some("--thumbnail") => std::process::exit(thumb::make(std::env::args_os().skip(2)).map_or(1, |()| 0)),
         Some("-V" | "--version") => return println!("simi {}", option_env!("SIMI_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))),
-        Some("--") => { let Some(f) = std::env::args_os().nth(2) else { return manager::run() }; a = f; }
+        Some("--") => { let Some(f) = std::env::args_os().nth(2) else { return manager::run(token) }; a = f; }
         _ if a.as_encoded_bytes().starts_with(b"-") => { eprintln!("simi: 没有这个选项：{}\n用 simi --help 查看用法。", a.to_string_lossy()); std::process::exit(2) }
         _ => {}
     }
-    // Before there are threads, or programs that would find it too.
-    let token = qingqi::apps::own_token();
     let link = flat::link(&a.to_string_lossy());
     // Kept to the end, whatever is still going on without a window.
     let _place = if link.is_some() { let Some(p) = flat::place_for(&a.to_string_lossy()) else { return }; p } else { None };
