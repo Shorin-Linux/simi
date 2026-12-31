@@ -54,7 +54,8 @@ select_aur() {
     export FAKE_FZF
 }
 
-plain() { sed $'s/\033\\[[0-9;]*[a-zA-Z]//g; s/\r//g'; }
+# 没有颜色的输出，也没有系统里没有 zh_CN.UTF-8 时 bash 自己的警告（CI 的容器里就没有）
+plain() { sed $'s/\033\\[[0-9;]*[a-zA-Z]//g; s/\r//g; /^bash: warning: setlocale: /d'; }
 
 ok() { echo "  通过  $1"; }
 bad() {
