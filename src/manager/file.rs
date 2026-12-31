@@ -50,6 +50,7 @@ impl File {
     pub fn flat(&self) -> Option<String> { match &self.page { Page::Flat(Some(o)) => Some(o.name.clone()), Page::Match(o) if o.flat.is_some() => Some(o.name.clone()), _ => None } }
     /// What fits instead, if a repository has it.
     pub fn targets(&self) -> Option<Vec<String>> { match &self.page { Page::Match(o) if o.flat.is_none() && o.recipes.is_empty() && !o.targets.is_empty() => Some(o.targets.clone()), _ => None } }
+    pub fn is_open(&self) -> bool { self.file.is_some() }
     pub fn is_image(&self) -> bool { matches!(self.page, Page::Image) }
     /// The AppImage with all that was found out about it, and what's missing for it to start.
     pub fn take_image(&mut self) -> Option<(Box<Program>, Option<&'static str>)> {

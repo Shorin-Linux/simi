@@ -18,7 +18,7 @@ path = "src/root/main.rs"
 [dependencies]
 libc = "0.2"
 # The toolkit, and the commit it's taken from.
-qingqi = { git = "https://github.com/Shorin-Linux/qingqi", rev = "5a9a977fecc5a5d03ac616d064ab3f126d007fe9" }
+qingqi = { git = "https://github.com/Shorin-Linux/qingqi", rev = "9ab07d297bfc3440bbf093813c2c5c089dc284a5" }
 # What the AUR takes: what a package needs, its recipe, and building it.
 simaur = { git = "https://github.com/Shorin-Linux/simaur", rev = "91f8ced77d62980ccfeefc6bd24dfe4b5396dcdd" }
 rustix = { version = "1.1.7", features = ["fs", "process"] }

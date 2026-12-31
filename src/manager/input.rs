@@ -14,7 +14,7 @@ use qingqi::font::Style;
 use qingqi::paint::{Painter, Pixels};
 use qingqi::scroll::Scroll;
 use qingqi::way::Way;
-use qingqi::window::{AROUND, Button, Cursor, Event, Popup, Program, Side, Window};
+use qingqi::window::{AROUND, Button, Cursor, Event, Popup, Program, Side, Take, Window};
 
 use super::menu::{self, Cmd};
 use super::pics::Pics;
@@ -524,10 +524,17 @@ impl Program for Manager {
             Event::Data(_, Some(d)) => { if !self.pasted(&String::from_utf8_lossy(&d)) { return; } self.wrote(); }
             Event::DragOver(..) => { if self.dropping { return; } self.menu = None; self.dropping = true; }
             Event::DragLeave => self.dropping = false,
-            Event::Dropped { uris, .. } => { self.dropping = false; if let Some(p) = uris.lines().find_map(|l| qingqi::from_uri(l.trim())) { self.dropped(p); } }
+            Event::Dropped { uris, land, .. } => {
+                self.dropping = false;
+                if let Some(p) = uris.lines().find_map(|l| qingqi::from_uri(l.trim())) {
+                    self.dropped(p);
+                    // Once it's open, its source may do with it what it wants. If it can't be opened, nothing came of the drag.
+                    if self.file.as_ref().is_some_and(|f| f.is_open()) { land.done(Take::Copy); }
+                }
+            }
             Event::Dismissed(id) => if let Some(m) = &mut self.menu { if id == view::menu_id(m, true) { self.menu = None; } else if m.sub.is_some() { m.sub = None; } self.ui.light(None); self.ui.hint.over(None); },
             Event::Close => return w.close(),
-            Event::Up { .. } | Event::Mods(_) | Event::Released | Event::Focus(_) | Event::Data(..) | Event::DragEnd => return,
+            Event::Up { .. } | Event::Mods(_) | Event::Released | Event::Focus(_) | Event::Data(..) | Event::DragFiles | Event::DragEnd | Event::DragDone => return,
         }
         self.ask_next();
         self.check_picks();
