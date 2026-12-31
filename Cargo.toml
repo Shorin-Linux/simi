@@ -20,7 +20,7 @@ libc = "0.2"
 # The toolkit, and the commit it's taken from.
 qingqi = { git = "https://github.com/Shorin-Linux/qingqi", rev = "9ab07d297bfc3440bbf093813c2c5c089dc284a5" }
 # What the AUR takes: what a package needs, its recipe, and building it.
-simaur = { git = "https://github.com/Shorin-Linux/simaur", rev = "e2006439a3a580891bc070389e924a872cdfbcca" }
+simaur = { git = "https://github.com/Shorin-Linux/simaur", rev = "a50a4493c2f50ea8ff17d0205ef5e323b19dc2d3" }
 rustix = { version = "1.1.7", features = ["fs", "process"] }
 
 [dev-dependencies]
