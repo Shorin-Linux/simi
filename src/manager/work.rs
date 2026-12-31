@@ -30,6 +30,7 @@ pub enum Ask {
 pub enum News {
     /** Everything there is now. The list may be missing, but what's installed never is. */ Stock(Box<Stock>, bool),
     /** That's all for now. True if it isn't known whether there's anything newer. */ Done(bool), /** What was done just now is in there. */ Over,
+    /** Whether software from the AUR is missing in the list that's still being fetched. */ Short(bool),
 }
 
 const LIST: &str = "programs";
@@ -41,7 +42,7 @@ const BUSY: Duration = Duration::from_millis(400);
 struct Hands { fetch: fn(&Path, Aur, &dyn Fn()) -> bool, make: fn(&Path, Aur) -> bool, look: fn(&Path, Duration, bool) -> Fresh }
 const HANDS: Hands = Hands { fetch: fetch::lists, make: gather, look: fresh::look };
 
-struct Worker<F: Fn(News)> { cache: PathBuf, aur: Aur, /** Whether projects are asked for their last state. */ projects: bool, tell: F, hands: Hands, /** Of the list the window has. */ stamp: Option<u64>, /** Of what's installed as the window knows it. */ own: Vec<(i64, i64)>, /** For what's done meanwhile. */ me: mpsc::Sender<Ask>, /** Whose lists are coming just now, and what else was asked for since. */ comes: Option<Aur>, then: Option<Duration>, /** The list is being made, and has to be made again after that. */ makes: bool, again: bool, /** The same for what's newer, with how old it may be. */ looks: bool, after: Option<Duration>, fresh: Fresh }
+struct Worker<F: Fn(News)> { cache: PathBuf, aur: Aur, /** The window was told that some of it is missing. */ short: bool, /** Whether projects are asked for their last state. */ projects: bool, tell: F, hands: Hands, /** Of the list the window has. */ stamp: Option<u64>, /** Of what's installed as the window knows it. */ own: Vec<(i64, i64)>, /** For what's done meanwhile. */ me: mpsc::Sender<Ask>, /** Whose lists are coming just now, and what else was asked for since. */ comes: Option<Aur>, then: Option<Duration>, /** The list is being made, and has to be made again after that. */ makes: bool, again: bool, /** The same for what's newer, with how old it may be. */ looks: bool, after: Option<Duration>, fresh: Fresh }
 
 /// Starts it. What comes of it is told on that thread.
 pub fn start(cache: PathBuf, aur: Aur, projects: bool, tell: impl Fn(News) + Send + 'static) -> mpsc::Sender<Ask> { with(cache, aur, projects, HANDS, tell) }
@@ -49,7 +50,7 @@ fn with(cache: PathBuf, aur: Aur, projects: bool, hands: Hands, tell: impl Fn(Ne
     let (to, from) = mpsc::channel();
     let me = to.clone();
     std::thread::spawn(move || {
-        let mut w = Worker { fresh: Fresh::kept(&cache), cache, aur, projects, tell, hands, stamp: None, own: vec![], me, comes: None, then: None, makes: false, again: false, looks: false, after: None };
+        let mut w = Worker { fresh: Fresh::kept(&cache), cache, aur, short: false, projects, tell, hands, stamp: None, own: vec![], me, comes: None, then: None, makes: false, again: false, looks: false, after: None };
         while let Ok(a) = from.recv() { w.go(a); }
     });
     to
@@ -59,7 +60,7 @@ impl<F: Fn(News)> Worker<F> {
     /// None of it takes long: whoever installs something mustn't wait for the network, nor for a list that has no end.
     fn go(&mut self, a: Ask) {
         match a {
-            Ask::Open => self.show(),
+            Ask::Open => { self.lacks(); self.show(); }
             Ask::Aur(a) => self.aur = a,
             Ask::Over => { self.show(); (self.tell)(News::Over); }
             Ask::Look => {
@@ -72,6 +73,7 @@ impl<F: Fn(News)> Worker<F> {
             }
             Ask::Renew(age) => {
                 if self.comes.is_none() && !self.makes && !self.looks { sweep(&self.cache); }
+                self.lacks();
                 self.gather();
                 let old = fetch::lists_are_old(&self.cache, self.aur, age);
                 // On a slow network they'd get into each other's way, and at the very first start the list matters more.
@@ -91,7 +93,7 @@ impl<F: Fn(News)> Worker<F> {
             Ask::Fetched(new) => {
                 self.comes = None;
                 self.look_now();
-                if new { self.gather(); }
+                if new { self.gather(); } else { self.short(false); }
                 if let Some(age) = self.then.take() { return self.go(Ask::Renew(age)); }
                 self.done();
             }
@@ -106,11 +108,13 @@ impl<F: Fn(News)> Worker<F> {
             Ask::Made(new) => {
                 self.makes = false;
                 if new { self.show(); }
-                if std::mem::take(&mut self.again) { self.gather(); }
+                if std::mem::take(&mut self.again) { self.gather(); } else if self.comes.is_none() { self.short(false); }
                 self.done();
             }
         }
     }
+    fn short(&mut self, on: bool) { if std::mem::replace(&mut self.short, on) != on { (self.tell)(News::Short(on)); } }
+    fn lacks(&mut self) { if fetch::is_short(&self.cache, self.aur) { self.short(true); } }
     fn done(&self) { if self.comes.is_none() && !self.makes && !self.looks { (self.tell)(News::Done(self.fresh.missed)); } }
     fn show(&mut self) {
         self.own = own::stamp();
@@ -217,10 +221,12 @@ mod tests {
         let w = with(d.path().into(), Aur::Vaur, true, hands, move |n| { to.send(n).ok(); });
         for _ in 0..4 { w.send(Ask::Renew(Duration::ZERO)).unwrap(); }
         for a in [Ask::Look, Ask::Over] { w.send(a).unwrap(); }
-        assert!(matches!(from.recv_timeout(LONGEST).unwrap(), News::Stock(..)));
+        assert!(matches!([from.recv_timeout(LONGEST).unwrap(), from.recv_timeout(LONGEST).unwrap()], [News::Short(true), News::Stock(..)]));
         while !matches!(from.recv_timeout(LONGEST).unwrap(), News::Over) {}
         drop(long);
-        while !matches!(from.recv_timeout(LONGEST).unwrap(), News::Done(false)) {}
+        let mut whole = false;
+        loop { match from.recv_timeout(LONGEST).unwrap() { News::Short(on) => { assert!(!on && !whole); whole = true; } News::Done(false) => break, _ => {} } }
+        assert!(whole);
         // Made once at first, and again as something was asked for meanwhile or had come.
         assert!(FETCHED.load(SeqCst) == 1 && (2..=3).contains(&MADE.load(SeqCst)) && LOOKED.load(SeqCst) == 2, "{FETCHED:?} {MADE:?} {LOOKED:?}");
         assert!(from.recv_timeout(Duration::from_millis(100)).is_err());
@@ -249,7 +255,9 @@ mod tests {
         let (to, from) = mpsc::channel();
         let w = with(d.path().into(), Aur::Vaur, true, hands, move |n| { to.send(n).ok(); });
         w.send(Ask::Renew(Duration::ZERO)).unwrap();
-        let shown = || assert!(matches!(from.recv_timeout(Duration::from_secs(60)).unwrap(), News::Stock(..)));
+        let next = || from.recv_timeout(Duration::from_secs(60)).unwrap();
+        let shown = || assert!(matches!(next(), News::Stock(..)));
+        assert!(matches!(next(), News::Short(true)));
         shown();
         assert_eq!(*DONE.lock().unwrap(), ["made"]);
         go.send(()).unwrap();
@@ -260,8 +268,27 @@ mod tests {
         // It isn't over yet.
         assert!(from.recv_timeout(Duration::from_millis(100)).is_err());
         go.send(()).unwrap();
-        while !matches!(from.recv_timeout(Duration::from_secs(60)).unwrap(), News::Done(_)) {}
+        // Only once it's in the list there's no more to come.
+        let mut said = vec![];
+        loop { match next() { News::Stock(..) => said.push("list"), News::Short(false) => said.push("whole"), News::Done(_) => break, _ => said.push("?") } }
+        assert_eq!(said, ["list", "whole"]);
         assert_eq!(DONE.lock().unwrap().iter().filter(|s| **s == "looked").count(), 1);
+    }
+    /// If nothing comes, nobody goes on waiting for it, though the updates are still being looked for. With the lists there nobody waits at all.
+    #[test]
+    fn it_isnt_waited_for_in_vain() {
+        let d = tempfile::tempdir().unwrap();
+        let hands = Hands { fetch: |_, _, _| false, make: |_, _| false, look: |_, _, _| Fresh::default() };
+        let said = |d: &Path| {
+            let (to, from) = mpsc::channel();
+            let w = with(d.into(), Aur::Vaur, true, hands, move |n| { to.send(n).ok(); });
+            for a in [Ask::Open, Ask::Renew(Duration::ZERO)] { w.send(a).unwrap(); }
+            let mut v = vec![];
+            loop { match from.recv_timeout(Duration::from_secs(60)).unwrap() { News::Short(on) => v.push(on), News::Done(_) => return v, _ => {} } }
+        };
+        assert_eq!(said(d.path()), [true, false]);
+        for l in Aur::Vaur.lists() { std::fs::write(d.path().join(l), "x").unwrap(); }
+        assert!(said(d.path()).is_empty());
     }
     /// Damaged or cut short, it's as if there was none, and what's installed is there all the same.
     #[test]
@@ -272,6 +299,7 @@ mod tests {
             let (to, from) = mpsc::channel();
             let w = start(d.path().into(), Aur::Vaur, true, move |n| { to.send(n).ok(); });
             w.send(Ask::Open).unwrap();
+            assert!(matches!(from.recv_timeout(Duration::from_secs(20)).unwrap(), News::Short(true)));
             let News::Stock(s, there) = from.recv_timeout(Duration::from_secs(20)).unwrap() else { panic!() };
             assert!(!there && s.len() == s.own.len());
         }

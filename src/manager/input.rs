@@ -1027,6 +1027,30 @@ pub mod tests {
         assert!(s.now().is_none() && s.chosen.is_empty() && s.items.is_empty());
     }
 
+    /// Not to be found is something else than not there yet, but what's installed is known.
+    #[test]
+    fn what_comes_yet_is_not_missing() {
+        let mut p = Painter::new("sans-serif");
+        let mut s = manager(View::Cards);
+        let mut says = |s: &mut Manager, t: Tab| {
+            fn texts(e: &El, v: &mut Vec<String>) { v.extend(e.text.as_ref().map(|t| t.text.to_string())); for k in &e.kids { texts(k, v); } }
+            s.go(t);
+            s.words.insert("nothing-is-called-so");
+            s.typed();
+            s.settle();
+            assert!(s.items.is_empty());
+            let (mut v, room) = (vec![], Room::of(1100.0, 680.0, s));
+            texts(&view::view(s, &mut p, 1.0, (1100.0, 680.0), &room, None), &mut v);
+            (v.iter().any(|t| t == "正在获取 AUR 软件"), v.iter().any(|t| t == "没有找到软件"))
+        };
+        for (n, on) in [(Tab::Get(0), true), (Tab::Get(8), true), (Tab::Has, false)] {
+            s.take(Msg::News(News::Short(true)));
+            assert_eq!(says(&mut s, n), (on, !on));
+            s.take(Msg::News(News::Short(false)));
+            assert_eq!(says(&mut s, n), (false, true));
+        }
+    }
+
     #[test]
     fn what_is_installed_is_not_all() {
         let mut s = manager(View::List);

@@ -56,6 +56,9 @@ pub fn lists_are_old(cache: &Path, aur: Aur, age: Duration) -> bool { aur.lists(
 /// Nothing is there yet for this AUR, not even something instead.
 pub fn is_first(cache: &Path, aur: Aur) -> bool { !aur.lists().iter().chain(Aur::Official.lists()).any(|l| cache.join(l).is_file()) }
 
+/// Some of what this AUR has isn't known yet, nor from another's list.
+pub fn is_short(cache: &Path, aur: Aur) -> bool { !aur.lists().iter().all(|l| cache.join(l).is_file()) && !Aur::Official.lists().iter().all(|l| cache.join(l).is_file()) }
+
 /// Fetches the lists of the AUR again, and says it at `early` when the first of several is there. True if something has changed, even if not all of it came. What's missing is asked for with the next start.
 pub fn lists(cache: &Path, aur: Aur, early: &dyn Fn()) -> bool {
     let mut new = false;
@@ -342,10 +345,14 @@ mod tests {
     fn the_first_time_is_known() {
         let d = tempfile::tempdir().unwrap();
         assert!(is_first(d.path(), Aur::Vaur) && is_first(d.path(), Aur::Official));
+        assert!(is_short(d.path(), Aur::Vaur) && is_short(d.path(), Aur::Official));
         std::fs::write(d.path().join("vaur.json.gz"), "x").unwrap();
         assert!(!is_first(d.path(), Aur::Vaur) && is_first(d.path(), Aur::Official));
+        // The rest of it isn't there.
+        assert!(is_short(d.path(), Aur::Vaur));
         std::fs::rename(d.path().join("vaur.json.gz"), d.path().join("aur.json.gz")).unwrap();
         assert!(!is_first(d.path(), Aur::Vaur) && !is_first(d.path(), Aur::Official));
+        assert!(!is_short(d.path(), Aur::Vaur) && !is_short(d.path(), Aur::Official));
     }
     /// SIMI=<program> SIMI_CACHE=<folder> cargo test --release -p simi -- --ignored --nocapture really_fetches
     #[test]

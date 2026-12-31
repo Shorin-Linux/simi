@@ -275,6 +275,7 @@ fn none(s: &Manager, l: &Tone) -> Vec<El> {
     if s.blank { return vec![]; }
     if s.is_early() { return wait("正在读取软件列表"); }
     if s.is_searching() {
+        if s.short && s.tab != Tab::Has { return wait("正在获取 AUR 软件"); }
         let mut v = say("没有找到软件");
         if s.tab == Tab::Has { v.extend([el().h(14.0), button(s, l, "wider", "搜索全部软件", Kindly::Plain, Act::Wider)]); }
         return v;

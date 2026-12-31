@@ -64,7 +64,7 @@ struct Stay { seen: Vec<u32>, from: usize, cols: usize }
 
 pub struct Manager {
     pub theme: Theme, pub tone: Tone, pub pics: Pics, pub prefs: Prefs, pub stock: Stock,
-    /** Nothing has been read yet, or only what's installed. */ pub blank: bool, pub bare: bool, /** Something is being fetched or made. */ pub busy: bool, /** It isn't known whether there's anything newer. */ pub missed: bool,
+    /** Nothing has been read yet, or only what's installed. */ pub blank: bool, pub bare: bool, /** Something is being fetched or made. */ pub busy: bool, /** It isn't known whether there's anything newer. */ pub missed: bool, /** Software from the AUR is missing in the list, and on its way. */ pub short: bool,
     pub tab: Tab, pub words: TextEdit, pub finding: bool, /** What's searched for. */ pub sought: Vec<String>,
     /** What the list shows, and whether that has to be worked out again. */ pub items: Vec<u32>, stale: bool, /** Counts the lists, so that a frame knows whether it's still the same. */ pub turns: u32, /** The next list begins at its top. */ pub top: bool, /** What was in sight when another list came. */ stay: Option<Stay>, /** From which place in the list to which that went. */ pub shift: Option<(usize, usize)>,
     /** The one that's shown at the right, as it is in the list. */ pub at: Option<u32>, /** Sources that were chosen instead of the first. */ picked: HashMap<u32, u32>,
@@ -82,7 +82,7 @@ impl Manager {
     pub fn new(theme: Theme, prefs: Prefs, helpers: (Pictures, Pictures), waker: Waker, (to, from): (mpsc::Sender<Msg>, mpsc::Receiver<Msg>), (work, lanes): (Option<mpsc::Sender<Ask>>, Option<Arc<Lanes>>), cache: PathBuf, began: std::time::Instant) -> Self {
         let ui = super::input::Ui::new(&prefs, began);
         Manager {
-            picks: Default::default(), tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helpers), theme, prefs, stock: Stock::new(nothing(), vec![], Default::default()), blank: true, bare: true, busy: true, missed: false, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false, stay: None, shift: None,
+            picks: Default::default(), tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helpers), theme, prefs, stock: Stock::new(nothing(), vec![], Default::default()), blank: true, bare: true, busy: true, missed: false, short: false, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false, stay: None, shift: None,
             at: None, picked: HashMap::new(), chosen: vec![], gone: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, setup: None, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: vec![], reading: None, seen: vec![], judged: vec![], cache, to, from, waker, focus: Focus::default(), work, menus: Cell::new(0),
         }
     }
@@ -101,6 +101,7 @@ impl Manager {
         match m {
             Msg::News(News::Stock(s, there)) => self.turn_to(*s, !there),
             Msg::News(News::Over) => self.settle_tasks(),
+            Msg::News(News::Short(on)) => self.short = on,
             Msg::Job(id, n) => self.job_news(id, n),
             Msg::Looked(l) => self.looked(l),
             Msg::News(News::Done(missed)) => { self.stale |= self.is_early(); (self.busy, self.missed) = (false, missed); self.gone.clear(); }
