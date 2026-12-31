@@ -93,7 +93,7 @@ impl<F: Fn(News)> Worker<F> {
             Ask::Fetched(new) => {
                 self.comes = None;
                 self.look_now();
-                if new { self.gather(); } else { self.short(false); }
+                if new { self.gather(); }
                 if let Some(age) = self.then.take() { return self.go(Ask::Renew(age)); }
                 self.done();
             }
@@ -108,14 +108,19 @@ impl<F: Fn(News)> Worker<F> {
             Ask::Made(new) => {
                 self.makes = false;
                 if new { self.show(); }
-                if std::mem::take(&mut self.again) { self.gather(); } else if self.comes.is_none() { self.short(false); }
+                if std::mem::take(&mut self.again) { self.gather(); }
                 self.done();
             }
         }
     }
     fn short(&mut self, on: bool) { if std::mem::replace(&mut self.short, on) != on { (self.tell)(News::Short(on)); } }
     fn lacks(&mut self) { if fetch::is_short(&self.cache, self.aur) { self.short(true); } }
-    fn done(&self) { if self.comes.is_none() && !self.makes && !self.looks { (self.tell)(News::Done(self.fresh.missed)); } }
+    /// Says what's over, however it ended: there may have been nothing to make anew.
+    fn done(&mut self) {
+        if self.comes.is_some() || self.makes { return; }
+        self.short(false);
+        if !self.looks { (self.tell)(News::Done(self.fresh.missed)); }
+    }
     fn show(&mut self) {
         self.own = own::stamp();
         let read = std::thread::spawn(own::all);
@@ -182,6 +187,8 @@ pub fn popular(cache: PathBuf, tell: impl FnOnce(Result<Vec<super::stock::Liked>
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use super::super::shelf;
     use super::*;
 
     #[test]
@@ -273,6 +280,33 @@ mod tests {
         loop { match next() { News::Stock(..) => said.push("list"), News::Short(false) => said.push("whole"), News::Done(_) => break, _ => said.push("?") } }
         assert_eq!(said, ["list", "whole"]);
         assert_eq!(DONE.lock().unwrap().iter().filter(|s| **s == "looked").count(), 1);
+    }
+    /// What was made of the first part may be all there is, whether that's known before the rest has failed or only afterwards.
+    #[test]
+    fn a_first_part_that_stays_alone_is_enough() {
+        fn fetch(c: &Path, _: Aur, early: &dyn Fn()) -> bool {
+            // Only once there's a list without it.
+            while !c.join(LIST).is_file() { std::thread::sleep(Duration::from_millis(1)); }
+            std::fs::write(c.join("vaur.json.gz"), "x").unwrap();
+            early();
+            true
+        }
+        fn make(c: &Path, aur: Aur) -> bool { std::fs::write(c.join(LIST), shelf::write(From { cache: c.into(), ..From::here(aur) }.stamp(), &[], &[], &Default::default())).is_ok() }
+        let (made, came, fetched) = (|a: &Ask| matches!(a, Ask::Made(_)), |a: &Ask| matches!(a, Ask::Came), |a: &Ask| matches!(a, Ask::Fetched(_)));
+        for order in [[made, came, made, fetched], [made, came, fetched, made]] as [[fn(&Ask) -> bool; 4]; 2] {
+            let (d, said) = (tempfile::tempdir().unwrap(), RefCell::new(vec![]));
+            let (me, from) = mpsc::channel();
+            let tell = |n| if let News::Short(on) = n { said.borrow_mut().push(on); };
+            let mut w = Worker { fresh: Fresh::default(), cache: d.path().into(), aur: Aur::Vaur, short: false, projects: false, tell, hands: Hands { fetch, make, look: |_, _, _| Fresh::default() }, stamp: None, own: vec![], me, comes: None, then: None, makes: false, again: false, looks: false, after: None };
+            w.go(Ask::Renew(Duration::ZERO));
+            let mut there: Vec<Ask> = vec![];
+            for is in order {
+                assert_eq!(*said.borrow(), [true]);
+                let i = loop { if let Some(i) = there.iter().position(is) { break i; } there.push(from.recv_timeout(Duration::from_secs(60)).unwrap()); };
+                w.go(there.remove(i));
+            }
+            assert_eq!(*said.borrow(), [true, false]);
+        }
     }
     /// If nothing comes, nobody goes on waiting for it, though the updates are still being looked for. With the lists there nobody waits at all.
     #[test]
