@@ -9,7 +9,7 @@ use qingqi::el::Grip;
 use qingqi::fade::Fade;
 use qingqi::font::Fonts;
 use qingqi::hint::{About, Hint};
-use qingqi::keys::Key;
+use qingqi::keys::{Key, Mods};
 use qingqi::font::Style;
 use qingqi::paint::{Painter, Pixels};
 use qingqi::scroll::Scroll;
@@ -377,10 +377,16 @@ impl Manager {
         let (act, done) = self.side_key(&k, m, w.is_repeat(), end);
         if let Some(a) = act { self.act(a, w); }
         if done { return; }
+        if !self.list_key(&k, m, w.is_repeat(), end) { self.write_key(&k, w); }
+        if self.chosen.is_empty() { self.full = false; }
+    }
+    /// Keys for what the list shows. Any other is for the search, which this says.
+    fn list_key(&mut self, k: &Key, m: Mods, held: bool, end: bool) -> bool {
         // What's asked there comes first.
-        if k == Key::Enter && !w.is_repeat() {
-            if let Some((id, ask)) = self.shown_task().and_then(|t| match &t.at { At::Ask(_) => Some((t.id, true)), At::Decide(d) => d.is_calm().then_some((t.id, true)), At::Failed(_) => Some((t.id, false)), _ => None }) { return if ask { self.agree_task(id) } else { self.again(id) }; }
+        if *k == Key::Enter && !held {
+            if let Some((id, ask)) = self.shown_task().and_then(|t| match &t.at { At::Ask(_) => Some((t.id, true)), At::Decide(d) => d.is_calm().then_some((t.id, true)), At::Failed(_) => Some((t.id, false)), _ => None }) { if ask { self.agree_task(id); } else { self.again(id); } return true; }
         }
+        let plain = !m.alt && !m.logo;
         let vim = !m.shift && plain;
         let (list, empty) = (self.prefs.view == View::List, self.words.text.is_empty());
         // Several letters may come at once, and only what the last one leaves is shown.
@@ -393,18 +399,18 @@ impl Manager {
             Key::Command('d') if vim => Some((half, true)), Key::Command('u') if vim => Some((-half, true)), Key::PageDown => Some((half, true)), Key::PageUp => Some((-half, true)),
             Key::Command('l') if vim && !list => Some((1, false)), Key::Command('h') if vim && !list => Some((-1, false)),
             Key::Right if !list && empty && plain => Some((1, false)), Key::Left if !list && empty && plain => Some((-1, false)),
-            Key::Command('h' | 'l') if vim => return,
+            Key::Command('h' | 'l') if vim => return true,
             _ => None,
         };
-        if let Some((by, far)) = by { return self.step_by(by, far); }
+        if let Some((by, far)) = by { self.step_by(by, far); return true; }
         match k {
-            Key::Enter if !w.is_repeat() => {
+            Key::Enter if !held => {
                 if list && !self.chosen.is_empty() { self.many(); }
                 else if list && let Some(i) = self.now() { match self.tab { Tab::Has => self.remove(), Tab::Up => self.renew(i), _ => self.install(i) } }
                 else { self.main(); }
             }
             Key::Enter => {}
-            Key::Delete if end => if !w.is_repeat() { self.remove(); },
+            Key::Delete if end => if !held { self.remove(); },
             Key::Tab if list && !m.shift => if let Some(i) = self.at { self.mark(i); self.step_by(1, false); },
             Key::Tab => {}
             Key::Menu => {
@@ -414,10 +420,10 @@ impl Manager {
                 self.menu_at(r, Side::Below, v, 200.0);
             }
             // The first space of a search says nothing.
-            Key::Text(ref t) if empty && t.trim().is_empty() => {}
-            _ => self.write_key(&k, w),
+            Key::Text(t) if empty && t.trim().is_empty() => {}
+            _ => return false,
         }
-        if self.chosen.is_empty() { self.full = false; }
+        true
     }
     /// Goes on by so many. By half a page it goes as far as there's something.
     fn step_by(&mut self, by: isize, far: bool) {
@@ -707,6 +713,35 @@ pub mod tests {
     fn names(s: &Manager) -> String { s.items.iter().map(|i| s.stock.name(*i)).collect::<Vec<_>>().join(" ") }
     fn at(s: &Manager) -> &str { s.now().map_or("", |i| s.stock.name(i)) }
 
+    /// Several may come before the next picture, which is what the list is made for.
+    #[test]
+    fn keys_right_after_typing_are_for_what_fits() {
+        const NONE: Mods = Mods { ctrl: false, shift: false, alt: false, logo: false };
+        let typed = |v: View, tab: Tab, what: &str, k: Key| {
+            let mut s = manager(v);
+            s.go(tab);
+            s.settle();
+            s.words.insert(what);
+            s.typed();
+            assert!(s.list_key(&k, NONE, false, true), "{k:?}");
+            s
+        };
+        let all = Tab::Get(0);
+        for v in [View::List, View::Cards] {
+            let s = typed(v, all, "zeta", Key::Enter);
+            assert!(matches!(&s.jobs[..], [Job::Install(v)] if v.iter().map(|i| s.stock.name(*i)).eq(["org.z.Zeta"])), "{:?}", s.jobs);
+            assert_eq!(at(&typed(v, Tab::Has, "mine", Key::Down)), "mine");
+            assert!(typed(v, Tab::Has, "mine", Key::Delete).leaving.is_some_and(|l| l.name.1 == "mine"));
+            assert!(typed(v, all, "zeta", Key::Menu).menu.is_some());
+        }
+        let s = typed(View::List, all, "gamma", Key::Down);
+        assert_eq!((s.items.len(), s.at), (3, Some(s.items[1])));
+        let s = typed(View::List, all, "zeta", Key::Tab);
+        assert_eq!(s.chosen.iter().map(|i| s.stock.name(*i)).collect::<Vec<_>>(), ["org.z.Zeta"]);
+        // A letter goes on with the search.
+        let mut s = manager(View::List);
+        assert!(!s.list_key(&Key::Text("a".into()), NONE, false, true) && !s.list_key(&Key::Backspace, NONE, false, true));
+    }
     #[test]
     fn one_is_always_shown() {
         let mut s = manager(View::Cards);
