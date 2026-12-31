@@ -35,7 +35,7 @@ pac -Syu
 
 `pac` first upgrades the packages from the repos, then lists the AUR packages that can be upgraded and asks `Upgrade all?`. Enter `s` to select which packages to upgrade.
 
-For development packages such as `-git`, `pac` checks the latest upstream commit. If there are new commits, the version is shown as `latest-commit`, because it is only known after the build.
+For development packages such as `-git`, `pac` checks the latest upstream commit. If there are new commits, the version is shown as `latest-commit`, because it is only known after the build. The check contacts the [AUR mirror on GitHub](https://github.com/archlinux/aur) and the upstream repositories of these packages, so those servers can see the package names.
 
 > Packages in `IgnorePkg` in `pacman.conf` are skipped.
 
