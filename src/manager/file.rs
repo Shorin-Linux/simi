@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
+use qingqi::apps::Focus;
+
 use crate::app::{self, Msg, Sign};
 use crate::find::{self, Answer, Offer};
 use crate::formats::{self, Facts, Kind};
@@ -11,7 +13,7 @@ use crate::pacman::{self, Local, Trouble};
 use crate::read::Said;
 use crate::image::Image;
 use crate::thumb::Room;
-use crate::{home, image, stage};
+use crate::{home, image, stage, starts};
 
 /// What there is to say about it.
 pub enum Page {
@@ -26,7 +28,7 @@ impl std::fmt::Debug for Program { fn fmt(&self, f: &mut std::fmt::Formatter) ->
 pub struct File {
     pub path: PathBuf, /** The file's name. */ pub name: String, /** What people call it. */ pub title: String, pub page: Page, /** Who signed it. */ pub sign: Option<Sign>,
     /** What's installed already, and only has to be shown. */ pub there: Option<String>, /** Its package's name. */ pub id: String,
-    /** An AppImage, and its icon in a folder of its own. */ image: Option<Image>, icon: Option<PathBuf>, room: Option<Room>, kind: Option<Kind>, file: Option<(std::fs::File, Stamp)>, sum: Option<String>, facts: Option<Facts>, locals: Option<Vec<Local>>, from: mpsc::Receiver<Msg>, to: mpsc::Sender<Msg>, wake: Arc<dyn Fn() + Send + Sync>,
+    /** An AppImage, and its icon in a folder of its own. */ image: Option<Image>, icon: Option<PathBuf>, room: Option<Room>, kind: Option<Kind>, file: Option<(std::fs::File, Stamp)>, sum: Option<String>, facts: Option<Facts>, locals: Option<Vec<Local>>, /** It's being started, and then it has been. */ going: bool, pub gone: bool, from: mpsc::Receiver<Msg>, to: mpsc::Sender<Msg>, wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl File {
@@ -34,7 +36,7 @@ impl File {
         let ((to, from), name) = (mpsc::channel(), formats::clean(&path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()));
         let w = wake.clone();
         let file = app::begin(&path, &to, move || w());
-        let mut f = File { title: name.clone(), name, path, page: Page::Reading, sign: None, there: None, id: String::new(), image: None, icon: None, room: None, kind: None, file, sum: None, facts: None, locals: None, from, to, wake };
+        let mut f = File { title: name.clone(), name, path, page: Page::Reading, sign: None, there: None, id: String::new(), image: None, icon: None, room: None, kind: None, file, sum: None, facts: None, locals: None, going: false, gone: false, from, to, wake };
         f.hear();
         f
     }
@@ -54,12 +56,14 @@ impl File {
         let needs = stage::lacks(image.fuse);
         Some((Box::new(Program { file: f, path: self.path.clone(), stamp, image, icon: self.icon.take(), room: self.room.take() }), needs))
     }
-    /// Starts it where it is. Why it can't be, if it can't.
-    pub fn run(&self) -> Result<(), String> {
-        let ((f, _), i) = (self.file.as_ref().ok_or("无法读取文件")?, self.image.as_ref().ok_or("无法读取文件")?);
-        if let Some(n) = stage::lacks(i.fuse) { return Err(crate::view::words(&Trouble::Needs(n.into()))); }
+    /// Starts it where it is.
+    pub fn run(&mut self, focus: &Focus) {
+        let (Some((f, _)), Some(i)) = (&self.file, self.image.clone()) else { return self.bad("无法读取文件") };
+        if let Some(n) = stage::lacks(i.fuse) { return self.bad(&crate::view::words(&Trouble::Needs(n.into()))); }
+        if std::mem::replace(&mut self.going, true) { return; }
         stage::allow(f);
-        stage::run(&self.path, i, &self.title)
+        let (path, title, to, wake) = (self.path.clone(), self.title.clone(), self.to.clone(), self.wake.clone());
+        starts::start(focus, move |f| stage::run(&path, &i, &title, f), move |r| { to.send(Msg::Away(r.map(drop))).ok(); wake(); });
     }
     /// The package itself, as it was shown.
     pub fn shown(&self) -> Option<Shown> {
@@ -95,6 +99,8 @@ impl File {
             Msg::Said(Said::Broken) if self.kind.is_some_and(|k| k != Kind::Arch) => {}
             Msg::Said(Said::Broken) if self.kind.is_some() => self.bad("安装包已损坏"),
             Msg::Said(Said::Broken | Said::Other) => self.bad(if other { "安装包已损坏" } else if image { "文件已损坏" } else { "不是安装包" }),
+            Msg::Away(Ok(())) => self.gone = true,
+            Msg::Away(Err(e)) => self.bad(&e),
             Msg::Sum(None) => self.bad("无法读取文件"),
             Msg::Sum(s) => self.sum = s,
             Msg::Sign(Sign::Wrong) => self.bad("安装包与签名不符，可能已损坏"),

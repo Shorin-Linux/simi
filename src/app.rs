@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use qingqi::apps::{Focus, Started};
 use qingqi::icons::Icons;
 use qingqi::theme::{self, Theme};
 use qingqi::watch::Watcher;
@@ -27,6 +28,7 @@ use crate::pacman::{self, Local, Plan, Trouble};
 use qingqi::pictures::{Got, Pictures, Want};
 use crate::read::{self, Said};
 use crate::stage::{self, Now, Stage};
+use crate::starts;
 use crate::turn::{Press, Turn, mix, press, spots};
 use crate::versions;
 use crate::view::{self, FACE, LARGE};
@@ -43,7 +45,7 @@ pub enum Msg {
     /** It can't be read at all: why. */ Bad(&'static str),
     /** The file's sum, and when it was read. */ Sum(Option<String>), Plan(Result<Plan, Trouble>), Sign(Sign),
     /** What's known without asking anybody, and the answer if that's enough. */ Case(Case, Option<Answer>), Found(Answer), News(News), Picture(Got), Interface,
-    /** Whether another program has the file now. */ Passed(bool),
+    /** Whether another program has the file now. */ Passed(bool), /** Whether the program that was to be started is. */ Away(Result<(), String>),
     /** What's installed of an AppImage already. */ Now(Now), /** How much of it is copied. */ Part(f32), Put(Result<Kept, No>), /** What it needs to run. */ Tool(Answer),
 }
 
@@ -58,7 +60,7 @@ pub enum Page {
 
 pub struct App {
     pub theme: Theme, pub icons: Icons, pics: Pictures, /** For the package's own icon, which a stranger made: it's drawn by one that can do nothing else, in a folder where it finds nothing else. */ own: Pictures, room: Option<crate::thumb::Room>, shown: RefCell<HashMap<(PathBuf, u32), Option<Rc<Pixels>>>>, asked: RefCell<Vec<(PathBuf, u32)>>, pub scale: Cell<f32>,
-    /** Pictures that have come. */ came: usize, /** Those that can't be drawn. */ bad: HashSet<PathBuf>, began: Instant, pub waker: Waker, pub to: mpsc::Sender<Msg>, from: mpsc::Receiver<Msg>,
+    /** Pictures that have come. */ came: usize, /** Those that can't be drawn. */ bad: HashSet<PathBuf>, began: Instant, pub waker: Waker, pub to: mpsc::Sender<Msg>, from: mpsc::Receiver<Msg>, /** What lets a program come to the front that the last press or key starts. */ focus: Focus, /** One is being started, and then the window goes. */ going: bool, /** What the window itself may come to the front with. */ token: Option<String>,
     pub path: PathBuf, pub file_name: String, pub file: Option<(File, install::Stamp)>, /** What a link leads to, which has no file. */ link: Option<flat::Ref>, /** For that: when its 安装 could first be pressed. */ offered: Option<Instant>,
     /** For an AppImage, instead of a page. */ pub stage: Option<Stage>, /** Where that begins in the window. */ pub origin: [f32; 2], /** To go on although the last time was cut off. */ pub left: bool,
     pub page: Page, pub facts: Option<Facts>, /** What the menu calls it. */ pub called: Option<String>, pub face: Option<PathBuf>, /** Its icon's name, once it's installed. */ mark: Option<String>, /** All of the file has been read. */ pub whole: bool, /** Whether to go on waiting for the package's own icon. */ patient: bool,
@@ -109,10 +111,12 @@ impl App {
         // Whatever a link ends in.
         let stage = (link.is_none() && stage::is_for(&file_name, file.as_ref().map(|f| &f.0))).then(Stage::new);
         App {
-            stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, own, room: None, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, bad: HashSet::new(), began, waker, to, from, path, file_name, file, link: link.flatten(), offered: None, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
+            stage, origin: [0.0; 2], left: false, icons: Icons::new(&theme.icon_theme), theme, pics, own, room: None, shown: RefCell::default(), asked: RefCell::default(), scale: Cell::new(1.0), came: 0, bad: HashSet::new(), began, waker, to, from, focus: Focus::default(), going: false, token: None, path, file_name, file, link: link.flatten(), offered: None, page: Page::Reading, facts: None, called: None, face: None, mark: None, whole: false, patient: true,
             locals: None, sum: None, plan: None, sign: None, case: None, offer: None, old: None, hurdle: None, flat: None, needs: vec![], asking: false, job, since: began, made: Made::default(), motion: None, moving: None, lines: vec![], heard: 0, came_up: (began, false), measured: None, turn: false, last: None, open: None, scroll: 0.0, at: None, hot: String::new(), down: None, pressed: began, first: None, tree: None, mouse: None, family: String::new(),
         }
     }
+    /// With the token it was started with, which whoever gets the file first has a use for: its own window, or the program it's passed on to.
+    pub fn with(mut self, token: Option<String>) -> Self { self.token = token; self }
     /// Does something on another thread, and has what comes of it sent here.
     pub fn spawn(&self, f: impl FnOnce() -> Msg + Send + 'static) { let (t, w) = (self.to.clone(), self.waker.clone()); std::thread::spawn(move || { t.send(f()).ok(); w.wake(); }); }
 
@@ -128,7 +132,7 @@ impl App {
             Msg::Said(Said::Facts(f)) => { self.facts = Some(*f); self.go_on(); }
             Msg::Said(Said::Image(i)) => if self.stage.is_some() { self.stage_image(*i); },
             Msg::Now(n) => self.stage_now(n), Msg::Part(p) => self.stage_part(p), Msg::Put(r) => self.stage_put(r), Msg::Tool(a) => self.stage_tool(a),
-            Msg::News(n) if self.stage.is_some() => { let over = is_last(&n); self.stage_news(n, w); if over { self.joined(); } }
+            Msg::News(n) if self.stage.is_some() => { let over = is_last(&n); self.stage_news(n); if over { self.joined(); } }
             Msg::Said(Said::Broken) if self.stage.is_some() => self.stage_broken(),
             // By its name it should have been one.
             Msg::Said(Said::Other) if self.stage.is_some() && crate::image::bare(&self.file_name) != self.file_name => self.stage_bad("文件已损坏"),
@@ -143,8 +147,9 @@ impl App {
                 if self.facts.as_ref().is_none_or(|f| f.kind == formats::Kind::Arch) { self.stop(); self.page = Page::Bad("安装包已损坏".into()); }
             }
             Msg::Said(Said::Other) if [".deb", ".rpm"].iter().any(|e| self.file_name.to_ascii_lowercase().ends_with(e)) => { self.stage = None; self.page = Page::Bad("安装包已损坏".into()); }
-            Msg::Said(Said::Other) => { self.stage = None; let p = self.path.clone(); self.spawn(move || Msg::Passed(pass_on(&p))); }
+            Msg::Said(Said::Other) => { self.stage = None; let (p, t) = (self.path.clone(), self.token.take()); self.spawn(move || Msg::Passed(pass_on(&p, t))); }
             Msg::Passed(true) => w.close(),
+            Msg::Away(r) => { self.going = false; match r { Err(e) if self.stage.is_some() => self.stage_stays(e), _ => w.close() } }
             Msg::Passed(false) => self.page = Page::Bad("不是安装包".into()),
             Msg::Sum(s) => { if s.is_none() { self.page = Page::Bad("无法读取文件".into()); } self.sum = Some(s); }
             Msg::Plan(p) => { if p == Err(Trouble::Broken) { self.page = Page::Bad("安装包已损坏".into()); } self.plan = Some(p); }
@@ -307,17 +312,24 @@ impl App {
     pub fn stop(&self) { if let Some((s, ..)) = &*self.job.lock().unwrap() { s.stop(); } }
 
     /// Whether that can be done now. 取消 always can.
-    pub fn allows(&self, a: Act) -> bool { a == Act::Leave || view::stops(self).contains(&a) && !(a == Act::Open && self.stage.as_ref().is_some_and(Stage::is_busy)) }
+    pub fn allows(&self, a: Act) -> bool { a == Act::Leave || !self.going && view::stops(self).contains(&a) && !(a == Act::Open && self.stage.as_ref().is_some_and(Stage::is_busy)) }
+    /// Starts a program, and closes the window once that's on its way: only the one that was pressed can have another come to the front.
+    pub fn leave_for(&mut self, f: impl FnOnce(&Focus) -> Result<Started, String> + Send + 'static) {
+        if std::mem::replace(&mut self.going, true) { return; }
+        let (t, w) = (self.to.clone(), self.waker.clone());
+        starts::start(&self.focus, f, move |r| { t.send(Msg::Away(r.map(drop))).ok(); w.wake(); });
+    }
+    pub fn show_log(&self) { starts::log(install::log_file(), &self.focus); }
     pub fn act(&mut self, a: Act, w: &mut Window) {
         if !self.allows(a) { return; }
         self.turn = true;
         if self.stage.is_some() { return self.stage_act(a, w); }
         match a {
-            Act::Main => if let Page::Done { open: Some(p), .. } = &self.page { launch(p); w.close(); } else { self.install(false); },
-            Act::Open => if let Some(p) = &self.old { launch(p); w.close(); },
+            Act::Main => if let Page::Done { open: Some(p), .. } = &self.page { let p = p.clone(); self.leave_for(move |f| starts::program(&p, f)); } else { self.install(false); },
+            Act::Open => if let Some(p) = self.old.clone() { self.leave_for(move |f| starts::program(&p, f)); },
             Act::Leave => if let Page::Work { safe, .. } = &self.page { if *safe { self.stop(); } } else { self.stop(); w.close(); },
             Act::Again => match &self.page { Page::Offline(_) => self.search(), p => { let left = matches!(p, Page::Left); self.ask_again(); self.locals = Some(pacman::locals()); self.learn(); self.install(left); } },
-            Act::Log => view::log(),
+            Act::Log => self.show_log(),
             Act::Row(i) => { self.open = if self.open == Some(i) { None } else { Some(i) }; self.scroll = 0.0; }
             Act::Carry | Act::Run | Act::Remove => {}
         }
@@ -326,7 +338,7 @@ impl App {
         let stops = view::stops(self);
         match k {
             // Nothing else while it's in somebody's hand.
-            _ if self.stage_is_held() => if k == Key::Escape { self.stage_up(w, false); },
+            _ if self.stage_is_held() => if k == Key::Escape { self.stage_up(false); },
             Key::Tab => {
                 let (n, back) = (stops.len(), w.key_mods().shift);
                 let i = self.at.and_then(|a| stops.iter().position(|s| *s == a));
@@ -483,7 +495,6 @@ pub fn follow_theme(tell: impl Fn() + Send + Clone + 'static) {
     for d in ["gtk-3.0", "dconf"] { on.add(&qingqi::config_dir().join(d)); }
 }
 
-pub fn launch(entry: &std::path::Path) { qingqi::apps::spawn(std::process::Command::new("gio").arg("launch").arg(entry)).ok(); }
 /// The menu entry of an installed package that's most likely the program itself.
 fn entry(name: &str, version: &str, title: &str) -> Option<(PathBuf, crate::formats::Entry)> {
     let lang = crate::formats::lang();
@@ -525,18 +536,12 @@ fn signed(s: &str) -> Sign {
 }
 
 /// Gives a file that isn't a package to the program that would have had it.
-fn pass_on(path: &std::path::Path) -> bool {
+fn pass_on(path: &std::path::Path, token: Option<String>) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy().replace(".pkg.tar", ".tar");
     let apps = qingqi::apps::installed();
     let mime = qingqi::mime::of_name(&name);
-    qingqi::apps::for_mime(&apps, mime).into_iter().find(|a| a.id != "simi.desktop" && a.id != "simi-link.desktop").is_some_and(|a| starts(&a.file, path))
+    qingqi::apps::for_mime(&apps, mime).into_iter().find(|a| a.id != "simi.desktop" && a.id != "simi-link.desktop").is_some_and(|a| starts::pass_on(a, path, token))
 }
-/// Whether that program could be started with it. That's known only once `gio` has tried.
-fn starts(entry: &std::path::Path, path: &std::path::Path) -> bool {
-    use std::{os::unix::process::CommandExt, process::{Command, Stdio}};
-    Command::new("gio").arg("launch").arg(entry).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).status().is_ok_and(|s| s.success())
-}
-
 /// Everything about the file, on threads of its own, started before there's a window.
 pub fn begin(path: &std::path::Path, to: &mpsc::Sender<Msg>, wake: impl Fn() + Send + Clone + 'static) -> Option<(File, install::Stamp)> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -588,7 +593,7 @@ fn ask_flathub(r: flat::Ref, to: mpsc::Sender<Msg>, wake: impl Fn() + Send + Clo
 impl Program for App {
     fn event(&mut self, e: Event, w: &mut Window) {
         // What was pressed twice may still come after the first has closed the window.
-        if w.is_closed() && matches!(e, Event::Key(_) | Event::Down { .. } | Event::Up { .. }) { return; }
+        if matches!(e, Event::Key(_) | Event::Down { .. } | Event::Up { .. }) { if w.is_closed() { return; } self.focus = w.focus(); }
         match e {
             Event::Wake => while let Ok(m) = self.from.try_recv() { self.take(m, w); },
             Event::Timer => { let t = self.began.elapsed(); if t >= PATIENCE { self.turn |= std::mem::take(&mut self.patient); } else if !w.is_early() { w.wake_after(PATIENCE - t); } }
@@ -604,9 +609,9 @@ impl Program for App {
                 if key == self.hot { return; }
                 self.hot = key;
             }
-            Event::Leave => { if self.stage_is_held() { self.stage_up(w, false); } self.mouse = None; self.hot.clear(); self.down = None; }
+            Event::Leave => { if self.stage_is_held() { self.stage_up(false); } self.mouse = None; self.hot.clear(); self.down = None; }
             Event::Down { button: Button::Left, x, y, .. } if self.stage.is_some() && self.stage_down((x, y)) => { self.at = None; w.set_cursor(Cursor::Grabbing); }
-            Event::Up { button: Button::Left, .. } if self.stage_is_held() => { self.stage_up(w, true); w.set_cursor(Cursor::Default); }
+            Event::Up { button: Button::Left, .. } if self.stage_is_held() => { self.stage_up(true); w.set_cursor(Cursor::Default); }
             Event::Down { button: Button::Left, x, y, .. } => self.press(x, y),
             Event::Up { button: Button::Left, x, y } => if let Some(a) = self.release(x, y) { self.act(a, w); },
             Event::Scroll { dy, .. } if self.open.is_some() => self.scroll += dy,
@@ -629,6 +634,7 @@ impl Program for App {
         follow_theme(move || { t.send(Msg::Interface).ok(); k.wake(); });
         // The other window did that when it had a look at what's installed.
         if self.stage.is_none() { std::thread::spawn(home::tidy); }
+        if let Some(t) = self.token.take() { w.activate(Some(&t)); }
         true
     }
     fn draw(&mut self, p: &mut Painter, w: &mut Window, size: (f32, f32), k: f32) {
@@ -748,11 +754,17 @@ mod tests {
         assert!(matches!(from.try_recv(), Ok(Msg::Bad("不支持此安装包"))));
     }
 
+    /// However often it's pressed until the window is gone.
     #[test]
-    fn what_cant_be_started() {
-        let d = tempfile::tempdir().unwrap();
-        let of = |exec: &str| { let p = d.path().join("a.desktop"); std::fs::write(&p, format!("[Desktop Entry]\nType=Application\nName=a\nExec={exec} %f\n")).unwrap(); starts(&p, std::path::Path::new("/a/b.zip")) };
-        assert!(of("true") && !of("/not/there") && !of("not-there-at-all") && !of("\"") && !starts(&d.path().join("b.desktop"), std::path::Path::new("/a/b.zip")));
+    fn a_program_starts_once() {
+        let mut s = crate::view::tests::opened(11.0, "/a/x.AppImage", None);
+        s.stage_now(Now::Nothing);
+        assert!(s.allows(Act::Run));
+        let n = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        for _ in 0..3 { let n = n.clone(); s.leave_for(move |_| { n.fetch_add(1, Relaxed); Err("no".into()) }); }
+        assert!(!s.allows(Act::Run) && s.allows(Act::Leave));
+        assert!(matches!(s.from.recv_timeout(Duration::from_secs(20)), Ok(Msg::Away(Err(e))) if e == "no"));
+        assert!(s.from.recv_timeout(Duration::from_millis(100)).is_err() && n.load(Relaxed) == 1);
     }
 
     /// Draws it, as far as what can be pressed goes.

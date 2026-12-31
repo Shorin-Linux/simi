@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use qingqi::apps::{Focus, Started};
 use qingqi::el::{Cut, col, el};
 use qingqi::paint::{Painter, Pixels, Quad};
 use qingqi::window::Window;
 
-use crate::app::{Act, App, Moves, Msg, What, launch, put, same};
+use crate::app::{Act, App, Moves, Msg, What, put, same};
 use crate::brush::{arrow, ease, halo};
 use crate::find::{self, Answer};
 use crate::home::{self, Kept, New, No};
@@ -21,7 +22,7 @@ use crate::install::{Doing, Job, News, Why};
 use crate::pacman::Trouble;
 use crate::look::Look;
 use crate::view::{self, El, Face, LARGE, Pen, Plain, SIZE, SMALL, at_work, join, why, words};
-use crate::{entry, formats, turn};
+use crate::{entry, formats, starts, turn};
 
 /// What's installed of the same program.
 #[derive(Clone, Debug)]
@@ -84,12 +85,13 @@ pub fn lacks(f: Fuse) -> Option<&'static str> {
 /// The user may start it from now on.
 pub fn allow(f: &File) { if let Ok(m) = f.metadata() && m.permissions().mode() & 0o100 == 0 { f.set_permissions(std::fs::Permissions::from_mode(m.permissions().mode() & 0o777 | 0o700)).ok(); } }
 /// Starts it as its menu entry says. Why it can't be started, if it can't.
-pub fn run(file: &Path, i: &Image, name: &str) -> Result<(), String> {
+pub fn run(file: &Path, i: &Image, name: &str, focus: &Focus) -> Result<Started, String> {
     let start = entry::start(&entry::get(&i.entry, "Exec").unwrap_or_default());
     if !qingqi::is_executable(file) { return Err(if file.exists() { "此位置的文件不能运行" } else { "文件不存在" }.into()); }
-    let mut p = if entry::get(&i.entry, "Terminal").as_deref() == Some("true") { qingqi::apps::in_terminal(&start.words(file, name)) } else { Some(start.command(file, name)) };
-    p.as_mut().map_or(Err("没有找到终端程序".into()), |p| qingqi::apps::spawn(p.current_dir(qingqi::home())).map(|_| ()).map_err(|_| "系统无法启动此文件".into()))
+    let mut p = if is_in_terminal(i) { qingqi::apps::in_terminal(&start.words(file, name)).ok_or("没有找到终端程序")? } else { start.command(file, name) };
+    focus.spawn(p.current_dir(qingqi::home()), "").map_err(|_| "系统无法启动此文件".into())
 }
+fn is_in_terminal(i: &Image) -> bool { entry::get(&i.entry, "Terminal").as_deref() == Some("true") }
 /// Why it couldn't be put into its place, or taken away.
 pub fn reason(n: No) -> String {
     let folder = || home::place().file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -166,13 +168,13 @@ impl App {
         let asking = self.asking;
         let s = self.on();
         match (a, &s.scene) {
-            (Act::Carry, Scene::Ask) => if s.drop.is_none() { s.heat(true); s.drop = Some((Instant::now(), (0.0, 0.0))); s.back = None; self.aim(Aim::Put, w); },
-            (Act::Run, Scene::Ask) => if s.drop.is_none() { self.aim(Aim::Run, w); },
-            (Act::Open, Scene::Here(_)) => self.aim(Aim::Open, w),
-            (Act::Remove, Scene::Here(_)) => self.aim(Aim::Remove, w),
-            (Act::Again, Scene::Fuse | Scene::Left) => if !asking { self.left = matches!(s.scene, Scene::Left); self.fetch(w); },
-            (Act::Again, Scene::Quit | Scene::Failed(.., true)) => { let a = s.aim; self.aim(a, w); if self.on().scene == Scene::Fuse { self.fetch(w); } }
-            (Act::Log, _) => view::log(),
+            (Act::Carry, Scene::Ask) => if s.drop.is_none() { s.heat(true); s.drop = Some((Instant::now(), (0.0, 0.0))); s.back = None; self.aim(Aim::Put); },
+            (Act::Run, Scene::Ask) => if s.drop.is_none() { self.aim(Aim::Run); },
+            (Act::Open, Scene::Here(_)) => self.aim(Aim::Open),
+            (Act::Remove, Scene::Here(_)) => self.aim(Aim::Remove),
+            (Act::Again, Scene::Fuse | Scene::Left) => if !asking { self.left = matches!(s.scene, Scene::Left); self.fetch(); },
+            (Act::Again, Scene::Quit | Scene::Failed(.., true)) => { let a = s.aim; self.aim(a); if self.on().scene == Scene::Fuse { self.fetch(); } }
+            (Act::Log, _) => self.show_log(),
             (Act::Leave, Scene::Getting(_, _, true)) => self.stop(),
             (Act::Leave, Scene::Getting(..)) => {}
             // One step back, to where it can still be done in another way.
@@ -187,16 +189,16 @@ impl App {
     }
     fn go_back(&mut self) { let here = matches!(self.on().now, Now::This(_)); self.show(if here { Scene::Here(false) } else { Scene::Ask }); }
     /// Has what's missing installed. That may have happened elsewhere by now.
-    fn fetch(&mut self, w: &mut Window) {
+    fn fetch(&mut self) {
         let s = self.on();
         let (a, missing) = (s.aim, lacks(s.image.fuse));
-        let Some(n) = missing else { return self.aim(a, w) };
+        let Some(n) = missing else { return self.aim(a) };
         s.tool = n;
         (self.asking, self.on().away) = (true, false);
         self.spawn(move || Msg::Tool(find::tool(n)));
     }
     /// Goes for it, if nothing's missing.
-    fn aim(&mut self, a: Aim, w: &mut Window) {
+    fn aim(&mut self, a: Aim) {
         let s = self.on();
         s.aim = a;
         if a != Aim::Remove && let Some(n) = lacks(s.image.fuse) { s.tool = n; if s.drop.is_none() { self.show(Scene::Fuse); } return; }
@@ -209,20 +211,22 @@ impl App {
             }
             Aim::Open => {
                 let Now::This(k) = s.now.clone() else { return };
-                if entry::get(&s.image.entry, "Terminal").as_deref() == Some("true") { self.run(&k.file(), w); } else { launch(&k.menu()); w.close(); }
+                if is_in_terminal(&s.image) { self.run(k.file()); } else { self.leave_for(move |f| starts::program(&k.menu(), f)); }
             }
             Aim::Run => {
                 let (Some((f, _)), path) = (&self.file, self.path.clone()) else { return };
                 allow(f);
-                self.run(&path, w);
+                self.run(path);
             }
         }
     }
-    fn run(&mut self, file: &Path, w: &mut Window) {
+    fn run(&mut self, file: PathBuf) {
         let s = self.on();
-        let name = s.name.clone();
-        match run(file, &s.image, &name) { Ok(()) => w.close(), Err(e) => self.fail(join("无法运行", &name), e, true) }
+        let (image, name) = (s.image.clone(), s.name.clone());
+        self.leave_for(move |f| run(&file, &image, &name, f));
     }
+    /// It couldn't be started.
+    pub fn stage_stays(&mut self, why: String) { let name = self.on().name.clone(); self.fail(join("无法运行", &name), why, true); }
     /// Does something of our own on a thread, which the window's end waits for.
     fn start(&mut self, stop: Arc<AtomicBool>, f: impl FnOnce(&dyn Fn(f32)) -> Msg + Send + 'static) {
         if self.on().job.is_some() { return; }
@@ -270,14 +274,14 @@ impl App {
             _ => bad(self, words(&Trouble::Old)),
         }
     }
-    pub fn stage_news(&mut self, n: News, w: &mut Window) {
+    pub fn stage_news(&mut self, n: News) {
         match n {
             News::Begun => { self.asking = false; self.begun(); self.show(Scene::Getting(None, 0.0, true)); }
             News::Now(d, p, safe) => {
                 let new = if let Scene::Getting(doing, part, s) = &mut self.on().scene { let new = !doing.as_ref().is_some_and(|o| same(o, &d)); (*doing, *part, *s) = (Some(d), part.max(p), safe); new } else { false };
                 if new { self.since = Instant::now(); }
             }
-            News::Done(..) => { self.asking = false; let a = self.on().aim; if let Scene::Getting(.., safe) = &mut self.on().scene { *safe = false; } self.aim(a, w); }
+            News::Done(..) => { self.asking = false; let a = self.on().aim; if let Scene::Getting(.., safe) = &mut self.on().scene { *safe = false; } self.aim(a); }
             News::Back => { self.asking = false; if std::mem::take(&mut self.on().away) { self.go_back(); } else { self.show(Scene::Fuse); } }
             News::Failed(y) => { self.asking = false; self.hear(); self.show(if y == Why::Pacman(Trouble::Left) { Scene::Left } else { Scene::Failed(join(self.stage.as_ref().map_or("", |s| s.tool), "安装失败"), why(&y), true) }); }
         }
@@ -296,12 +300,12 @@ impl App {
         true
     }
     /// Let go of, over the folder or not. With `on` false it goes back in any case.
-    pub fn stage_up(&mut self, w: &mut Window, on: bool) -> bool {
+    pub fn stage_up(&mut self, on: bool) -> bool {
         let k = view::grown(self);
         let s = self.on();
         let Some([a, b]) = s.grab.take() else { return false };
         let off = ((b.0 - a.0) / k, (b.1 - a.1) / k);
-        if s.hot.0 && on { s.drop = Some((Instant::now(), off)); self.aim(Aim::Put, w); } else { s.heat(false); if off != (0.0, 0.0) { s.back = Some((Instant::now(), off)); } }
+        if s.hot.0 && on { s.drop = Some((Instant::now(), off)); self.aim(Aim::Put); } else { s.heat(false); if off != (0.0, 0.0) { s.back = Some((Instant::now(), off)); } }
         true
     }
     pub fn stage_is_held(&self) -> bool { self.stage.as_ref().is_some_and(|s| s.grab.is_some()) }

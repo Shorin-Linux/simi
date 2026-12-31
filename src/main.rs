@@ -25,6 +25,7 @@ mod read;
 mod spare;
 mod squash;
 mod stage;
+mod starts;
 mod table;
 mod tongue;
 mod trash;
@@ -90,6 +91,8 @@ fn main() {
         _ if a.as_encoded_bytes().starts_with(b"-") => { eprintln!("simi: 没有这个选项：{}\n用 simi --help 查看用法。", a.to_string_lossy()); std::process::exit(2) }
         _ => {}
     }
+    // Before there are threads, or programs that would find it too.
+    let token = qingqi::apps::own_token();
     let link = flat::link(&a.to_string_lossy());
     // Kept to the end, whatever is still going on without a window.
     let _place = if link.is_some() { let Some(p) = flat::place_for(&a.to_string_lossy()) else { return }; p } else { None };
@@ -124,7 +127,7 @@ fn main() {
     let r = qingqi::window::run("simi", "安装软件包", None, START, START, &family, |w| {
         *waker.lock().unwrap() = Some(w.waker());
         w.wake_after(app::LATEST.saturating_sub(began.elapsed()));
-        app::App::new(theme, (pics, own), w.waker(), path, (from, to), (file, link), job, began)
+        app::App::new(theme, (pics, own), w.waker(), path, (from, to), (file, link), job, began).with(token)
     });
     // The window is gone, but pacman mustn't be left half way. What can still be stopped is.
     let job = running.lock().ok().and_then(|mut j| j.take());

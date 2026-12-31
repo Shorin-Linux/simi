@@ -3,7 +3,6 @@
 //! One thread decides what's next, and sleeps the rest of the time. What takes long is done beside it.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -176,9 +175,6 @@ pub fn watch(changed: impl Fn() + Send + 'static) -> Watcher {
 
 /// Asks on a thread of its own what's popular, as that's only done for its page.
 pub fn popular(cache: PathBuf, tell: impl FnOnce(Result<Vec<super::stock::Liked>, Miss>) + Send + 'static) { std::thread::spawn(move || tell(fetch::popular_now(&cache))); }
-
-/// Opens a page or a file with whatever the user has for it.
-pub fn show(what: &str) { qingqi::apps::spawn(Command::new("gio").args(["open", what])).ok(); }
 
 #[cfg(test)]
 mod tests {

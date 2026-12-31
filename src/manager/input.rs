@@ -165,10 +165,10 @@ impl Manager {
             Act::Tasks => { let on = !self.panel; self.panel(on, None); }
             Act::Task(id) => self.show_task(id), Act::Over(n) => self.show_over(n),
             Act::Stop(id) => self.stop_task(id), Act::Agree(id) => self.agree_task(id), Act::Again(id) => self.again(id),
-            Act::Log(id) => if let Some(f) = self.task_mut(id).and_then(|t| t.log_file()) { crate::view::show_log(f); },
+            Act::Log(id) => if let Some(f) = self.task_mut(id).and_then(|t| t.log_file()) { crate::starts::log(f, &self.focus); },
             Act::Tick(n) => self.tick(n), Act::Spare => self.tick_spare(), Act::Whole => if let Some(l) = &mut self.leaving { l.all ^= true; self.picks.show = true; }, Act::Gone | Act::AllGone => self.yes(),
             Act::Take => self.take_file(),
-            Act::Run => if let Some(f) = &mut self.file { match f.run() { Ok(()) => self.dialog = None, Err(e) => f.page = super::file::Page::Bad(e) } },
+            Act::Run => if let Some(f) = &mut self.file { f.run(&self.focus); },
             Act::Line(_) => {}
             Act::Chosen => self.chosen_ai(), Act::Judge(id) => self.look_through(id),
             Act::Aurs => { let v = menu::aurs(self); self.menu_by("aurs", v, 152.0, true); }
@@ -488,6 +488,7 @@ impl Manager {
 impl Program for Manager {
     fn bars(&self) -> bool { true }
     fn event(&mut self, e: Event, w: &mut Window) {
+        if matches!(e, Event::Down { .. } | Event::Up { .. } | Event::Key(_)) { self.focus = w.focus(); }
         match e {
             Event::Wake => { while let Ok(m) = self.from.try_recv() { self.take(m); } self.heard(); }
             Event::Timer => {

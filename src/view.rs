@@ -168,10 +168,6 @@ pub fn at_work(d: Option<&Doing>, since: Duration) -> String {
     }
 }
 
-/// Shows all of the log, or its folder if nothing opens texts.
-pub fn log() { show_log(crate::install::log_file()); }
-pub fn show_log(l: std::path::PathBuf) { std::thread::spawn(move || { if !std::process::Command::new("gio").arg("open").arg(&l).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) && let Some(d) = l.parent() { qingqi::apps::open(&[d.to_owned()]).ok(); } }); }
-
 /// What a page has in its middle, if that's all there is.
 pub struct Plain { pub face: Face, pub title: String, pub note: String, /** One of them is a file's name. */ pub file: bool }
 #[derive(Clone, Copy, PartialEq, Debug)]

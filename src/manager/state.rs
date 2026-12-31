@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use qingqi::apps::{Focus, Started};
 use qingqi::theme::{self, Theme};
 use qingqi::edit::TextEdit;
 use qingqi::window::{Side, Waker, Window};
@@ -25,6 +26,7 @@ use super::tone::{Tone, tone};
 use super::work::{self, Ask, News};
 use super::{seek, shelf};
 use qingqi::pictures::{Got, Pictures};
+use crate::starts;
 use crate::web::Miss;
 
 /// How often Flathub is asked what's popular, at most.
@@ -55,7 +57,7 @@ pub enum Job { Install(Vec<u32>), Remove(Vec<u32>), /** What isn't from the repo
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dialog { Settings, /** Who's to look at recipes, once there's one that needs it. */ Review, File, /** Whether one goes, with what goes along and what it leaves behind. */ Leave, /** Whether several go, with what goes along. */ Many, /** What would be built. */ Files }
 
-pub enum Msg { News(News), Popular(Result<Vec<Liked>, Miss>), Picture(Got), /** The file somebody has chosen, or that nobody could be asked. */ Chosen(Result<Option<PathBuf>, String>), Interface, /** Something may have been installed or removed. */ Changed, /** How far a job is. */ Job(u64, jobs::News), /** What was looked at before one begins. */ Looked(Looked) }
+pub enum Msg { News(News), Popular(Result<Vec<Liked>, Miss>), Picture(Got), /** The file somebody has chosen, or that nobody could be asked. */ Chosen(Result<Option<PathBuf>, String>), /** A program didn't start: why. */ Cant(String), Interface, /** Something may have been installed or removed. */ Changed, /** How far a job is. */ Job(u64, jobs::News), /** What was looked at before one begins. */ Looked(Looked) }
 
 /// What stays where it is when another list comes: the ones in sight, which place the first of them has, and how many are in a row.
 struct Stay { seen: Vec<u32>, from: usize, cols: usize }
@@ -73,7 +75,7 @@ pub struct Manager {
     /** What was asked for last. */ #[cfg(test)] pub jobs: Vec<Job>,
     /** Who does it. */ pub lanes: Option<Arc<Lanes>>, pub tasks: Vec<Task>, /** Those that are over, the last one first, until somebody has looked at them. */ pub over: Vec<Over>, pub count: u64, /** Those that go on although the last time was cut off. */ pub anyway: Vec<u64>,
     /** The list of them is open. */ pub panel: bool, /** One that's shown although nothing in the lists is what it's for. */ pub loose: Option<u64>, /** What's asked before something is removed. */ pub leaving: Option<Leaving>, /** Several each, whose question is asked, or will be once nothing else is. */ pub many: Vec<Many>, /** The recipe somebody reads, and those that were read, with when that was. */ pub reading: Option<super::viewer::Reading>, pub seen: Vec<(std::time::Instant, Arc<super::recipe::Recipe>)>, /** And those that the AI has looked at, with what came of it. */ pub judged: Vec<(std::time::Instant, Arc<super::recipe::Recipe>, super::review::Verdict)>,
-    pub cache: PathBuf, pub to: mpsc::Sender<Msg>, pub from: mpsc::Receiver<Msg>, pub waker: Waker, work: Option<mpsc::Sender<Ask>>, menus: Cell<u64>,
+    pub cache: PathBuf, pub to: mpsc::Sender<Msg>, pub from: mpsc::Receiver<Msg>, pub waker: Waker, /** What lets a program come to the front that the last press or key starts. */ pub focus: Focus, work: Option<mpsc::Sender<Ask>>, menus: Cell<u64>,
 }
 
 impl Manager {
@@ -81,7 +83,7 @@ impl Manager {
         let ui = super::input::Ui::new(&prefs, began);
         Manager {
             picks: Default::default(), tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helpers), theme, prefs, stock: Stock::new(nothing(), vec![], Default::default()), blank: true, bare: true, busy: true, missed: false, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false, stay: None, shift: None,
-            at: None, picked: HashMap::new(), chosen: vec![], gone: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, setup: None, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: vec![], reading: None, seen: vec![], judged: vec![], cache, to, from, waker, work, menus: Cell::new(0),
+            at: None, picked: HashMap::new(), chosen: vec![], gone: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, setup: None, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: vec![], reading: None, seen: vec![], judged: vec![], cache, to, from, waker, focus: Focus::default(), work, menus: Cell::new(0),
         }
     }
     /// Once the window is there: looks whether the list is still what it should be, and goes on noticing what changes.
@@ -108,9 +110,10 @@ impl Manager {
             Msg::Chosen(r) => { self.choosing = false; match r { Ok(Some(p)) => self.dropped(p), Ok(None) => {} Err(e) => {
                 eprintln!("simi: {e}");
                 // Without a portal nobody can choose, though a file can still be dropped here.
-                self.dropped(PathBuf::new());
-                if let Some(f) = &mut self.file { f.page = file::Page::Bad("无法打开文件选择窗口".into()); }
+                self.complain("无法打开文件选择窗口".into());
             } } }
+            // What's open by now matters more.
+            Msg::Cant(e) => if self.dialog.is_none() { self.complain(e); },
             Msg::Interface => {
                 let t = theme::load();
                 qingqi::design::set_motion(theme::motion());
@@ -318,7 +321,11 @@ impl Manager {
     /// Of one program, what's safe to do right away.
     pub fn install(&mut self, i: u32) { if self.danger(i).is_none() { self.work(Job::Install(vec![i])); } }
     pub fn renew(&mut self, i: u32) { if !self.is_unsafe(i) { self.work(Job::Renew(vec![i])); } }
-    pub fn open(&self, i: u32) { if let Some(e) = self.stock.has(i).and_then(|o| o.entry.as_ref()) { crate::app::launch(&e.file); } }
+    pub fn open(&self, i: u32) {
+        let Some(p) = self.stock.has(i).and_then(|o| o.entry.as_ref()).map(|e| e.file.clone()) else { return };
+        let (t, w) = (self.to.clone(), self.waker.clone());
+        starts::start(&self.focus, move |f| starts::program(&p, f), move |r| if let Err(e) = r.and_then(Started::outcome) { t.send(Msg::Cant(e)).ok(); w.wake(); });
+    }
     pub fn many(&mut self) {
         let v = std::mem::take(&mut self.chosen);
         self.full = false;
@@ -350,7 +357,7 @@ impl Manager {
             Cmd::Why | Cmd::Look => {}
             Cmd::Mark => if let Some(i) = self.at { self.mark(i); },
             Cmd::Copy => if let Some(i) = self.now() { let n = self.stock.name(i).to_owned(); w.copy_text(&n); },
-            Cmd::Site => if let Some(u) = self.now().and_then(|i| self.site(i)) { work::show(&u); },
+            Cmd::Site => if let Some(u) = self.now().and_then(|i| self.site(i)) { starts::page(u, &self.focus); },
             Cmd::Remove => self.remove(),
             Cmd::Source(i) => if let Some(a) = self.at { if a == i { self.picked.remove(&a); } else { self.picked.insert(a, i); } },
             Cmd::Aur(a) => self.set_aur(a),
@@ -377,6 +384,8 @@ impl Manager {
         let (t, w) = (self.to.clone(), self.waker.clone());
         std::thread::spawn(move || { t.send(Msg::Chosen(super::choose::file())).ok(); w.wake(); });
     }
+    /// Says why something can't be done.
+    fn complain(&mut self, why: String) { self.dropped(PathBuf::new()); if let Some(f) = &mut self.file { f.page = file::Page::Bad(why); } }
     /// A file somebody has chosen or dropped on the window.
     pub fn dropped(&mut self, p: PathBuf) {
         let w = self.waker.clone();
@@ -391,6 +400,7 @@ impl Manager {
     pub fn heard(&mut self) {
         let Some(f) = &mut self.file else { return };
         f.hear();
+        if std::mem::take(&mut f.gone) && self.dialog == Some(Dialog::File) { self.dialog = None; }
         let Some(n) = f.there.take() else { return };
         let flat = matches!(f.page, file::Page::Flat(_));
         match [flat, true, false].iter().find_map(|k| self.stock.find(*k, &n).filter(|i| self.stock.has(*i).is_some())) { Some(i) => self.show(i), None => f.page = file::Page::Nothing }
