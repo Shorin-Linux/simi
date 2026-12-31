@@ -148,7 +148,7 @@ pub fn why(f: Fail) -> Why {
         Fail::Removes { gone, .. } => Why::Pacman(Trouble::Conflict(gone)),
         Fail::Outdated(_) => Why::Pacman(Trouble::Old),
         Fail::Recipe(_) => say(tr("Couldn't read the build files", "无法读取构建文件")),
-        Fail::Offline => Why::Pacman(Trouble::Offline), Fail::Server(_) => Why::Pacman(Trouble::Server), Fail::Space => Why::Pacman(Trouble::Space), Fail::Locked => Why::Pacman(Trouble::Locked),
+        Fail::Offline => Why::Pacman(Trouble::Offline), Fail::Server(_) | Fail::Busy(_) => Why::Pacman(Trouble::Server), Fail::Space => Why::Pacman(Trouble::Space), Fail::Locked => Why::Pacman(Trouble::Locked),
         Fail::Build { why, .. } => match why {
             simaur::Why::Sources => say(tr("Couldn't download the source files", "源文件下载失败")), simaur::Why::Sums => say(tr("The downloaded files have wrong checksums", "下载的文件与构建文件中的校验值不符")), simaur::Why::Signature => say(tr("Couldn't verify the source signatures", "无法验证源文件的签名")),
             simaur::Why::Lacks(n) => Why::Say(trf!("The build didn't produce {n}", "没有构建出 {n}")), simaur::Why::Older { made, .. } => Why::Say(trf!("The build gave an older version: {made}", "构建的版本 {made} 低于已安装的版本")),
