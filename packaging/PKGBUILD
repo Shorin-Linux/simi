@@ -18,7 +18,7 @@ optdepends=('vulkan-driver: draw with the GPU'
             'openai-codex: AI that reviews packages from the AUR'
             'litemiyu-bin: AI that reviews packages from the AUR'
             'opencode: AI for pac and pacr'
-            'miyu: AI for pac and pacr'
+            'miyu-core: AI for pac and pacr'
             'python: pac takes over the settings of LiteMiyu and Miyu')
 # The smallest build also needs a nightly Rust with its source: rustup component add rust-src
 makedepends=('cargo' 'git' 'lld')
