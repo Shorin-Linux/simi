@@ -215,7 +215,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "simaur"
 version = "0.1.0"
-source = "git+https://github.com/Shorin-Linux/simaur?rev=924d708d4a6d8b4d075989e9f031338440f58d16#924d708d4a6d8b4d075989e9f031338440f58d16"
+source = "git+https://github.com/Shorin-Linux/simaur?rev=19b84abe292eb63006079ecf9757c6c54b80ebcb#19b84abe292eb63006079ecf9757c6c54b80ebcb"
 dependencies = [
  "libc",
 ]
