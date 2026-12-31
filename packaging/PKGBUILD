@@ -8,16 +8,15 @@ arch=('x86_64')
 license=('MIT' 'GPL-3.0-or-later')
 depends=('glibc' 'libgcc' 'wayland' 'fontconfig' 'freetype2' 'harfbuzz' 'libxkbcommon' 'librsvg' 'cairo' 'gdk-pixbuf2'
          'glib2' 'hicolor-icon-theme' 'coreutils' 'libarchive' 'pacman' 'polkit' 'curl' 'git' 'bubblewrap' 'fakeroot' 'binutils' 'systemd' 'desktop-file-utils' 'archlinux-appstream-data'
-         'bash' 'fzf' 'jq' 'sudo')
+         'bash' 'fzf' 'jq' 'less' 'sudo')
 provides=('shorin-pac')
 conflicts=('shorin-pac')
 optdepends=('flatpak: programs from Flathub')
 # The smallest build also needs a nightly Rust with its source: rustup component add rust-src
 makedepends=('cargo' 'git' 'lld')
 # The last commit of the checkout this file is in.
-source=("$pkgname::git+file://$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
-        'git+https://github.com/SHORiN-KiWATA/shorin-pac.git')
-sha256sums=('SKIP' 'SKIP')
+source=("$pkgname::git+file://$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")")
+sha256sums=('SKIP')
 options=('!debug')
 
 pkgver() {
@@ -56,7 +55,8 @@ package() {
   # The part that runs as root, only ever started by pkexec.
   install -Dm755 "target/$CARCH-unknown-linux-gnu/release/simi-root" -t "$pkgdir/usr/lib/simi"
   install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/simi"
-  "$srcdir/shorin-pac/packaging/install.sh" "$pkgdir"
+  install -Dm644 pac/LICENSE "$pkgdir/usr/share/licenses/simi/LICENSE.pac"
+  pac/packaging/install.sh "$pkgdir"
   cd data
   install -Dm644 org.simi.install.policy -t "$pkgdir/usr/share/polkit-1/actions"
   install -Dm644 simi.desktop simi-link.desktop simi-manager.desktop -t "$pkgdir/usr/share/applications"

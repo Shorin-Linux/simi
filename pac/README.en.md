@@ -36,22 +36,7 @@ Because AUR packages are uploaded by users and may pose security risks, `pac` do
 
 ## Quick start
 
-If you already have paru or yay, install it from the AUR directly:
-
-```bash
-paru -S shorin-pac-git
-```
-
-If not, install it with makepkg:
-
-```bash
-sudo pacman -S --needed base-devel git
-git clone https://aur.archlinux.org/shorin-pac-git.git
-cd shorin-pac-git
-makepkg -si
-```
-
-Once it is installed, you can use these commands:
+`pac` and `pacr` come with the simi package. You can use these commands:
 
 ```bash
 pac         # Search for and install packages

@@ -36,22 +36,7 @@ shorin-pac 是 Arch Linux 上的终端 TUI 软件包管理工具，提供两个�
 
 ## 快速上手
 
-如果已经安装了 paru 或 yay，可以直接从 AUR 安装：
-
-```bash
-paru -S shorin-pac-git
-```
-
-如果没有，使用 makepkg 安装：
-
-```bash
-sudo pacman -S --needed base-devel git
-git clone https://aur.archlinux.org/shorin-pac-git.git
-cd shorin-pac-git
-makepkg -si
-```
-
-安装完成后，可以使用下面这些命令：
+`pac` 和 `pacr` 包含在 simi 的软件包里，可以使用下面这些命令：
 
 ```bash
 pac         # 搜索并安装软件包
