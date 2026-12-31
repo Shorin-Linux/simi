@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# 假 pacman：-T 把假 sudo 用 -S 装过的依赖算作已安装，FAKE_NOT_INSTALLED 里的除外；其余的都交给真的
+[[ "$1 $2" == "-T --" ]] || exec /usr/bin/pacman "$@"
+shift 2
+for d; do
+    if [[ " ${FAKE_NOT_INSTALLED:-} " == *" $d "* ]] || ! grep '^sudo pacman -S ' "$STUB_LOG" | grep -qF -- " $d"; then echo "$d"; missing=127; fi
+done
+exit "${missing:-0}"

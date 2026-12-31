@@ -66,8 +66,8 @@ has "其余的仍然来自 VAUR" "$out" "以下软件包来自 VAUR，已经过 
 # --- 官方 AUR 连不上，或者问不到 VAUR 的判定 ---
 export FAKE_OFFICIAL_DOWN=1
 out=$("$PAC" -Sua --noconfirm 2>&1 < /dev/null | plain)
-has "官方 AUR 连不上时列出没有检查的" "$out" "警告：未能检查更新的软件包：sptest-new sptest-evil sptest-gone"
-has "-Qua 也列出没有检查的" "$("$PAC" -Qua 2>&1)" "未能检查更新的软件包：sptest-new"
+has "官方 AUR 连不上时列出没有检查的" "$out" "警告：无法连接官方 AUR，未检查更新：sptest-new sptest-evil sptest-gone"
+has "-Qua 也列出没有检查的" "$("$PAC" -Qua 2>&1)" "未检查更新：sptest-new"
 has "-Si 说明官方 AUR 连不上" "$("$PAC" -Si sptest-new 2>&1)" "无法连接官方 AUR"
 has "预览说明官方 AUR 连不上" "$("$PAC" --aur-info sptest-new "$WORK" 2>&1)" "无法连接官方 AUR"
 unset FAKE_OFFICIAL_DOWN

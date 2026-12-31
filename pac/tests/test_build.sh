@@ -52,6 +52,23 @@ run -a '[Y/n/v]' ^C -- "$PAC" --no-ai -S sptest-repodep > /dev/null; is "提问�
 : > "$STUB_LOG"; run -a '[Y/n/v]' n -- "$PAC" --no-ai -S sptest-repodep > /dev/null; is "选 n" "$?:$(did)" "0:"
 is "不留临时目录" "$(ls "$TMPDIR")" ""
 
+# --- pacman 做完了，依赖还是没有装上：例如在 IgnorePkg 里，询问时选了不装 ---
+out=$(FAKE_NOT_INSTALLED="zz-not-installed>=2" yes_to sptest-repodep sptest-clean)
+is "只问一次，缺少依赖的不构建，其余的照常" "$?:$(did)" "1:-S --needed --asdeps -- zz-not-installed>=2|build in sptest-lib|build in sptest-clean|-U -- sptest-lib sptest-clean|-D --asdeps -- sptest-lib"
+has "说明缺少哪个" "$out" "错误：以下依赖未能安装：zz-not-installed>=2"
+has "列出没有装上的" "$out" ">> 未安装：sptest-repodep"
+out=$(FAKE_WAITS=lacks FAKE_NOT_INSTALLED=zz-lost yes_to sptest-clean)
+is "构建时才发现缺少的也只装一次" "$?:$(did)" "1:-S --needed --asdeps -- zz-lost"
+has "说明缺少哪个" "$out" "错误：以下依赖未能安装：zz-lost"
+out=$(FAKE_WAITS=lacks yes_to sptest-clean); is "pacman 认为装上了，simaur 仍然要求" "$?:$(did):$(grep -c "未能安装：zz-lost" <<< "$out")" "1:-S --needed --asdeps -- zz-lost:1"
+out=$(FAKE_WAITS=package yes_to sptest-clean); is "构建好的软件包也是" "$(grep -c '^simaur build ' "$STUB_LOG"):$(grep -c "未能安装：sptest-clean" <<< "$out")" "2:1"
+for w in nothing garbled; do
+    out=$(FAKE_WAITS=$w yes_to sptest-clean); is "没有说要装什么：$w" "$?:$(did):$(grep -c '^simaur build ' "$STUB_LOG"):$(grep -c "错误：无法读取 simaur 的构建结果。" <<< "$out")" "1::1:1"
+done
+out=$(FAKE_SUM=bad yes_to sptest-clean); is "软件包文件和构建时不同就不安装" "$?:$(did)" "1:build in sptest-clean"
+has "说明是哪个" "$out" "错误：sptest-clean 的软件包文件已损坏或被修改，未安装。请重试。"
+is "下次重新构建" "$(find "$SHELVES/sptest-clean" -name '*.zst')" ""
+
 # --- 没有沙盒 ---
 export FAKE_BUILD=stages
 out=$(yes_to sptest-app)

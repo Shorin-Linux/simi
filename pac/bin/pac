@@ -479,6 +479,9 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[AUR_ERR_BREAKS]="错误：安装 %s 会破坏以下已安装软件包的依赖：%s"
     MSG[AUR_ERR_OUTDATED]="错误：需要先升级系统，请运行 pac -Syu。"
     MSG[AUR_ERR_PLAN]="错误：无法安装 %s（%s）。"
+    MSG[AUR_ERR_STILL]="错误：以下依赖未能安装：%s"
+    MSG[AUR_ERR_CHANGED]="错误：%s 的软件包文件已损坏或被修改，未安装。请重试。"
+    MSG[AUR_ERR_RESULT]="错误：无法读取 simaur 的构建结果。"
     MSG[AUR_PROVIDER_ASK]="多个 AUR 软件包可提供 %s（%s 需要）："
     MSG[AUR_PROVIDER_PROMPT]="请输入编号（默认=1）："
     MSG[AUR_VOTES]="得票"
@@ -509,6 +512,7 @@ if [[ "$IS_CHINESE_LOCALE" == true ]]; then
     MSG[UPG_CHECKING]=">> 正在检查 AUR 软件包更新……"
     MSG[UPG_MISSING]="\033[1;33m警告：\033[0m不在 AUR 中的软件包："
     MSG[UPG_UNCHECKED]="\033[1;33m警告：\033[0m未能检查更新的软件包："
+    MSG[UPG_NO_AUR]="\033[1;33m警告：\033[0m无法连接官方 AUR，未检查更新："
     MSG[UPG_LATEST]="最新提交"
     MSG[UPG_UNSAFE]="\033[1;33m警告：\033[0m%s：VAUR 判定为不安全（危险等级 %s），不会升级"
     MSG[UPG_NONE]="没有可升级的 AUR 软件包。"
@@ -649,6 +653,9 @@ else
     MSG[AUR_ERR_BREAKS]="Error: installing %s would break the dependencies of: %s"
     MSG[AUR_ERR_OUTDATED]="Error: the system has to be upgraded first. Run pac -Syu."
     MSG[AUR_ERR_PLAN]="Error: could not install %s (%s)."
+    MSG[AUR_ERR_STILL]="Error: these dependencies could not be installed: %s"
+    MSG[AUR_ERR_CHANGED]="Error: the package file of %s is damaged or was modified, so it was not installed. Try again."
+    MSG[AUR_ERR_RESULT]="Error: could not read the build result of simaur."
     MSG[AUR_PROVIDER_ASK]="Several AUR packages provide %s (required by %s):"
     MSG[AUR_PROVIDER_PROMPT]="Enter a number (default=1): "
     MSG[AUR_VOTES]="votes"
@@ -679,6 +686,7 @@ else
     MSG[UPG_CHECKING]=">> Checking for AUR upgrades..."
     MSG[UPG_MISSING]="\033[1;33mwarning:\033[0m packages not found in the AUR: "
     MSG[UPG_UNCHECKED]="\033[1;33mwarning:\033[0m could not check these packages for updates: "
+    MSG[UPG_NO_AUR]="\033[1;33mwarning:\033[0m could not connect to the official AUR; not checked for upgrades: "
     MSG[UPG_LATEST]="latest-commit"
     MSG[UPG_UNSAFE]="\033[1;33mwarning:\033[0m %s: rated unsafe by VAUR (danger level %s), will not be upgraded"
     MSG[UPG_NONE]="No AUR packages to upgrade."
@@ -2127,7 +2135,7 @@ pick_aur_upgrades() {
     done
     outdated=("${rows[@]}") rows=()
     (( ${#missing[@]} == 0 )) || echo -e "${MSG[UPG_MISSING]}${missing[*]}" >&2
-    (( ${#unchecked[@]} == 0 )) || echo -e "${MSG[UPG_UNCHECKED]}${unchecked[*]}" >&2
+    (( ${#unchecked[@]} == 0 )) || aur_say_unchecked "${unchecked[@]}"
     if (( ${#outdated[@]} == 0 )); then
         echo -e "\033[32m${MSG[UPG_NONE]}\033[0m"
         return 0
@@ -2272,7 +2280,7 @@ cli_query_upgrades() {
             echo "$bold$name $green$old$off -> $green$new$off"
         fi
     done
-    [[ -z "$failed" ]] || echo -e "${MSG[UPG_UNCHECKED]}${failed# }" >&2
+    [[ -z "$failed" ]] || aur_say_unchecked "${failed# }"
     return "$found"
 }
 

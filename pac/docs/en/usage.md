@@ -125,7 +125,7 @@ After you select AUR packages, `pac` goes through these steps:
 
 3. Build and install
 
-    Install the dependencies from the repos, build the AUR packages in a sandbox in dependency order, then install all of them at once. AUR dependencies that are only needed for building are not installed on the system. PGP keys needed to verify the sources are downloaded automatically and are not imported into your keyring.
+    Install the dependencies from the repos, build the AUR packages in a sandbox in dependency order, then install all of them at once. If a dependency is not installed, for example because you chose not to install a package in `IgnorePkg`, the packages that need it are not built and the others are installed as usual. AUR dependencies that are only needed for building are not installed on the system. PGP keys needed to verify the sources are downloaded automatically and are not imported into your keyring.
 
     The files that are built are the ones that were reviewed; if a file has changed, `pac` does not build it. To save time, the packages' own tests are not run.
 

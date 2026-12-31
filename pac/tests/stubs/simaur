@@ -4,6 +4,8 @@
 真的 simaur 只连 https，也不看 PATH，所以没法让它用假服务器；真的在 real_install.sh 里用。
 依赖只看名字以 sptest- 开头的，其余的当作软件库里的。没有写 FAKE_BUILD 时构建都失败，后面的安装步骤不会进行；
 FAKE_BUILD=ok 时成功，FAKE_BUILD=stages 时像没有沙盒那样，需要的 AUR 依赖要先装上。
+FAKE_WAITS 让 build 每次都说还要先装什么：lacks 软件库里的，package 构建好的，nothing 什么都没有列出，garbled 不是 JSON。
+FAKE_SUM=bad 时报告的校验值和文件不一致。
 """
 import hashlib, json, os, re, subprocess, sys, urllib.request
 
@@ -74,7 +76,7 @@ def updates():
         if vercmp(found["Version"], old) > 0 or name.endswith("-git"):
             out.append({"name": name, "old": old, "new": found["Version"], "moving": name.endswith("-git"), "ignored": False, **verdict})
     if mine and not out and len(unchecked) == len(mine): fail("offline", code=7)
-    end({"vaur": use_vaur, "updates": out, "missing": missing, "unchecked": unchecked})
+    end({"vaur": use_vaur, "updates": out, "missing": missing, "unchecked": unchecked, "aur_error": {"kind": "offline", "names": []} if unchecked else None})
 
 
 def fetch():
@@ -141,17 +143,22 @@ def build():
     there = [n for n in made() if re.search(rf"^sudo pacman -U .*/{re.escape(n)}\.pkg", log, re.M)]
     lacks = [n for n in parts[only]["needs"] if n in made() and n not in there] if not plan["sandbox"] else []
 
-    def say(names, error, code):
-        end({"lacks": [], "packages": [{"name": n, "file": os.path.join(out, n + ".pkg.tar.zst"), "for": parts[n]["packages"][0]["for"]} for n in names],
+    def say(names, error, code, lacks=()):
+        path = lambda n: os.path.join(out, n + ".pkg.tar.zst")
+        sha = lambda n: "0" * 64 if os.environ.get("FAKE_SUM") == "bad" else hashlib.sha256(open(path(n), "rb").read()).hexdigest()
+        end({"lacks": list(lacks), "packages": [{"name": n, "file": path(n), "sum": sha(n), "for": parts[n]["packages"][0]["for"]} for n in names],
              "remove": [], "current": [], "unchecked": [], "left": [], "failed": [], "log": None, "error": error}, code)
 
+    waits = os.environ.get("FAKE_WAITS")
+    if waits == "garbled": print("{"); sys.exit(17)
+    if waits: open(os.path.join(out, only + ".pkg.tar.zst"), "w").close(); say([only] if waits == "package" else [], {"kind": "waits", "names": ["zz-lost"]}, 17, ["zz-lost"] if waits == "lacks" else [])
     if lacks: say(lacks, {"kind": "waits", "names": lacks}, 17)
     print("simaur build in", only, file=LOG, flush=True)
     print("==> Making package:", only, file=sys.stderr)
     if os.environ.get("FAKE_BUILD", "") in ("", "not " + only):
         print(f"[错误] 构建 {only} 失败。", file=sys.stderr)
         say([n for n in made() if n not in there], {"kind": "build", "names": [only], "why": "failed"}, 8)
-    open(os.path.join(out, only + ".pkg.tar.zst"), "w").close()
+    with open(os.path.join(out, only + ".pkg.tar.zst"), "w") as f: f.write(only)
     say([n for n in made() if n not in there], None, 0)
 
 

@@ -31,6 +31,7 @@ aur_is_vaur() { [[ "$AUR_URL" == "$AUR_VAUR_URL" ]]; }   # 只认这一个地址
 
 AUR_SOURCE_CHECKED=false
 AUR_FALLBACK=false   # VAUR 连不上，这一次用官方 AUR
+AUR_NO_ANSWER=false  # 检查更新时官方 AUR 没有回应
 aur_select_source() {
     # 访问 AUR 之前调用，每次运行只检查一次。只看服务本身是否可用，查不到某个包不算
     [[ "$AUR_SOURCE_CHECKED" == false ]] || return 0
@@ -683,7 +684,8 @@ aur_drop_shelf() {
 }
 
 aur_install_deps() {
-    # aur_install_deps 依赖串...：从软件库安装，标记为依赖
+    # aur_install_deps 依赖串...：从软件库安装，标记为依赖。没有装成返回 1；pacman 做完了还缺的记进调用方的 lacking，返回 2，
+    # 例如 IgnorePkg 里的软件包，在 pacman 询问时选了不装
     echo
     echo -e "\033[32m${MSG[AUR_INSTALL_REPO_DEPS]}\033[0m$*"
     echo "----------------------------------------"
@@ -692,14 +694,19 @@ aur_install_deps() {
         echo -e "\033[31m${MSG[AUR_REPO_DEPS_FAIL]}\033[0m" >&2
         return 1
     fi
+    mapfile -t lacking < <(pacman -T -- "$@")
+    (( ${#lacking[@]} )) || return 0
+    printf "\033[31m${MSG[AUR_ERR_STILL]}\033[0m\n" "${lacking[*]}" >&2
+    return 2
 }
 
 aur_install_built() {
     # 一次装上 AUR_BUILT 里现在要装的软件包，装好的包名记进调用方的 done_pkgs
-    local n
-    local -a names=() files=() asdeps=()
+    local n i
+    local -a names=() files=() sums=() asdeps=()
     mapfile -t names < <(jq -r '.packages[].name' "$AUR_BUILT")
     mapfile -t files < <(jq -r '.packages[].file' "$AUR_BUILT")
+    mapfile -t sums < <(jq -r '.packages[].sum' "$AUR_BUILT")
     (( ${#files[@]} )) || return 0
     for n in "${names[@]}"; do
         # 新装的依赖记成「作为依赖安装」；已经装着的包保持原来的安装原因
@@ -711,6 +718,13 @@ aur_install_built() {
     echo -e "\033[32m${MSG[INSTALLING]}\033[0m${names[*]}"
     echo "----------------------------------------"
     aur_gray "\$ sudo pacman -U ${files[*]}"
+    for i in "${!files[@]}"; do
+        [[ "$(sha256sum < "${files[i]}")" != "${sums[i]}  -" ]] || continue
+        # 删掉它，下次重新构建
+        rm -f -- "${files[i]:?}"
+        printf "\033[31m${MSG[AUR_ERR_CHANGED]}\033[0m\n" "${names[i]}" >&2
+        return 1
+    done
     if ! aur_pacman -U -- "${files[@]}"; then
         printf "\033[31m${MSG[AUR_INSTALL_FAIL]}\033[0m\n" "${names[*]}" >&2
         return 1
@@ -722,10 +736,11 @@ aur_install_built() {
 }
 
 aur_build_one() {
-    # 构建一个 pkgbase；失败返回 1，软件库里的依赖没有装上返回 2。软件包留在 AUR_SHELF，最后一起安装。
-    # 不能使用沙盒时，它需要的 AUR 依赖要先装上，simaur 会列出是哪些
-    local rc
-    local -a deps=()
+    # 构建一个 pkgbase，失败返回 1。软件包留在 AUR_SHELF，最后一起安装。
+    # 不能使用沙盒时，它需要的 AUR 依赖要先装上，simaur 会列出是哪些。同样的要求只满足一次：再次出现说明没有装上，再装也一样
+    local rc wants
+    local -a deps=() lacking=()
+    local -A asked=()
     echo
     printf "\033[32m${MSG[AUR_BUILDING]}\033[0m\n" "$1"
     echo "----------------------------------------"
@@ -733,15 +748,27 @@ aur_build_one() {
         rc=0
         aur_simaur build "${build[@]}" --only "$1" "$AUR_SHELF" > "$AUR_BUILT.new" || rc=$?
         # 命令本身出错时没有软件包的列表，上一次的仍然有效
-        if jq -e '.packages' "$AUR_BUILT.new" >/dev/null 2>&1; then mv -f -- "$AUR_BUILT.new" "$AUR_BUILT"; fi
+        wants=""
+        if jq -e '.packages' "$AUR_BUILT.new" >/dev/null 2>&1; then
+            mv -f -- "$AUR_BUILT.new" "$AUR_BUILT"
+            wants=$(jq -r '(.lacks + [.packages[].name]) | join(" ")' "$AUR_BUILT")
+        fi
         case "$rc" in
             0) return 0 ;;
             17) ;;
             130) exit 130 ;;
             *) return 1 ;;
         esac
+        if [[ -z "$wants" ]]; then
+            echo -e "\033[31m${MSG[AUR_ERR_RESULT]}\033[0m" >&2
+            return 1
+        elif [[ -n "${asked[$wants]:-}" ]]; then
+            printf "\033[31m${MSG[AUR_ERR_STILL]}\033[0m\n" "$wants" >&2
+            return 1
+        fi
+        asked[$wants]=1
         mapfile -t deps < <(jq -r '.lacks[]' "$AUR_BUILT")
-        if (( ${#deps[@]} )); then aur_install_deps "${deps[@]}" || return 2; else aur_install_built || return 1; fi
+        if (( ${#deps[@]} )); then aur_install_deps "${deps[@]}" || return 1; else aur_install_built || return 1; fi
     done
 }
 
@@ -749,7 +776,7 @@ aur_build_all() {
     # 构建 AUR_DECISION 为 reviewed / unreviewed 的 pkgbase，然后一起安装。
     # 先一次装好所有软件库依赖，最后把只在构建时用到、现在没人需要的包列出来问要不要卸。
     local b e n before after repo_deps rc AUR_SHELF AUR_BUILT="$TMP_DIR/built.json"
-    local -a todo=() deps=() done_pkgs=() failed=("${AUR_UNRESOLVED[@]}") orphans=() build=()
+    local -a todo=() deps=() done_pkgs=() failed=("${AUR_UNRESOLVED[@]}") orphans=() build=() lacking=()
     local -A failed_set=()
     build=(--json --from "$AUR_PLAN_DIR" --id "$AUR_PLAN_ID" --keep-sources --makepkg-conf "$TMP_DIR/makepkg.conf")
     for b in "${AUR_BASE_ORDER[@]}"; do
@@ -773,9 +800,14 @@ aur_build_all() {
     repo_deps=""
     for b in "${todo[@]}"; do repo_deps+="${AUR_BASE_REPO_DEPS[$b]}"; done
     mapfile -t deps < <(printf '%s' "$repo_deps" | awk 'NF && !seen[$0]++')
-    if (( ${#deps[@]} )); then aur_install_deps "${deps[@]}" || return 1; fi
+    if (( ${#deps[@]} )); then aur_install_deps "${deps[@]}" || (( $? == 2 )) || return 1; fi
+    # 缺少依赖的不构建，其余的照常
+    for b in "${todo[@]}"; do
+        for n in "${lacking[@]}"; do [[ $'\n'"${AUR_BASE_REPO_DEPS[$b]}" != *$'\n'"$n"$'\n'* ]] || failed_set[$b]=1; done
+    done
 
     for b in "${todo[@]}"; do
+        [[ -z "${failed_set[$b]:-}" ]] || continue
         for e in ${AUR_BASE_EDGES[$b]}; do
             if [[ -n "${failed_set[$e]:-}" ]]; then
                 printf "\033[33m${MSG[AUR_SKIP_DEP]}\033[0m\n" "$(aur_base_label "$b")" "$(aur_base_label "$e")"
@@ -823,7 +855,7 @@ aur_is_wanted() {
 aur_outdated() {
     # AUR_OUTDATED：每项 "包名 本机版本 AUR版本 情况"，只列要告诉用户的外来包；IgnorePkg 里的跳过。情况：
     #   ok 有新版本；unreviewed 有新版本，但 VAUR 还没审查完；unsafe:N VAUR 判为不安全，不升级；
-    #   unchecked 没能检查；missing AUR 上查不到（-debug 是构建时附带的，本来就没有，不列）
+    #   unchecked 没能检查（官方 AUR 没有回应时 AUR_NO_ANSWER 为 true）；missing AUR 上查不到（-debug 是构建时附带的，本来就没有，不列）
     local name old new verdict danger pat json="$TMP_DIR/updates.json" down=false
     local -a ignore=()
     AUR_OUTDATED=()
@@ -863,6 +895,13 @@ aur_outdated() {
         printf '\n%b\n' "${MSG[AUR_FALLBACK]}" >&2
         AUR_URL="$AUR_OFFICIAL_URL" AUR_FALLBACK=true AUR_SOURCE_CHECKED=true
     fi
+    AUR_NO_ANSWER=false
+    if aur_is_vaur || [[ "$AUR_URL" == "$AUR_OFFICIAL_URL" ]]; then AUR_NO_ANSWER=$(jq '.aur_error != null' "$json"); fi
+}
+
+aur_say_unchecked() {
+    # aur_say_unchecked 包名...：aur_outdated 没能检查的
+    if [[ "$AUR_NO_ANSWER" == true ]]; then echo -e "${MSG[UPG_NO_AUR]}$*" >&2; else echo -e "${MSG[UPG_UNCHECKED]}$*" >&2; fi
 }
 
 # --- pac -S / -Ss / -Sc 用到的查询和清理 ---

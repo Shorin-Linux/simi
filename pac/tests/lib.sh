@@ -44,7 +44,7 @@ start_server() {
         > "$XDG_CONFIG_HOME/shorin-pac/config.json"
 }
 
-# sudo、fzf、flatpak、curl 和 simaur 是假的，见 stubs/ 里各自的说明
+# sudo、fzf、flatpak、curl 和 simaur 是假的，pacman 只有 -T 是假的，见 stubs/ 里各自的说明
 use_stubs() { export PATH="$TESTS_DIR/stubs:$PATH" STUB_LOG="$WORK/stub.log" SHORIN_PAC_SIMAUR="$TESTS_DIR/stubs/simaur"; : > "$STUB_LOG"; }
 built() { sed -n 's/^simaur build in //p' "$STUB_LOG" | sort | xargs; }   # 构建过哪些 pkgbase
 
