@@ -383,7 +383,8 @@ impl Manager {
         }
         let vim = !m.shift && plain;
         let (list, empty) = (self.prefs.view == View::List, self.words.text.is_empty());
-        self.settle();
+        // Several letters may come at once, and only what the last one leaves is shown.
+        if !matches!(k, Key::Text(_) | Key::Backspace) { self.settle(); }
         let row = if list { 1 } else { self.ui.room.cols.max(1) as isize };
         let half = row * HALF[list as usize] as isize;
         let by = match k {

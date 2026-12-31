@@ -149,6 +149,8 @@ fn short(t: &str, w: &[u8]) -> u8 {
 /// The letters of a word one after another, close together, and the first one where a word begins. Says where they are, in characters.
 fn loose(t: &str, w: &str) -> Option<Vec<usize>> {
     if w.chars().count() < 3 { return None; }
+    // Most don't even have the letters, which is quickly seen.
+    if t.is_ascii() && { let mut t = t.bytes(); !w.bytes().all(|c| t.any(|b| low(b) == c)) } { return None; }
     let t: Vec<char> = t.chars().flat_map(char::to_lowercase).collect();
     let mut at = vec![];
     for c in w.chars() { let from = at.last().map_or(0, |i| i + 1); at.push(from + t[from..].iter().position(|x| *x == c)?); }
@@ -241,6 +243,8 @@ mod tests {
         assert_eq!(["vscode", "vsc", "vsco", "visualstudio", "vcode", "visual", "studioc", "visuals"].map(|w| short("Visual Studio Code", w.as_bytes())), [BEGINS, BEGINS, WORD, WORD, 0, 0, 0, WORD]);
         assert_eq!((short("File Renamer", b"fire"), short("GNU Image Manipulation Program", b"gimp"), short("Steam", b"steam")), (0, BEGINS, 0));
         assert!(ask("", true).is_empty() && ask("   ", false).is_empty());
+        // Capitals, a sign that's a letter in small only, one that comes too early, and one that isn't there.
+        assert_eq!([("NeoVim", "nvm"), ("Neo\u{212a}", "nek"), ("vim-neo", "nvm"), ("NeoVim", "nvx"), ("NeoVim", "nvé")].map(|(t, w)| loose(t, w)), [Some(vec![0, 3, 5]), Some(vec![0, 1, 3]), None, None, None]);
     }
     #[test]
     fn what_was_typed_is_marked() {
