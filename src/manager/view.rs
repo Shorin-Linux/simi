@@ -1,5 +1,6 @@
 //! How it looks. The numbers are the design's, in points.
 
+use qingqi::{count, lang::{self, Tr, tr}, trf};
 use qingqi::edit::TextEdit;
 use qingqi::el::{self, Color, Cut, col, el, field, picture, row, text};
 use qingqi::font::Style;
@@ -182,14 +183,14 @@ pub fn whole_top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
 pub fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
     let tight = w <= TIGHT;
     let (part, open) = (s.ui.find.now(), if tight { w - 20.0 - if s.ui.frame.is_some() && w < 380.0 { 34.0 + GAPS * 2.0 } else { 34.0 * 2.0 + GAPS * 3.0 } } else { FIND.1 });
-    let more = flat(s, l, "more", "菜单", Sign::More, None, false, Act::More);
+    let more = flat(s, l, "more", tr("Menu", "菜单"), Sign::More, None, false, Act::More);
     // The number keeps its place beside the name, which gives way first.
     let own = wide(p, k, s.title(), HEAD, true).ceil() + 1.0;
     let name = row().pl(6.0).gap(8.0).center_y().child(text(s.title(), HEAD, l.ink).bold().w(own)).child(small(s.count(), l.mute).cut(Cut::End).grow(1.0));
-    let look = flat(s, l, "find", "搜索（Ctrl+F）", Sign::Find, None, false, Act::Find);
+    let look = flat(s, l, "find", tr("Search (Ctrl+F)", "搜索（Ctrl+F）"), Sign::Find, None, false, Act::Find);
     let wide = FIND.0 + (open - FIND.0) * part;
     let find = if part > 0.0 {
-        let hint = if s.tab == Tab::Has { "搜索已安装的软件" } else { "搜索软件" };
+        let hint = if s.tab == Tab::Has { tr("Search installed software", "搜索已安装的软件") } else { tr("Search software", "搜索软件") };
         // What was searched for goes with it.
         let f = field(if s.finding { &s.words } else { &s.ui.said }, hint, TEXT, l.ink, l.mute, l.select).key("words").label(hint).grow(1.0);
         let f = if s.finding { f.on_press(Act::Field) } else { f };
@@ -201,9 +202,9 @@ pub fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
     let n = s.stock.updates().len();
     let on = s.tab == Tab::Up && !s.is_searching();
     let mut rest = vec![];
-    if on && s.can_renew_all() { rest.extend([strong(s, l, "all", "全部更新", Kindly::Plain, Act::All), el().w(2.0)]); }
+    if on && s.can_renew_all() { rest.extend([strong(s, l, "all", tr("Update all", "全部更新"), Kindly::Plain, Act::All), el().w(2.0)]); }
     rest.extend(super::pages::switch(s, l));
-    if n > 0 && !(on && cramped(330.0)) { rest.push(flat(s, l, "ups", &format!("{n} 个更新"), Sign::Ups, Some(n), on, Act::Ups)); }
+    if n > 0 && !(on && cramped(330.0)) { rest.push(flat(s, l, "ups", &count!(n, "{n} update", "{n} updates", "{n} 个更新"), Sign::Ups, Some(n), on, Act::Ups)); }
     let v = row().px(10.0).gap(GAPS).center_y().child(more);
     if !tight || part == 0.0 { return v.child(name.grow(1.0)).child(find).children(rest).children(look_of(s, l)); }
     if part >= 1.0 { return v.child(row().grow(1.0).pl(GAPS).child(find)).children(look_of(s, l)); }
@@ -219,7 +220,7 @@ pub fn top(s: &Manager, p: &mut Painter, k: f32, l: &Tone, w: f32) -> El {
 }
 /// What the other view is.
 fn look_of(s: &Manager, l: &Tone) -> El {
-    let (n, g) = if s.prefs.view == View::List { ("卡片视图（Ctrl+1）", Sign::Grid) } else { ("列表视图（Ctrl+2）", Sign::Rows) };
+    let (n, g) = if s.prefs.view == View::List { (tr("Card view (Ctrl+1)", "卡片视图（Ctrl+1）"), Sign::Grid) } else { (tr("List view (Ctrl+2)", "列表视图（Ctrl+2）"), Sign::Rows) };
     flat(s, l, "view", n, g, None, false, Act::View)
 }
 
@@ -232,12 +233,12 @@ fn nav(s: &Manager, l: &Tone, room: &Room) -> El {
         let e = if low { e } else { e.w_full() };
         if is(tab) { e.fill(l.pick) } else { e.hover(l.hover) }
     };
-    let first = [one(Tab::Get(0), "全部", Sign::Cube), one(Tab::Hot, "热门", Sign::Flame), one(Tab::Has, "已安装", Sign::Has)];
-    let kinds = CATS.iter().zip(KINDS).enumerate().map(|(i, (n, g))| one(Tab::Get(i as u8 + 1), n, g));
-    let all = col().key("nav").label("侧栏").scroll(0.0).on_press(Act::Side);
+    let first = [one(Tab::Get(0), tr("All", "全部"), Sign::Cube), one(Tab::Hot, tr("Popular", "热门"), Sign::Flame), one(Tab::Has, tr("Installed", "已安装"), Sign::Has)];
+    let kinds = CATS.iter().zip(KINDS).enumerate().map(|(i, (n, g))| one(Tab::Get(i as u8 + 1), n.get(), g));
+    let all = col().key("nav").label(tr("Sidebar", "侧栏")).scroll(0.0).on_press(Act::Side);
     // It's as wide as it was while it goes, and what's beyond the edge can't be seen.
     if low { return all.child(row().gap(2.0).pin(Some(8.0 - s.ui.tabs.at), Some(0.0), None, None).h(ROW).children(first).children(kinds)); }
-    let head = row().h(18.0).w_full().px(12.0).center_y().child(small("分类", l.mute));
+    let head = row().h(18.0).w_full().px(12.0).center_y().child(small(tr("Categories", "分类"), l.mute));
     all.child(col().key("nav-all").pin(Some(8.0), Some(-s.ui.tabs.at), None, None).w((s.prefs.wide - 12.0).max(0.0)).children(first).child(el().h(10.0)).child(head).child(el().h(4.0)).children(kinds).child(el().h(12.0)))
 }
 
@@ -252,7 +253,7 @@ pub fn scroll_bar(l: &Tone, st: Strip, r: Rect, s: &Manager) -> El {
 }
 
 fn items(s: &Manager, p: &mut Painter, k: f32, l: &Tone, room: &Room, r: Rect) -> El {
-    let e = col().key("list").label("软件").scroll(0.0).on_press(Act::Blank);
+    let e = col().key("list").label(tr("Software", "软件")).scroll(0.0).on_press(Act::Blank);
     if s.items.is_empty() { return e.center().children(none(s, l)); }
     let v = s.prefs.view;
     let at = s.ui.list.at;
@@ -273,14 +274,14 @@ fn none(s: &Manager, l: &Tone) -> Vec<El> {
     let wait = |x: &str| vec![row().gap(8.0).center_y().child(turning(s, l)).child(t(x, l.mute))];
     // Moments after the start nothing is known yet.
     if s.blank { return vec![]; }
-    if s.is_early() { return wait("正在读取软件列表"); }
+    if s.is_early() { return wait(tr("Reading the software list", "正在读取软件列表")); }
     if s.is_searching() {
-        if s.short && s.tab != Tab::Has { return wait("正在获取 AUR 软件"); }
-        let mut v = say("没有找到软件");
-        if s.tab == Tab::Has { v.extend([el().h(14.0), button(s, l, "wider", "搜索全部软件", Kindly::Plain, Act::Wider)]); }
+        if s.short && s.tab != Tab::Has { return wait(tr("Getting the AUR's packages", "正在获取 AUR 软件")); }
+        let mut v = say(tr("No software found", "没有找到软件"));
+        if s.tab == Tab::Has { v.extend([el().h(14.0), button(s, l, "wider", tr("Search all software", "搜索全部软件"), Kindly::Plain, Act::Wider)]); }
         return v;
     }
-    match s.tab { Tab::Up if s.busy => wait("正在检查更新"), Tab::Up if s.missed => say("无法检查更新"), Tab::Up => say("软件已是最新"), Tab::Hot if s.asking => wait("正在获取热门软件"), Tab::Hot => say("无法获取热门软件"), _ => say("没有软件") }
+    match s.tab { Tab::Up if s.busy => wait(tr("Checking for updates", "正在检查更新")), Tab::Up if s.missed => say(tr("Couldn't check for updates", "无法检查更新")), Tab::Up => say(tr("Everything is up to date", "软件已是最新")), Tab::Hot if s.asking => wait(tr("Getting popular software", "正在获取热门软件")), Tab::Hot => say(tr("Couldn't get popular software", "无法获取热门软件")), _ => say(tr("No software", "没有软件")) }
 }
 /// Something goes on, nobody knows for how long.
 pub fn turning(s: &Manager, l: &Tone) -> El { let (ring, arc) = s.ui.turning(&s.pics); el().size(14.0, 14.0).child(picture(Some(ring), 14.0, l.full).pin(Some(0.0), Some(0.0), None, None)).child(picture(Some(arc), 14.0, l.accent).pin(Some(0.0), Some(0.0), None, None)) }
@@ -289,12 +290,12 @@ fn card(s: &Manager, l: &Tone, i: u32) -> El {
     let c = s.source_of(i);
     let (key, own) = (format!("item-{i}"), format!("do-{i}"));
     let (has, bad, step) = (s.stock.has(c), s.danger(c), s.step(c));
-    let (say, ink) = match (bad, &step) { (Some(n), _) => (format!("危险等级 {n}"), l.red), (None, Some(v)) => (v.clone(), l.mute), _ => (s.value(c).unwrap_or_else(|| s.stock.about(c).into()), l.mute) };
+    let (say, ink) = match (bad, &step) { (Some(n), _) => (trf!("Danger level {n}", "危险等级 {n}"), l.red), (None, Some(v)) => (v.clone(), l.mute), _ => (s.value(c).unwrap_or_else(|| s.stock.about(c).into()), l.mute) };
     let title = s.stock.title(c);
     let job = s.task(c);
     let (say, ink) = match job { Some(t) => (t.phase(true), if t.is_on() { l.mute } else { l.red }), None => (say, ink) };
     let on = job.filter(|t| t.is_on());
-    let b = if on.is_some() || bad.is_some() { None } else if step.is_some() { s.can_renew(c).then_some(("更新", Kindly::Card, Act::Renew(c))) } else if has.is_none() { Some(("安装", Kindly::Card, Act::Get(c))) } else { has.and_then(|o| o.entry.as_ref()).map(|_| ("打开", Kindly::Quiet, Act::Open(c))) };
+    let b = if on.is_some() || bad.is_some() { None } else if step.is_some() { s.can_renew(c).then_some((tr("Update", "更新"), Kindly::Card, Act::Renew(c))) } else if has.is_none() { Some((tr("Install", "安装"), Kindly::Card, Act::Get(c))) } else { has.and_then(|o| o.entry.as_ref()).map(|_| (tr("Open", "打开"), Kindly::Quiet, Act::Open(c))) };
     let e = row().key(&*key).label(title).pl(12.0).pr(10.0).gap(12.0).center_y().radius(12.0).fill(if s.at == Some(i) { l.pick } else { l.card }).on_press(Act::Item(i))
         .child(on.map_or_else(|| face(s, l, c, 40.0, 1.1), |t| super::pages::busy(s, l, Some(c), 40.0, 1.1, 5.0, t.part)))
         .child(col().grow(1.0).gap(1.0).child(t(title, l.ink).bold().line(20.0).cut(Cut::End)).child(small(say, ink).line(18.0).cut(Cut::End)))
@@ -307,13 +308,17 @@ fn line(s: &Manager, p: &mut Painter, k: f32, l: &Tone, i: u32, low: bool, from:
     let (key, own) = (format!("item-{i}"), format!("mark-{i}"));
     let (name, has, on) = (s.stock.plain(i), s.stock.has(i).is_some(), s.chosen.contains(&i));
     let hue = match s.stock.kind(i) { Kind::Repo => l.repo, Kind::Aur => l.aur, Kind::Flat => l.flat };
-    let (say, ink) = if let Some(n) = s.danger(i) { (format!("危险等级 {n}"), l.red) } else if let Some(v) = s.step(i).or_else(|| s.value(i)) { (v, l.mute) } else if s.is_unseen(i) && !has { ("未审查".into(), l.amber) } else { (s.stock.version(i).into(), l.mute) };
+    let (say, ink) = if let Some(n) = s.danger(i) { (trf!("Danger level {n}", "危险等级 {n}"), l.red) } else if let Some(v) = s.step(i).or_else(|| s.value(i)) { (v, l.mute) } else if s.is_unseen(i) && !has { (tr("Not reviewed", "未审查").into(), l.amber) } else { (s.stock.version(i).into(), l.mute) };
     let job = s.task(i);
     let (say, ink) = match job { Some(t) => (t.phase(true), if t.is_on() { l.mute } else { l.red }), None => (say, ink) };
     let gap = if low { 8.0 } else { 10.0 };
     // Two versions take more than one.
-    let most: f32 = match (low, s.step(i).is_some()) { (true, false) => 92.0, (true, true) => 150.0, _ => 190.0 };
-    let end = wide(p, k, &say, SMALL, false).ceil().min(most);
+    // What's being done is longer in English.
+    let most: f32 = match (low, s.step(i).is_some()) { (true, false) if job.is_some() && !lang::zh() => 120.0, (true, false) => 92.0, (true, true) => 150.0, _ => 190.0 };
+    let mut end = wide(p, k, &say, SMALL, false).ceil();
+    // Where there's no room for it, it doesn't say how fast.
+    let say = match say.split_once(" · ") { Some((what, _)) if job.is_some() && end > most => { end = wide(p, k, what, SMALL, false).ceil(); what.to_owned() } _ => say };
+    let end = end.min(most);
     let ticked = matches!(s.tab, Tab::Get(_) | Tab::Hot) && has;
     let marks = if s.sought.is_empty() { vec![] } else { seek::marks(name, &s.sought) };
     let words = if marks.iter().any(|m| *m) {
@@ -323,8 +328,8 @@ fn line(s: &Manager, p: &mut Painter, k: f32, l: &Tone, i: u32, low: bool, from:
         row().children(v.into_iter().map(|(x, m)| if m { t(x, l.accent).bold() } else { t(x, l.ink) }))
     } else { t(name, l.ink).cut(Cut::End) };
     let tick = on.then(|| s.pics.sign(Sign::Tick, 12.0, 3.4));
-    let mark = row().key(&*own).label("选择").size(20.0, ROW).center().on_press(Act::Mark(i)).child(widgets::check(None, 16.0, l.accent, l.full, l.on).radius(5.0));
-    let mark = if on { row().key(&*own).label("取消选择").size(20.0, ROW).center().on_press(Act::Mark(i)).child(row().size(16.0, 16.0).radius(5.0).center().fill(l.accent).child(picture(tick, 12.0, l.on))) } else if s.has_box(i) { mark } else { el().size(20.0, ROW) };
+    let mark = row().key(&*own).label(tr("Select", "选择")).size(20.0, ROW).center().on_press(Act::Mark(i)).child(widgets::check(None, 16.0, l.accent, l.full, l.on).radius(5.0));
+    let mark = if on { row().key(&*own).label(tr("Deselect", "取消选择")).size(20.0, ROW).center().on_press(Act::Mark(i)).child(row().size(16.0, 16.0).radius(5.0).center().fill(l.accent).child(picture(tick, 12.0, l.on))) } else if s.has_box(i) { mark } else { el().size(20.0, ROW) };
     let e = row().key(&*key).label(name).pl(8.0).pr(12.0).gap(gap).center_y().radius(10.0).on_press(Act::Item(i))
         .child(mark)
         .child(small(s.stock.from(i), hue).cut(Cut::End).w(from))
@@ -338,16 +343,16 @@ fn line(s: &Manager, p: &mut Painter, k: f32, l: &Tone, i: u32, low: bool, from:
 pub fn bar(s: &Manager, p: &mut Painter, k: f32, l: &Tone, room: &Room) -> Option<(El, f32)> {
     if s.prefs.view != View::List || s.chosen.is_empty() { return None; }
     let n = s.chosen.len();
-    let (say, how) = match s.tab { Tab::Has => (format!("卸载 {n} 个"), Kindly::Red), Tab::Up => (format!("更新 {n} 个"), Kindly::Plain), _ => (format!("安装 {n} 个"), Kindly::Main) };
+    let (say, how) = match s.tab { Tab::Has => (trf!("Uninstall {n}", "卸载 {n} 个"), Kindly::Red), Tab::Up => (trf!("Update {n}", "更新 {n} 个"), Kindly::Plain), _ => (trf!("Install {n}", "安装 {n} 个"), Kindly::Main) };
     let end = wide(p, k, &say, TEXT, true).ceil() + 32.0;
     let across = room.list[2] - room.pad.0 - room.pad.1 - 16.0 - end - 38.0 - 12.0;
     let all: Vec<(u32, f32)> = s.chosen.iter().rev().map(|i| (*i, (wide(p, k, s.stock.plain(*i), SMALL, false).ceil() + 20.0).min(200.0).min(across.max(40.0)))).collect();
-    let chip = |(i, w): (u32, f32)| row().key(format!("chip-{i}")).label(s.stock.plain(i)).hint("取消选择").size(w, 32.0).px(10.0).center().radius(10.0).fill(if s.ui.is_hot(&format!("chip-{i}")) { l.full } else { l.fill }).on_press(Act::Unmark(i)).child(small(s.stock.plain(i), l.ink).cut(Cut::End));
-    let mut more = |x: String| { let hot = s.ui.is_hot("rest"); let w = wide(p, k, &x, SMALL, false).ceil() + 20.0; row().key("rest").label(&*x).size(w, 32.0).center().radius(10.0).fill(if hot { l.hover } else { [0; 4] }).on_press(Act::Full).child(small(x, if hot { l.ink } else { l.mute })) };
+    let chip = |(i, w): (u32, f32)| row().key(format!("chip-{i}")).label(s.stock.plain(i)).hint(tr("Deselect", "取消选择")).size(w, 32.0).px(10.0).center().radius(10.0).fill(if s.ui.is_hot(&format!("chip-{i}")) { l.full } else { l.fill }).on_press(Act::Unmark(i)).child(small(s.stock.plain(i), l.ink).cut(Cut::End));
+    let mut more = |x: String| { let hot = s.ui.is_hot("rest"); let w = wide(p, k, &x, SMALL, false).ceil() + 20.0; (row().key("rest").label(&*x).size(w, 32.0).center().radius(10.0).fill(if hot { l.hover } else { [0; 4] }).on_press(Act::Full).child(small(x, if hot { l.ink } else { l.mute })), w) };
     let mut high = 38.0;
     let chips = if s.full {
         let mut lines: Vec<(Vec<El>, f32)> = vec![(vec![], 0.0)];
-        for (e, w) in all.iter().map(|c| (chip(*c), c.1)).chain([(more("收起".into()), 44.0)]) {
+        for (e, w) in all.iter().map(|c| (chip(*c), c.1)).chain([more(tr("Show less", "收起").into())]) {
             if lines.last().is_some_and(|o| !o.0.is_empty() && o.1 + w > across) { lines.push((vec![], 0.0)); }
             let o = lines.last_mut().unwrap();
             o.0.push(e);
@@ -362,10 +367,10 @@ pub fn bar(s: &Manager, p: &mut Painter, k: f32, l: &Tone, room: &Room) -> Optio
         let (mut used, mut fit) = (0.0, all.len());
         if need > across { fit = 0; for c in &all { used += c.1 + 6.0; if used + 76.0 > across && fit > 0 { break; } fit += 1; } }
         let rest = all.len() - fit;
-        row().grow(1.0).gap(6.0).scroll(0.0).h(38.0).center_y().children(all[..fit].iter().map(|c| chip(*c))).children((rest > 0).then(|| more(format!("还有 {rest} 个"))))
+        row().grow(1.0).gap(6.0).scroll(0.0).h(38.0).center_y().children(all[..fit].iter().map(|c| chip(*c))).children((rest > 0).then(|| more(trf!("{rest} more", "还有 {rest} 个")).0))
     };
     let hot = s.ui.is_hot("clear");
-    let clear = row().size(38.0, 38.0).key("clear").label("全部取消").hint("全部取消").center().radius(10.0).hover(l.hover).on_press(Act::Clear).child(sign(s, Sign::Close, 18.0, if hot { l.ink } else { l.mute }));
+    let clear = row().size(38.0, 38.0).key("clear").label(tr("Deselect all", "全部取消")).hint(tr("Deselect all", "全部取消")).center().radius(10.0).hover(l.hover).on_press(Act::Clear).child(sign(s, Sign::Close, 18.0, if hot { l.ink } else { l.mute }));
     // Beside several lines the buttons are at the last one.
     let low = |e: El| col().h(high).child(el().h(high - 38.0)).child(e);
     Some((row().key("bar").padding(8.0).gap(6.0).radius(14.0).fill(l.card).on_press(Act::Nothing).child(chips).child(low(clear)).child(low(strong(s, l, "many", &say, how, Act::Many))), high + 16.0))
@@ -391,25 +396,25 @@ pub fn title(s: &Manager, l: &Tone, i: u32) -> El {
     row().w_full().gap(14.0).center_y().child(face(s, l, i, 56.0, 1.1)).child(col().grow(1.0).child(text(title, HEAD, l.ink).bold().line(21.6).cut(Cut::Wrap(4)).w_full()).child(small(sub, l.mute).line(LINE).cut(Cut::Wrap(4)).w_full()))
 }
 /// How dangerous something is, and why.
-pub fn danger(l: &Tone, n: u8, why: &str) -> El { alarm(l, format!("不安全，危险等级 {n}"), why, l.red) }
+pub fn danger(l: &Tone, n: u8, why: &str) -> El { alarm(l, trf!("Unsafe, danger level {n}", "不安全，危险等级 {n}"), why, l.red) }
 pub fn alarm(l: &Tone, what: impl Into<String>, why: &str, c: Color) -> El { col().w_full().child(t(what, c).bold().line(LINE)).child(t(why, l.ink).line(LINE).cut(Cut::Wrap(40)).w_full()) }
 /// Whether somebody has looked through its recipe, and the line that shows that.
-pub const SAFE: &str = "安全审查";
-pub fn files(l: &Tone) -> (&'static str, El) { ("构建文件", inline(row().key("read").label("查看构建文件").h(26.0).px(8.0).radius(7.0).center_y().hover(l.hover).on_press(Act::Read).child(t("查看", l.ink)), 26.0, 8.0)) }
+pub const SAFE: Tr = Tr("Security review", "安全审查");
+pub fn files(l: &Tone) -> (&'static str, El) { (tr("Build files", "构建文件"), inline(row().key("read").label(tr("View build files", "查看构建文件")).h(26.0).px(8.0).radius(7.0).center_y().hover(l.hover).on_press(Act::Read).child(t(tr("View", "查看"), l.ink)), 26.0, 8.0)) }
 
 /// Those at the bottom of the details.
 pub fn side_buttons(s: &Manager, l: &Tone) -> Vec<El> {
     s.side_buttons().into_iter().map(|d| {
         // It stands where 安装 does.
         let e = if matches!(d.key, "install" | "yes") { strong(s, l, d.key, d.label, d.how, d.act) } else { button(s, l, d.key, d.label, d.how, d.act) }.grow(1.0);
-        lit(s, l, d.key, (4.0, 4.0), 16.0, if d.key == "remove" { e.hint("卸载（Delete）") } else { e })
+        lit(s, l, d.key, (4.0, 4.0), 16.0, if d.key == "remove" { e.hint(tr("Uninstall (Delete)", "卸载（Delete）")) } else { e })
     }).collect()
 }
 /// Around what the keys are on, and a little away from a button so that it shows on any colour. `out`: how far, across and up, and `radius` is that of the line.
 pub fn lit(s: &Manager, l: &Tone, key: &str, out: (f32, f32), radius: f32, e: El) -> El { if s.is_picked(key) { e.child(el().pin(Some(-out.0), Some(-out.1), Some(-out.0), Some(-out.1)).radius(radius).ring(l.accent, 2.0)) } else { e } }
 fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
     if let Some(e) = super::pages::page(s, p, k, l, r) { return e; }
-    let e = col().key("side").label("介绍").padding(16.0).gap(14.0).radius(14.0).fill(l.card).scroll(s.ui.side.at).on_press(Act::Nothing);
+    let e = col().key("side").label(tr("Details", "介绍")).padding(16.0).gap(14.0).radius(14.0).fill(l.card).scroll(s.ui.side.at).on_press(Act::Nothing);
     let (Some(at), Some(i)) = (s.at, s.now()) else { return el().key("side") };
     let (k_, list) = (&s.stock, s.prefs.view == View::List);
     let (has, bad, kind) = (k_.has(i), s.danger(i), k_.kind(i));
@@ -419,23 +424,23 @@ fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
     };
     let mut v: Vec<(&'static str, El)> = vec![];
     let (from, about) = (s.source(i).to_owned(), s.about_source(i));
-    v.push(("来源", if s.has_choice() {
+    v.push((tr("Source", "来源"), if s.has_choice() {
         let hot = s.ui.is_hot("source");
-        inline(row().key("source").label("来源").hint(about).h(28.0).pl(10.0).pr(6.0).gap(4.0).radius(10.0).center_y().fill(if hot { l.hover } else { l.fill }).on_press(Act::Source).child(t(from, l.ink)).child(sign(s, Sign::Below, 14.0, l.ink)), 28.0, 6.0)
+        inline(row().key("source").label(tr("Source", "来源")).hint(about).h(28.0).pl(10.0).pr(6.0).gap(4.0).radius(10.0).center_y().fill(if hot { l.hover } else { l.fill }).on_press(Act::Source).child(t(from, l.ink)).child(sign(s, Sign::Below, 14.0, l.ink)), 28.0, 6.0)
     } else { row().grow(1.0).child(el().grow(1.0)).child(t(from, l.ink).line(LINE).key(format!("from-{at}")).hint(about)) }));
     let mut add = |n: &'static str, x: String| if !x.is_empty() { v.push((n, said(x, l.ink))); };
-    if k_.size(i) > 0 { add("占用空间", super::state::size(k_.size(i))); }
-    if has.is_none() && k_.rec(i).load > 0 { add("下载", super::state::size(k_.rec(i).load)); }
+    if k_.size(i) > 0 { add(tr("Installed size", "占用空间"), super::state::size(k_.size(i))); }
+    if has.is_none() && k_.rec(i).load > 0 { add(tr("Download size", "下载"), super::state::size(k_.rec(i).load)); }
     if kind == Kind::Aur && has.is_none() {
-        if bad.is_none() { v.push((SAFE, if s.is_unseen(i) { said("未审查", l.amber) } else { said("VAUR 已审查", l.ink) })); }
+        if bad.is_none() { v.push((SAFE.get(), if s.is_unseen(i) { said(tr("Not reviewed", "未审查"), l.amber) } else { said(tr("Reviewed by VAUR", "VAUR 已审查"), l.ink) })); }
         v.push(files(l));
     }
     if list {
         let mut add = |n: &'static str, x: String| if !x.is_empty() { v.push((n, said(x, l.ink))); };
-        add("依赖", k_.needs(i).into());
-        add("许可证", k_.licence(i).into());
-        add("网址", k_.url(i).into());
-        if kind == Kind::Aur { add("投票", k_.rec(i).votes.to_string()); }
+        add(tr("Dependencies", "依赖"), k_.needs(i).into());
+        add(tr("License", "许可证"), k_.licence(i).into());
+        add(tr("URL", "网址"), k_.url(i).into());
+        if kind == Kind::Aur { add(tr("Votes", "投票"), k_.rec(i).votes.to_string()); }
     }
     let act = row().w_full().gap(8.0).children(side_buttons(s, l));
     let e = e.child(title(s, l, i)).child(words).child(facts(l, v));
@@ -452,9 +457,9 @@ pub const ASK: (f32, f32, f32, f32) = (420.0, 32.0, 22.0, 16.0);
 fn dialog(s: &Manager, p: &mut Painter, k: f32, l: &Tone, d: Dialog, size: (f32, f32)) -> El {
     let c = col().key("dialog").w(ASK.0.min(size.0 - ASK.1)).padding(ASK.2).gap(ASK.3).radius(16.0).fill(l.top).border(l.edge).shadow(40.0).on_press(Act::Nothing);
     let c = match d {
-        Dialog::Settings => c.child(text("设置", HEAD, l.ink).bold().line(21.6)).child(sets(s, l, true)).child(ends(s, l, vec![("close", "关闭", Kindly::Plain, Act::Close)])),
-        Dialog::Review => c.child(text("软件包未经审查", HEAD, l.ink).bold().line(21.6)).child(t("请选择用于审查构建文件的 AI。", l.ink).line(LINE).cut(Cut::Wrap(4)).w_full()).child(sets(s, l, false))
-            .child(ends(s, l, vec![("close", "取消", Kindly::Plain, Act::Close), ("go", "继续", if s.is_set() { Kindly::Main } else { Kindly::Off }, Act::Chosen)])),
+        Dialog::Settings => c.child(text(tr("Settings", "设置"), HEAD, l.ink).bold().line(21.6)).child(sets(s, l, true)).child(ends(s, l, vec![("close", tr("Close", "关闭"), Kindly::Plain, Act::Close)])),
+        Dialog::Review => c.child(text(tr("This package hasn't been reviewed", "软件包未经审查"), HEAD, l.ink).bold().line(21.6)).child(t(tr("Choose the AI that reviews build files.", "请选择用于审查构建文件的 AI。"), l.ink).line(LINE).cut(Cut::Wrap(4)).w_full()).child(sets(s, l, false))
+            .child(ends(s, l, vec![("close", tr("Cancel", "取消"), Kindly::Plain, Act::Close), ("go", tr("Continue", "继续"), if s.is_set() { Kindly::Main } else { Kindly::Off }, Act::Chosen)])),
         Dialog::File => file(s, l, c),
         // The window is dark at once. What's asked comes a moment later.
         Dialog::Leave => if s.holds().is_some() { el() } else { super::pages::leave(s, p, k, l, size, c).shown(s.ui.card.now()) },
@@ -472,9 +477,9 @@ fn sets(s: &Manager, l: &Tone, all: bool) -> El {
         row().key(key).label(now).h(32.0).pl(10.0).pr(8.0).gap(4.0).radius(10.0).center_y().fill(if hot { l.full } else { l.fill }).on_press(act).child(t(now, l.ink)).child(sign(s, Sign::Below, 14.0, l.ink))
     };
     let write = |n: Line, e: &TextEdit| row().w(FILL).h(32.0).px(10.0).radius(10.0).center_y().fill(l.full).child(field(e, "", TEXT, l.ink, l.mute, l.select).key(n.key()).label(n.title()).grow(1.0).on_press(Act::Line(n)));
-    let first = all.then(|| ("AUR 来源", choice("aurs", s.prefs.aur.title(), Act::Aurs)));
+    let first = all.then(|| (tr("AUR source", "AUR 来源"), choice("aurs", s.prefs.aur.title(), Act::Aurs)));
     let lines = Line::of(s.prefs.ai).iter().filter_map(|n| Some((n.title(), write(*n, s.setup.as_ref()?.line(*n)))));
-    facts(l, vec![]).children(first.into_iter().chain([("AI 审查", choice("reviews", s.prefs.ai.unwrap_or_default().title(), Act::Reviews))]).chain(lines).enumerate().map(|(n, (name, e))| {
+    facts(l, vec![]).children(first.into_iter().chain([(tr("AI review", "AI 审查"), choice("reviews", s.prefs.ai.unwrap_or_default().title(), Act::Reviews))]).chain(lines).enumerate().map(|(n, (name, e))| {
         let one = row().w_full().h(46.0).gap(14.0).center_y().child(t(name, l.ink).grow(1.0)).child(e);
         if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) }
     }))
@@ -488,33 +493,35 @@ fn file(s: &Manager, l: &Tone, c: El) -> El {
     let c = match &f.page {
         Page::Reading => c.child(own(false)),
         Page::Package => {
-            let (who, ink) = match &f.sign { None => (String::new(), l.ink), Some(crate::app::Sign::Repo(r)) => (super::state::source(r).to_owned(), l.ink), Some(crate::app::Sign::By(n)) => (n.clone(), l.ink), Some(crate::app::Sign::Strange) => ("未知签名".into(), l.amber), Some(_) => ("没有签名".into(), l.amber) };
-            c.child(own(false)).child(facts(l, vec![("来源", said(who, ink))]))
+            let (who, ink) = match &f.sign { None => (String::new(), l.ink), Some(crate::app::Sign::Repo(r)) => (super::state::source(r).to_owned(), l.ink), Some(crate::app::Sign::By(n)) => (n.clone(), l.ink), Some(crate::app::Sign::Strange) => (tr("Unknown signature", "未知签名").into(), l.amber), Some(_) => (tr("Not signed", "没有签名").into(), l.amber) };
+            c.child(own(false)).child(facts(l, vec![(tr("Source", "来源"), said(who, ink))]))
         }
         Page::Image => c.child(own(false)),
-        Page::Flat(_) => c.child(own(true)).child(facts(l, vec![("来源", said("Flathub", l.ink))])),
-        Page::Search => c.child(warn("不支持此安装包")).child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在查找适配的软件包…", l.mute).line(LINE))),
+        Page::Flat(_) => c.child(own(true)).child(facts(l, vec![(tr("Source", "来源"), said("Flathub", l.ink))])),
+        Page::Search => c.child(warn(tr("This package isn't supported", "不支持此安装包"))).child(row().gap(8.0).center_y().child(turning(s, l)).child(t(tr("Looking for a matching package…", "正在查找适配的软件包…"), l.mute).line(LINE))),
         Page::Match(o) => {
             let i = s.found();
             let title = i.map(|i| s.stock.title(i)).or(o.title.as_deref()).unwrap_or(&o.name);
             let from = i.map_or(&*o.from, |i| s.stock.from(i));
             let icon = i.map_or_else(|| row().size(36.0, 36.0).center().child(picture(Some(s.pics.sign(Sign::Cube, 28.8, 1.1)), 28.8, l.mute)), |i| face(s, l, i, 36.0, 1.1));
             let one = row().w_full().py(7.0).gap(14.0).center_y().child(icon).child(col().grow(1.0).child(t(title, l.ink).bold().line(LINE).cut(Cut::End)).child(small(format!("{} {} · {from}", o.name, o.version), l.mute).line(LINE).cut(Cut::End)));
-            c.child(warn("不支持此安装包")).child(t("已自动为您找到适配的软件包，是否安装？", l.ink).line(LINE).cut(Cut::Wrap(3)).w_full()).child(facts(l, vec![]).child(one))
+            c.child(warn(tr("This package isn't supported", "不支持此安装包"))).child(t(tr("A matching package was found. Install it?", "已自动为您找到适配的软件包，是否安装？"), l.ink).line(LINE).cut(Cut::Wrap(3)).w_full()).child(facts(l, vec![]).child(one))
         }
-        Page::Nothing => c.child(warn("没有找到适配的软件包")),
+        Page::Nothing => c.child(warn(tr("No matching package found", "没有找到适配的软件包"))),
         Page::Bad(why) => c.child(warn(why)),
     };
     c.child(ends(s, l, super::pages::asked(s)))
 }
 /// The buttons of a dialog, at its right.
 pub fn ends(s: &Manager, l: &Tone, v: Vec<(&str, &str, Kindly, Act)>) -> El {
-    row().w_full().pt(4.0).gap(8.0).child(el().grow(1.0)).children(v.into_iter().map(|(key, n, how, act)| lit(s, l, key, (4.0, 4.0), 14.0, button(s, l, key, n, how, act).h(36.0).radius(10.0).w(84f32.max(n.chars().count() as f32 * TEXT + 32.0)))))
+    row().w_full().pt(4.0).gap(8.0).child(el().grow(1.0)).children(v.into_iter().map(|(key, n, how, act)| lit(s, l, key, (4.0, 4.0), 14.0, least(button(s, l, key, n, how, act).h(36.0).radius(10.0), 84.0 - 32.0))))
 }
+/// What's on it is in the middle of at least that much room.
+fn least(mut e: El, w: f32) -> El { let on = std::mem::take(&mut e.kids); e.child(col().center_x().children(on).child(el().size(w, 0.0))) }
 /// Over all of it, on the window's own background, while a file is held over it.
 pub fn drop(s: &Manager) -> El {
     let l = &s.tone;
-    col().key("drop").center().gap(14.0).on_press(Act::Nothing).child(picture(Some(s.pics.sign(Sign::Cube, 80.0, 1.1)), 80.0, l.accent)).child(text("松开即可安装", HEAD, l.ink).bold())
+    col().key("drop").center().gap(14.0).on_press(Act::Nothing).child(picture(Some(s.pics.sign(Sign::Cube, 80.0, 1.1)), 80.0, l.accent)).child(text(tr("Drop to install", "松开即可安装"), HEAD, l.ink).bold())
 }
 
 // Menus

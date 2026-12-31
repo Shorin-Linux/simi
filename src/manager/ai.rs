@@ -9,12 +9,13 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use qingqi::{lang::{self, tr}, trf};
 use qingqi::process::Progress;
 use qingqi::process;
 
 use super::prefs::Review;
 use crate::formats::{clean, clean_lines};
-use crate::view::join;
+use crate::view::{ahead, behind};
 use crate::web::Json;
 
 /// How long an answer may take, and how long it is at most.
@@ -64,7 +65,7 @@ pub fn ask(w: &Who, rules: &str, text: &str, p: &Progress) -> Result<String, Str
     let d = room.path();
     let put = |n: &str, s: &str| std::fs::write(d.join(n), s).map(|()| d.join(n)).map_err(|e| e.to_string());
     if matches!(w.review, Review::DeepSeek | Review::Own) { return server(w, d, rules, text, p); }
-    let bin = tool(w.review).ok_or_else(|| format!("没有安装 {who}"))?;
+    let bin = tool(w.review).ok_or_else(|| trf!("{who} isn't installed", "没有安装 {who}"))?;
     let empty = nowhere().map_err(|e| e.to_string())?;
     let input = put("text", text)?;
     let out = d.join("answer");
@@ -98,7 +99,9 @@ pub fn ask(w: &Who, rules: &str, text: &str, p: &Progress) -> Result<String, Str
     if o.well && !said.trim().is_empty() { return Ok(said); }
     // Some complain where the answer would be.
     let why = [&o.noise, &o.said].into_iter().find_map(|b| clean_lines(&String::from_utf8_lossy(b)).lines().rev().map(clean).find(|l| !l.is_empty()));
-    Err(match why { Some(l) => format!("{}：{}", join(who, "运行失败"), l.chars().take(200).collect::<String>()), None => join(who, "运行失败") })
+    let n = ahead(who);
+    let failed = trf!("{who} failed", "{n}运行失败");
+    Err(match why { Some(l) => lang::about(failed, l.chars().take(200).collect::<String>()), None => failed })
 }
 /// Without these it could read whatever the user can. One that doesn't know them isn't asked.
 const SHELL: [&str; 2] = ["features.shell_tool=false", "features.unified_exec=false"];
@@ -109,7 +112,7 @@ fn doubted(noise: &str) -> Option<&'static str> { let k = noise.split_once("unkn
 
 /// Why nothing came back.
 enum Fail { Stopped, Late, Start(std::io::Error) }
-impl Fail { fn say(self, who: &str) -> String { match self { Fail::Stopped => String::new(), Fail::Late => join(who, "长时间没有回答"), Fail::Start(e) => format!("{}：{e}", join("无法运行", who)) } } }
+impl Fail { fn say(self, who: &str) -> String { match self { Fail::Stopped => String::new(), Fail::Late => { let n = ahead(who); trf!("No answer from {who} for a long time", "{n}长时间没有回答") } Fail::Start(e) => { let n = behind(who); trf!("Couldn't run {who}: {e}", "无法运行{n}：{e}") } } } }
 struct Output { well: bool, said: Vec<u8>, noise: Vec<u8> }
 
 /// Runs one of them to its end, or until it's no longer wanted or takes too long.
@@ -153,7 +156,7 @@ fn hear(r: Option<impl Read + Send + 'static>, most: usize, last: bool) -> Recei
 /// Whether a server is one that talks as Anthropic's does, which others offer below a path with that name.
 fn is_claude(place: &str) -> bool { place.split('/').skip(2).any(|s| s == "anthropic" || s.split(':').next().is_some_and(|h| h == "anthropic.com" || h.ends_with(".anthropic.com"))) }
 fn server(w: &Who, d: &Path, rules: &str, text: &str, p: &Progress) -> Result<String, String> {
-    if !w.is_whole() { return Err("AI 审查的设置不完整".into()); }
+    if !w.is_whole() { return Err(tr("The settings for AI review are incomplete", "AI 审查的设置不完整").into()); }
     let base = if w.review == Review::DeepSeek { DEEPSEEK } else { w.place.trim_end_matches('/') };
     let claude = is_claude(base);
     let t = |s: &str| Json::Text(s.into());
@@ -161,16 +164,17 @@ fn server(w: &Who, d: &Path, rules: &str, text: &str, p: &Progress) -> Result<St
     let one = |who: &str, s: &str| map(vec![("role", t(who)), ("content", t(s))]);
     let ask = if claude { map(vec![("model", t(&w.model)), ("max_tokens", Json::Number(WORDS)), ("system", t(rules)), ("messages", Json::List(vec![one("user", text)]))]) } else { map(vec![("model", t(&w.model)), ("stream", Json::Bool(false)), ("messages", Json::List(vec![one("system", rules), one("user", text)]))]) };
     std::fs::write(d.join("ask"), ask.write()).map_err(|e| e.to_string())?;
-    let (who, end) = (if w.review == Review::Own { "AI 服务" } else { w.review.title() }, if claude { "messages" } else { "chat/completions" });
+    let (who, end) = (if w.review == Review::Own { tr("the AI service", "AI 服务") } else { w.review.title() }, if claude { "messages" } else { "chat/completions" });
     let has = base.ends_with("/v1");
     // Some leave it to the user to know that it's in there.
     let ways: Vec<String> = if has { vec![format!("{base}/{end}")] } else if claude { vec![format!("{base}/v1/{end}")] } else { vec![format!("{base}/{end}"), format!("{base}/v1/{end}")] };
     let mut o = (0, vec![]);
     for u in &ways { o = post(u, &if claude { vec![format!("x-api-key: {}", w.key), "anthropic-version: 2023-06-01".into()] } else { vec![format!("Authorization: Bearer {}", w.key)] }, &d.join("ask"), p).map_err(|e| e.say(who))?; if o.0 != 404 { break; } }
-    match o.0 { 200..=299 => {} 0 => return Err(join("无法连接", who)), 401 | 403 => return Err(join(who, "拒绝了密钥")), 402 => return Err(join(who, "余额不足")), 404 => return Err(join(who, "没有这个地址或模型")), 429 => return Err(join(who, "请求过多，请稍后重试")), n => return Err(join(who, &format!("返回错误 {n}"))) }
-    let j = Json::read(&String::from_utf8_lossy(&o.1)).ok_or_else(|| join("无法识别", &join(who, "的回答")))?;
+    let (a, b) = (ahead(who), behind(who));
+    match o.0 { 200..=299 => {} 0 => return Err(trf!("Couldn't connect to {who}", "无法连接{b}")), 401 | 403 => return Err(trf!("The key was refused by {who}", "{a}拒绝了密钥")), 402 => return Err(trf!("Not enough credit left at {who}", "{a}余额不足")), 404 => return Err(trf!("Address or model unknown to {who}", "{a}没有这个地址或模型")), 429 => return Err(trf!("Too many requests to {who}, try again later", "{a}请求过多，请稍后重试")), n => return Err(trf!("Error {n} from {who}", "{a}返回错误 {n}")) }
+    let j = Json::read(&String::from_utf8_lossy(&o.1)).ok_or_else(|| { let n = behind(&a); trf!("Couldn't understand the answer from {who}", "无法识别{n}的回答") })?;
     let said = if claude { j.list("content").iter().filter_map(|c| c.text("text")).collect::<String>() } else { j.list("choices").first().and_then(|c| c.get("message")?.text("content")).unwrap_or_default().to_owned() };
-    if said.trim().is_empty() { Err(join(who, "没有回答")) } else { Ok(said) }
+    if said.trim().is_empty() { Err(trf!("No answer from {who}", "{a}没有回答")) } else { Ok(said) }
 }
 /// Sends what's in that file. What it answers, with its number, which is 0 if nobody is there. It isn't sent on to anywhere else, as the key is in it.
 fn post(url: &str, heads: &[String], body: &Path, p: &Progress) -> Result<(u32, Vec<u8>), Fail> {

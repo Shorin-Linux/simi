@@ -8,6 +8,7 @@
 # 每行一个程序，用 | 分开。只有软件源提供的写前三栏就够了：
 #   显示名称 | deb、rpm 的包名 | Arch 软件包 | AUR 下载来源 | AUR 维护者 | 安装脚本的校验
 #
+# 显示名称     中文名和英文名不一样时，写“中文名 / 英文名”。
 # 包名         文件里写的那个，不是文件名：dpkg-deb -f x.deb Package 或 rpm -qp x.rpm。可以写多个，不分大小写。
 #              几个程序用同一个包名时，写“包名 含 字样”，字样是只有它的安装脚本里才有的。没找到字样的，算不带“含”的那一行。
 # Arch 软件包  可以写多个，前面的优先。先看已配置的软件源，再看 VAUR，最后看 AUR。其中一个已安装，就算已安装。
@@ -28,17 +29,17 @@
 #   SIMI_ROWS=微信 cargo test -p simi -- --ignored --nocapture builds
 
 ## 国内常用
-微信 | wechat | wechat-bin | dldir1v6.qq.com | Kimiblock
+微信 / WeChat | wechat | wechat-bin | dldir1v6.qq.com | Kimiblock
 QQ | linuxqq | linuxqq | qqdl.gtimg.cn | Integral
 WPS Office | wps-office | wps-office-cn + wps-office-mui-zh-cn + wps-office-mime-cn | wps-linux-personal.wpscdn.cn | Clover_Yan | 2aefabb3641e1a317a30373a1e797abc
 WPS 365 | wps-office 含 productName="WPS365" | wps-office-365 + wps-office-365-xiezuo + wps-office-365-fonts | pubwps-wps365-obs.wpscdn.cn | JoveYu
-飞书 | bytedance-feishu-stable | feishu-bin | sf3-cn.feishucdn.com | alampy | b60a821c45fa40ac67028d975bf7eb3c
-钉钉 | com.alibabainc.dingtalk | dingtalk-bin | terms.alicdn.com, dtapp-pub.dingtalk.com | zhullyb
-百度网盘 | baidunetdisk | baidunetdisk-bin | pkg-ant.baidu.com | Universebenzene
-坚果云 | nautilus-nutstore-public | nutstore | pkg-cdn.jianguoyun.com | jeffguorg
-腾讯文档 | tdappdesktop | tencent-docs-bin | docs.qq.com | cheeseounce
-哔哩哔哩 | io.github.msojocs.bilibili, bilibili | bilibili-bin | github.com/msojocs/bilibili-linux | bilibili_xiaok
-向日葵 | awesun | sunloginclient | service.oray.com, dw.oray.com | TimWcx | ef79c17183a70025a8f14dc323ab1673
+飞书 / Feishu | bytedance-feishu-stable | feishu-bin | sf3-cn.feishucdn.com | alampy | b60a821c45fa40ac67028d975bf7eb3c
+钉钉 / DingTalk | com.alibabainc.dingtalk | dingtalk-bin | terms.alicdn.com, dtapp-pub.dingtalk.com | zhullyb
+百度网盘 / Baidu Netdisk | baidunetdisk | baidunetdisk-bin | pkg-ant.baidu.com | Universebenzene
+坚果云 / Nutstore | nautilus-nutstore-public | nutstore | pkg-cdn.jianguoyun.com | jeffguorg
+腾讯文档 / Tencent Docs | tdappdesktop | tencent-docs-bin | docs.qq.com | cheeseounce
+哔哩哔哩 / Bilibili | io.github.msojocs.bilibili, bilibili | bilibili-bin | github.com/msojocs/bilibili-linux | bilibili_xiaok
+向日葵 / Sunlogin | awesun | sunloginclient | service.oray.com, dw.oray.com | TimWcx | ef79c17183a70025a8f14dc323ab1673
 Clash Verge Rev | clash-verge | clash-verge-rev-bin, clash-verge-rev | github.com/clash-verge-rev/clash-verge-rev | AzureZeng | 3f98965a5b37459a8fbbb6d5e8d0067d
 FlClash | flclash | flclash-bin, flclash | github.com/chen08209/FlClash | zxp19821005
 v2rayN | v2rayn | v2rayn-bin, v2rayn | github.com/2dust/v2rayN | xihale
@@ -65,7 +66,7 @@ Yandex | yandex-browser-stable, yandex-browser-downloader | flathub:ru.yandex.Br
 ## 聊天、会议和邮件
 Slack | slack-desktop, slack | slack-desktop | downloads.slack-edge.com | ogarcia
 Teams for Linux | teams-for-linux | teams-for-linux-bin, flathub:com.github.IsmaelMartinez.teams_for_linux | github.com/IsmaelMartinez/teams-for-linux | AlphaJack
-腾讯会议 | wemeet | flathub:com.tencent.wemeet
+腾讯会议 / Tencent Meeting | wemeet | flathub:com.tencent.wemeet
 Viber | viber | viber, flathub:com.viber.Viber | download.cdn.viber.com | jasongodev
 Proton Mail | proton-mail | proton-mail-bin | proton.me | AlphaLynx
 
@@ -79,7 +80,7 @@ Minecraft | minecraft-launcher | minecraft-launcher | launcher.mojang.com, pisto
 ## 办公和笔记
 ONLYOFFICE | onlyoffice-desktopeditors | onlyoffice-bin, flathub:org.onlyoffice.desktopeditors | github.com/ONLYOFFICE/DesktopEditors | dbermond
 Obsidian | obsidian | obsidian
-思源笔记 | siyuan | flathub:org.b3log.siyuan
+思源笔记 / SiYuan | siyuan | flathub:org.b3log.siyuan
 
 ## 编程
 Visual Studio Code | code | visual-studio-code-bin | update.code.visualstudio.com | dcelasun | c910a24270895767939b23194673d766

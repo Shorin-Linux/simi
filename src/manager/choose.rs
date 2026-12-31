@@ -5,6 +5,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use qingqi::lang::tr;
 use qingqi::bus::{Bus, Msg, Took};
 
 const DESK: [&std::ffi::CStr; 3] = [c"org.freedesktop.portal.Desktop", c"/org/freedesktop/portal/desktop", c"org.freedesktop.portal.FileChooser"];
@@ -57,10 +58,10 @@ fn ask(bus: &mut Bus<Asked>) -> Result<Option<String>, String> {
     let [who, path, of] = DESK;
     let r = bus.ask([who, path, of, c"OpenFile"], |m| {
         m.put_text("");
-        m.put_text("选择安装包");
+        m.put_text(tr("Choose a package", "选择安装包"));
         m.put_list(c"{sv}", || {
             m.put_option("handle_token", c"s", || m.put_text(token));
-            m.put_option("filters", c"a(sa(us))", || m.put_list(c"(sa(us))", || for (n, v) in [("安装包", &NAMES[..]), ("所有文件", &["*"])] {
+            m.put_option("filters", c"a(sa(us))", || m.put_list(c"(sa(us))", || for (n, v) in [(tr("Packages", "安装包"), &NAMES[..]), (tr("All files", "所有文件"), &["*"])] {
                 m.put_tuple(c"sa(us)", || { m.put_text(n); m.put_list(c"(us)", || for g in v { m.put_tuple(c"us", || { m.put_number(0); m.put_text(g); }); }); });
             }));
         });

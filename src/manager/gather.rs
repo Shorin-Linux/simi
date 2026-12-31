@@ -84,12 +84,11 @@ impl Hasher for Fnv {
 }
 
 /// What the user reads, the best first, as AppStream's data may call it: "zh_CN", "zh_Hans", "zh". Nothing for English.
-pub fn languages() -> Vec<String> {
-    let l = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_default();
-    let l = l.split(['.', '@']).next().unwrap_or("").to_owned();
-    let Some((short, land)) = l.split_once('_') else { return if l.len() == 2 && l != "en" { vec![l] } else { vec![] } };
+pub fn languages() -> Vec<String> { qingqi::lang::tags().iter().flat_map(|l| names_of(l)).collect() }
+fn names_of(l: &str) -> Vec<String> {
+    let Some((short, land)) = l.split_once('_') else { return if l.len() == 2 && l != "en" { vec![l.into()] } else { vec![] } };
     if short == "en" { return vec![]; }
-    let mut v = vec![l.clone()];
+    let mut v = vec![l.to_owned()];
     if short == "zh" { let kind = if matches!(land, "TW" | "HK" | "MO") { "zh_Hant" } else { "zh_Hans" }; v.extend([format!("{kind}_{land}"), kind.into()]); }
     v.push(short.into());
     v
@@ -296,7 +295,8 @@ fn component(r: &mut xml::Reader, kind: String, origin: &str, icons: &Path, lang
             }
         }
     }
-    (a.read, a.cat) = (about < langs.len(), category(&cats));
+    // What isn't translated is in English.
+    (a.read, a.cat) = (about < langs.len().max(1), category(&cats));
     (!a.whose.is_empty()).then_some(a)
 }
 
@@ -521,7 +521,11 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
             if d.about.is_empty() { d.about = about.clone(); }
             // The whole name still finds it, and so does its translation.
             if let Some(short) = told.and_then(|t| t.1) { let long = std::mem::replace(&mut d.title, short.into()); if d.alias.is_empty() { d.alias = long; } else if d.alias != long { d.alias = format!("{} {long}", d.alias); } }
-            if let Some(r) = row.map(|n| &front[n]) { if d.alias.is_empty() { d.alias = known.alias.clone(); } d.title = r.title.clone(); d.about = r.about.clone(); d.rec.cat = r.cat; d.rec.flags |= PROGRAM | COMMON; }
+            if let Some(r) = row.map(|n| &front[n]) {
+                if d.alias.is_empty() { d.alias = known.alias.clone(); }
+                if let Some(zh) = &r.zh { d.alias = format!("{} {zh}", d.alias).trim_start().to_owned(); }
+                d.title = r.title.clone(); d.about = r.about.clone(); d.rec.cat = r.cat; d.rec.flags |= PROGRAM | COMMON;
+            }
         }
     }
     for d in v.iter_mut() { if d.title.is_empty() { d.title = d.name.clone(); } if d.about.is_empty() { d.about = std::mem::take(&mut d.own); } }
@@ -657,6 +661,9 @@ mod tests {
         assert_eq!((v.len(), v[1].whose.as_str(), v[1].read, v[1].is_program()), (2, "org.f.F", false, false));
         let a = &v[0];
         assert_eq!((a.name.as_str(), a.plain.as_str(), a.about.as_str(), a.read, a.cat, a.version.as_str()), ("应用", "App", "一个应用", true, 7, "2.0"));
+        // Without a language it's in English, and nothing is missing.
+        let e = catalogue(x.as_bytes(), Path::new("/s"), &[]);
+        assert_eq!([(&*e[0].name, &*e[0].about, e[0].read), (&*e[1].name, &*e[1].about, e[1].read)], [("App", "An app", true), ("F", "", false)]);
         assert_eq!((a.icon.as_str(), a.page.as_str(), a.sites.clone(), a.is_program()), ("/s/icons/archlinux-arch-extra/*/a.png", "https://x.org/app", vec!["x.org".to_owned(), "github.com/x/app".to_owned()], true));
     }
     #[test]

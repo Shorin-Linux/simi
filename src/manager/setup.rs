@@ -4,6 +4,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use qingqi::lang::tr;
 use qingqi::edit::TextEdit;
 
 use super::ai::Who;
@@ -16,7 +17,7 @@ const LONG: usize = 1024;
 pub enum Line { Place, Key, Model }
 impl Line {
     pub fn key(self) -> &'static str { match self { Line::Place => "line-place", Line::Key => "line-key", Line::Model => "line-model" } }
-    pub fn title(self) -> &'static str { match self { Line::Place => "地址", Line::Key => "密钥", Line::Model => "模型" } }
+    pub fn title(self) -> &'static str { match self { Line::Place => tr("Address", "地址"), Line::Key => tr("Key", "密钥"), Line::Model => tr("Model", "模型") } }
     /// What has to be filled in for that one.
     pub fn of(r: Option<Review>) -> &'static [Line] { match r { Some(Review::DeepSeek) => &[Line::Key], Some(Review::Own) => &[Line::Place, Line::Key, Line::Model], _ => &[] } }
 }

@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
+use qingqi::{lang::{self, tr}, trf};
 use qingqi::process::Progress;
 
 use super::ai::{self, Who};
@@ -12,6 +13,7 @@ use super::{inert, picture};
 use super::recipe::{Change, History, Recipe, file, text};
 use crate::formats::{bare, is_unseen, lines, tidy};
 use crate::web::Json;
+use crate::view::joined;
 
 /// What it's told to do, from `pac` as well.
 const RULES: &str = include_str!("../review.md");
@@ -30,9 +32,9 @@ const NEWS: &str = "This is an update of a package that is installed. Look at th
 /// How often it's asked, and how much of an answer that made no sense it's shown again.
 const TRIES: usize = 2;
 const AGAIN: usize = 4000;
-/// More than that isn't said about one. How long that is, in characters, and how short a line that proves nothing, in bytes.
+/// More than that isn't said about one. How long that is, in characters, which say less in English than in Chinese, and how short a line that proves nothing, in bytes.
 const MOST: usize = 64;
-const SAYS: usize = 240;
+fn longest() -> usize { if lang::zh() { 240 } else { 600 } }
 const SHORT: usize = 4;
 /// One line proves something by the servers in it, if it's no more than so many.
 const SERVERS: usize = 8;
@@ -70,16 +72,17 @@ fn one(r: &Recipe, name: &str, w: &Who, p: &Progress) -> Result<Verdict, String>
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let about = tells(r.about.as_ref().unwrap_or(&Json::Null));
     let (trust, facts) = trust(&about, past(r), now);
-    let (file, partly) = dossier(r, name, &about, facts).ok_or("构建文件过大或不是文本，无法审查")?;
+    let (file, partly) = dossier(r, name, &about, facts).ok_or(tr("Can't be reviewed: too large or not text", "构建文件过大或不是文本，无法审查"))?;
     let text = file.write();
     let mut ask = text.clone();
     let mut why = String::new();
+    let rules = RULES.replace("{LANGUAGE}", tr("English", "Simplified Chinese"));
     for _ in 0..TRIES {
         if p.cancel.load(Relaxed) { return Err(String::new()); }
-        match ai::ask(w, RULES, &ask, p) {
+        match ai::ask(w, &rules, &ask, p) {
             Ok(a) => {
                 if let Some(j) = answer(&a) { return Ok(judge(&j, r, &about, &partly, trust)); }
-                why = "无法识别审查结果".into();
+                why = tr("Couldn't understand the result of the review", "无法识别审查结果").into();
                 ask = format!("{text}\n\n---\nYour previous reply could not be parsed as the required JSON object. Reply again with ONLY the JSON object, no prose, no code fences. Previous reply (truncated):\n{}", a.chars().take(AGAIN).collect::<String>());
             }
             Err(e) => (why, ask) = (e, text.clone()),
@@ -227,8 +230,8 @@ fn judge(a: &Json, r: &Recipe, about: &Json, partly: &[String], trust: Trust) ->
         if !v.iter().any(|o| o.0 == k && o.2 == say) { v.push((k, c, say)); }
     }
     let h = hidden(r);
-    if !h.is_empty() && !v.iter().any(|f| f.1 == HIDES) { v.push((Kind::Odd, HIDES.into(), short(&format!(".SRCINFO 中没有这些下载地址：{}", h.join("、"))))); }
-    if !partly.is_empty() { v.push((Kind::Partly, "partial_review".into(), short(&partly.join("、")))); }
+    if !h.is_empty() && !v.iter().any(|f| f.1 == HIDES) { v.push((Kind::Odd, HIDES.into(), short(&trf!("These addresses aren't in .SRCINFO: {}", ".SRCINFO 中没有这些下载地址：{}", joined(&h))))); }
+    if !partly.is_empty() { v.push((Kind::Partly, "partial_review".into(), short(&joined(&partly)))); }
     let has = |k: Kind| v.iter().any(|f| f.0 == k);
     let mut odd: Vec<&str> = v.iter().filter(|f| f.0 == Kind::Odd).map(|f| &*f.1).collect();
     odd.sort();
@@ -243,7 +246,7 @@ fn judge(a: &Json, r: &Recipe, about: &Json, partly: &[String], trust: Trust) ->
 /// What others say, as it's shown.
 fn short(s: &str) -> String {
     let s: String = tidy(s).chars().filter(|c| !is_unseen(*c)).collect();
-    if s.chars().count() > SAYS { s.chars().take(SAYS).collect::<String>() + "…" } else { s }
+    if s.chars().count() > longest() { s.chars().take(longest()).collect::<String>() + "…" } else { s }
 }
 
 #[cfg(test)]
@@ -360,7 +363,7 @@ mod tests {
         all.push(("backdoor_other".into(), "SKIP", "bad".into()));
         let all: Vec<_> = all.iter().map(|f| (&*f.0, f.1, &*f.2)).collect();
         assert_eq!(judged(&all, Trust::Strong).0, Level::High);
-        assert!(v.found[0].1.starts_with("a b 很") && v.found[0].1.chars().count() == SAYS + 1, "{}", v.found[0].1);
+        assert!(v.found[0].1.starts_with("a b 很") && v.found[0].1.chars().count() == longest() + 1, "{}", v.found[0].1);
     }
     #[test]
     fn what_the_aur_does_not_show() {

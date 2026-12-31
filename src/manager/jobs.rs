@@ -1,5 +1,6 @@
 //! What's done to the system: pacman's jobs one after the other, and flatpak's beside them. Each of the two has a thread for as long as there's something to do. They don't need the window, so what was begun is also finished once that's closed.
 
+use qingqi::{count, lang::{Tr, tr}, trf};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,6 +20,7 @@ use crate::flat::{self, Rest};
 use crate::home::{self, New};
 use crate::install::{self, Doing, End, Log, Put, R, Root, Sent, Shown, Stop, Way, Why};
 use crate::pacman::{self, Stays, Trouble};
+use crate::view::{ahead, some};
 
 /// How often it's looked whether somebody else is done.
 const AGAIN: Duration = Duration::from_millis(500);
@@ -138,8 +140,8 @@ impl Lanes {
             Work::Image(i, v) if v.is_empty() => return image(i, &way, 0.0),
             Work::Out { id, user, left, spare } => {
                 let rest = self.flat(&way, || flat::remove(id, *user, spare.as_deref(), &|| self.needs(n), &o.stop, &shown, &tell).map_err(none))?;
-                let v: Vec<&str> = [match rest { Rest::Fine => None, Rest::Kept => Some("运行环境可能仍需使用，已保留"), Rest::Failed => Some("运行环境未能卸载") }, self.away(left, log).then_some(LEFT)].into_iter().flatten().collect();
-                return Ok((!v.is_empty()).then(|| format!("{}，{}", o.what.done(), v.join("，"))));
+                let v: Vec<&str> = [match rest { Rest::Fine => None, Rest::Kept => Some(tr("Runtime kept, may be needed", "运行环境可能仍需使用，已保留")), Rest::Failed => Some(tr("Couldn't uninstall the runtime", "运行环境未能卸载")) }, self.away(left, log).then(|| LEFT.get())].into_iter().flatten().collect();
+                return Ok((!v.is_empty()).then(|| but(o.what, &v)));
             }
             _ => {}
         }
@@ -174,7 +176,7 @@ impl Lanes {
                 for n in 1.. {
                     let whole = fresh::whole(cache, &pacman::locals())?;
                     if whole.items.is_empty() { break; }
-                    if !whole.gone.iter().all(|g| gone.iter().any(|o| o.name == g.0.name)) { return Err(End::Why(Why::Say("需要替换的软件有变化，请重试".into()))); }
+                    if !whole.gone.iter().all(|g| gone.iter().any(|o| o.name == g.0.name)) { return Err(End::Why(Why::Say(tr("What it replaces has changed, please retry", "需要替换的软件有变化，请重试").into()))); }
                     session(root)?;
                     let r = root.as_mut().unwrap();
                     match r.renew(&way, &whole.items, &whole.gone.into_iter().map(|g| g.0).collect::<Vec<_>>(), [(0.0, FETCHED), (FETCHED, 1.0)]) {
@@ -182,9 +184,9 @@ impl Lanes {
                         Err(End::Why(_)) if let Some(w) = fresh::unread(cache, &r.said) => return Err(End::Why(w)),
                         // The servers have something else by now than what was looked up.
                         Err(End::Why(Why::Changed | Why::Late)) if n < TRIES => { tell(install::News::Now(Doing::Prepare, 0.0, true)); let c = cache.clone(); unless(&o.stop, move || fresh::refresh(&c, SystemTime::now()))?; }
-                        Err(End::Why(Why::Changed | Why::Late)) => return Err(End::Why(Why::Say("软件仓库正在更新，请稍后重试".into()))),
+                        Err(End::Why(Why::Changed | Why::Late)) => return Err(End::Why(Why::Say(tr("Repositories are being updated, retry later", "软件仓库正在更新，请稍后重试").into()))),
                         Err(End::Why(Why::Pacman(Trouble::Old | Trouble::Needs(_)))) => return Err(End::Why(fresh::why(&r.said))),
-                        Err(End::Why(Why::Pacman(Trouble::Breaks(v)))) => return Err(End::Why(Why::Say(format!("更新后 {} 将无法使用", some(&v))))),
+                        Err(End::Why(Why::Pacman(Trouble::Breaks(v)))) => return Err(End::Why(Why::Say(trf!("Updating would break {}", "更新后 {} 将无法使用", some(&v))))),
                         Err(e) => return Err(e),
                     }
                 }
@@ -192,7 +194,7 @@ impl Lanes {
             }
             Work::Make { make, gone, odd } => { if make.is_there(&pacman::locals()) { return Ok(None); } session(root)?; made(root.as_mut().unwrap(), make, gone, odd, &way).map(|bad| bad.then(|| script(o.what))) }
             Work::File { shown, gone } => {
-                if install::stamp(&shown.file) != Some(shown.stamp) { return Err(End::Why(Why::Say("安装包已有变化".into()))); }
+                if install::stamp(&shown.file) != Some(shown.stamp) { return Err(End::Why(Why::Say(tr("The package has changed", "安装包已有变化").into()))); }
                 let l = pacman::locals();
                 let p = pacman::plan_file(&shown.file, &l)?;
                 agreed(&p, &[&shown.name], gone, &l)?;
@@ -205,12 +207,12 @@ impl Lanes {
                 // One that has gone with another is just as gone.
                 if pacman::locals().iter().any(|l| l.name == *name) {
                     let plan = pacman::removal(std::slice::from_ref(name)).map_err(stays)?;
-                    if !plan.iter().all(|i| may.contains(i)) { return Err(End::Why(Why::Say("已安装的软件有变化，请重试".into()))); }
+                    if !plan.iter().all(|i| may.contains(i)) { return Err(End::Why(Why::Say(tr("What's installed has changed, please retry", "已安装的软件有变化，请重试").into()))); }
                     let want: Vec<Item> = plan.iter().filter(|i| i.name == *name).cloned().collect();
                     session(root)?;
                     root.as_mut().unwrap().drop(&way, &want, &plan)?;
                 }
-                Ok(self.away(left, log).then(|| format!("{}，{LEFT}", o.what.done())))
+                Ok(self.away(left, log).then(|| but(o.what, &[LEFT.get()])))
             }
             Work::Flat(_) | Work::Flats(_) | Work::Out { .. } => unreachable!("done above"),
         }
@@ -233,7 +235,9 @@ impl Lanes {
         flat::needs(&new, &ups)
     }
 }
-const LEFT: &str = "部分残留文件无法移入回收站";
+const LEFT: Tr = Tr("Some leftover files remain", "部分残留文件无法移入回收站");
+/// It's done, but there's more to know.
+fn but(w: What, more: &[&str]) -> String { std::iter::once(w.done()).chain(more.iter().copied()).collect::<Vec<_>>().join(tr(" · ", "，")) }
 /// How much of all of it is done once what's needed for building is there, and once it's built. Of what one recipe takes, how much that is once its sources are there.
 const NEEDS: (f32, f32) = (0.02, 0.2);
 const BUILT: f32 = 0.85;
@@ -347,11 +351,13 @@ fn image(i: &Program, w: &Way, from: f32) -> R<Option<String>> {
 fn stays_after_all(o: &Order, queue: &mut VecDeque<Order>) { let Work::Drop { name, .. } = &o.work else { return }; for q in queue { if let Work::Drop { may, .. } = &mut q.work { may.retain(|m| m.name != *name); } } }
 /// Without the repository.
 pub fn names(targets: &[String]) -> Vec<&str> { targets.iter().map(|t| t.rsplit('/').next().unwrap_or(t)).collect() }
-fn script(w: What) -> String { format!("{}，但安装脚本出错", w.done()) }
+const SCRIPT: Tr = Tr("Install script failed", "但安装脚本出错");
+fn script(w: What) -> String { but(w, &[SCRIPT.get()]) }
 /// What there's to know after everything was updated: that a script failed, that what runs now is gone from the disk, and how many files of settings pacman has put beside those the user has changed.
 fn left_to_say(bad: bool, kernel: bool, files: usize) -> Option<String> {
-    let v: Vec<String> = [bad.then(|| "但安装脚本出错".to_owned()), kernel.then(|| "需要重启".into()), (files > 0).then(|| format!("{files} 个配置文件需要手动合并"))].into_iter().flatten().collect();
-    (!v.is_empty()).then(|| format!("{}，{}", What::Renew.done(), v.join("，")))
+    let files = (files > 0).then(|| count!(files, "{files} config file to merge by hand", "{files} config files to merge by hand", "{files} 个配置文件需要手动合并"));
+    let v: Vec<&str> = [bad.then(|| SCRIPT.get()), kernel.then(|| tr("Restart needed", "需要重启")), files.as_deref()].into_iter().flatten().collect();
+    (!v.is_empty()).then(|| but(What::Renew, &v))
 }
 const NEW: &str = ".pacnew";
 /// Whether what the kernel that runs may still have to load is there.
@@ -374,9 +380,7 @@ fn agreed(p: &pacman::Plan, asked: &[&str], gone: &[Item], l: &[pacman::Local]) 
 }
 /// Of those, what's still there to go.
 fn going(gone: &[Item], hit: &[String], l: &[pacman::Local]) -> Vec<Item> { gone.iter().filter(|g| hit.contains(&g.name) && l.iter().any(|l| l.name == g.name)).cloned().collect() }
-pub fn stays(s: Stays) -> Why { Why::Never(match s { Stays::Needed(v) => crate::view::join(&some(&v), "需要它"), Stays::Held => "系统需要它".into(), Stays::Other(e) => return Why::Pacman(Trouble::Other(e)) }) }
-/// A few names, and how many there are.
-pub fn some(v: &[String]) -> String { if v.len() <= 3 { v.join("、") } else { format!("{} 等 {} 个", v[..2].join("、"), v.len()) } }
+pub fn stays(s: Stays) -> Why { Why::Never(match s { Stays::Needed(v) => { let (v, n) = (some(&v), ahead(&some(&v))); trf!("Needed by {v}", "{n}需要它") } Stays::Held => tr("The system needs it", "系统需要它").into(), Stays::Other(e) => return Why::Pacman(Trouble::Other(e)) }) }
 
 /// Those that others among them need come after these.
 pub fn in_order(names: Vec<String>, l: &[pacman::Local]) -> Vec<String> {

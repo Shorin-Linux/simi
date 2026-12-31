@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 
+use qingqi::lang::tr;
 use qingqi::apps::Focus;
 
 use crate::app::{self, Msg, Sign};
@@ -58,7 +59,7 @@ impl File {
     }
     /// Starts it where it is.
     pub fn run(&mut self, focus: &Focus) {
-        let (Some((f, _)), Some(i)) = (&self.file, self.image.clone()) else { return self.bad("无法读取文件") };
+        let (Some((f, _)), Some(i)) = (&self.file, self.image.clone()) else { return self.bad(tr("Couldn't read the file", "无法读取文件")) };
         if let Some(n) = stage::lacks(i.fuse) { return self.bad(&crate::view::words(&Trouble::Needs(n.into()))); }
         if std::mem::replace(&mut self.going, true) { return; }
         stage::allow(f);
@@ -89,21 +90,21 @@ impl File {
             Msg::Said(Said::Name(n)) => self.title = n,
             Msg::Said(Said::Icon(b)) if self.kind.is_none() => { if self.room.is_none() { self.room = Room::make(); } self.icon = self.room.as_ref().and_then(|r| app::keep(&b, &r.0)); }
             Msg::Said(Said::Image(i)) => {
-                if i.foreign { return self.bad("不适用于这台电脑"); }
+                if i.foreign { return self.bad(tr("Doesn't work on this computer", "不适用于这台电脑")); }
                 self.title = formats::entry(&i.entry, &formats::lang()).map_or_else(|| home::name(&i, &self.path), |e| e.name);
                 self.image = Some(*i);
                 self.page = Page::Image;
             }
-            Msg::Said(Said::Broken) if image => self.bad("文件已损坏"),
+            Msg::Said(Said::Broken) if image => self.bad(tr("The file is damaged", "文件已损坏")),
             // One that only its icon can't be read from is still good enough to search for.
             Msg::Said(Said::Broken) if self.kind.is_some_and(|k| k != Kind::Arch) => {}
-            Msg::Said(Said::Broken) if self.kind.is_some() => self.bad("安装包已损坏"),
-            Msg::Said(Said::Broken | Said::Other) => self.bad(if other { "安装包已损坏" } else if image { "文件已损坏" } else { "不是安装包" }),
+            Msg::Said(Said::Broken) if self.kind.is_some() => self.bad(tr("The package is damaged", "安装包已损坏")),
+            Msg::Said(Said::Broken | Said::Other) => self.bad(if other { tr("The package is damaged", "安装包已损坏") } else if image { tr("The file is damaged", "文件已损坏") } else { tr("Not a package", "不是安装包") }),
             Msg::Away(Ok(())) => self.gone = true,
             Msg::Away(Err(e)) => self.bad(&e),
-            Msg::Sum(None) => self.bad("无法读取文件"),
+            Msg::Sum(None) => self.bad(tr("Couldn't read the file", "无法读取文件")),
             Msg::Sum(s) => self.sum = s,
-            Msg::Sign(Sign::Wrong) => self.bad("安装包与签名不符，可能已损坏"),
+            Msg::Sign(Sign::Wrong) => self.bad(tr("Wrong signature, the package may be damaged", "安装包与签名不符，可能已损坏")),
             Msg::Sign(s) => self.sign = Some(s),
             Msg::Case(_, Some(a)) | Msg::Found(a) => self.found(a),
             Msg::Case(c, None) => { let l = self.locals.clone().unwrap_or_default(); self.spawn(move || Msg::Found(c.find(&l))); }
@@ -117,7 +118,7 @@ impl File {
         let (Some(f), Some(l)) = (&self.facts, &self.locals) else { return };
         match self.kind {
             Some(Kind::Flat) | None => {}
-            Some(Kind::Arch) if !pacman::runs_here(&f.arch) => self.bad("不适用于这台电脑"),
+            Some(Kind::Arch) if !pacman::runs_here(&f.arch) => self.bad(tr("Doesn't work on this computer", "不适用于这台电脑")),
             Some(Kind::Arch) => {
                 let Some(Ok(file)) = self.file.as_ref().map(|f| f.0.try_clone()) else { return };
                 let (path, name, version) = (self.path.clone(), f.name.clone(), f.version.clone());

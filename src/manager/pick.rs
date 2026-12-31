@@ -1,6 +1,7 @@
 //! The buttons of the details and of the dialogs that ask before something goes, by keyboard.
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use qingqi::lang::tr;
 use qingqi::keys::{Key, Mods};
 use super::file::Page;
 use super::pages::folded;
@@ -34,43 +35,43 @@ impl Manager {
     /// Those at the bottom of the details, for the program or for its job.
     pub fn side_buttons(&self) -> Vec<Does> {
         if let Some(t) = self.shown_task() {
-            let stop = |key| does(key, "取消", Kindly::Plain, Act::Stop(t.id));
+            let stop = |key| does(key, tr("Cancel", "取消"), Kindly::Plain, Act::Stop(t.id));
             return match &t.at {
                 At::Ask(_) => vec![stop("no"), does("yes", t.what.verb(), Kindly::Main, Act::Agree(t.id))],
                 At::Review(_) => vec![stop("stop")],
                 At::Decide(d) => {
-                    let (say, how) = if d.is_calm() { (t.what.verb(), Kindly::Main) } else { (if t.what == What::Renew { "仍然更新" } else { "仍然安装" }, Kindly::Red) };
-                    d.has_failed().then(|| does("again", "重试", Kindly::Plain, Act::Judge(t.id))).into_iter().chain([does("yes", say, how, Act::Agree(t.id))]).collect()
+                    let (say, how) = if d.is_calm() { (t.what.verb(), Kindly::Main) } else { (if t.what == What::Renew { tr("Update anyway", "仍然更新") } else { tr("Install anyway", "仍然安装") }, Kindly::Red) };
+                    d.has_failed().then(|| does("again", tr("Retry", "重试"), Kindly::Plain, Act::Judge(t.id))).into_iter().chain([does("yes", say, how, Act::Agree(t.id))]).collect()
                 }
-                At::Failed(w) => t.log_file().map(|_| does("log", "查看日志", Kindly::Plain, Act::Log(t.id))).into_iter().chain([if matches!(w, Why::Never(_)) { does("no", "关闭", Kindly::Plain, Act::Stop(t.id)) } else { does("again", "重试", Kindly::Main, Act::Again(t.id)) }]).collect(),
+                At::Failed(w) => t.log_file().map(|_| does("log", tr("View log", "查看日志"), Kindly::Plain, Act::Log(t.id))).into_iter().chain([if matches!(w, Why::Never(_)) { does("no", tr("Close", "关闭"), Kindly::Plain, Act::Stop(t.id)) } else { does("again", tr("Retry", "重试"), Kindly::Main, Act::Again(t.id)) }]).collect(),
                 _ if t.can_stop() => vec![stop("stop")],
-                _ => vec![does("stop", "取消", Kindly::Off, Act::Nothing)],
+                _ => vec![does("stop", tr("Cancel", "取消"), Kindly::Off, Act::Nothing)],
             };
         }
         let Some(i) = self.now() else { return vec![] };
         match (self.stock.has(i), self.danger(i)) {
             // What programs run on goes once none of them needs it any more.
             (Some(_), _) if i >= PARTS => vec![],
-            (Some(o), _) => std::iter::once(does("remove", "卸载", Kindly::Red, Act::Remove)).chain(o.entry.is_some().then(|| does("start", "打开", Kindly::Plain, Act::Start))).collect(),
-            (None, Some(_)) => vec![does("install", "仍然安装", Kindly::Red, Act::Install)],
-            _ => vec![does("install", "安装", Kindly::Main, Act::Install)],
+            (Some(o), _) => std::iter::once(does("remove", tr("Uninstall", "卸载"), Kindly::Red, Act::Remove)).chain(o.entry.is_some().then(|| does("start", tr("Open", "打开"), Kindly::Plain, Act::Start))).collect(),
+            (None, Some(_)) => vec![does("install", tr("Install anyway", "仍然安装"), Kindly::Red, Act::Install)],
+            _ => vec![does("install", tr("Install", "安装"), Kindly::Main, Act::Install)],
         }
     }
     /// Those of the dialogs that ask whether something goes or comes.
     pub fn ask_buttons(&self) -> Vec<Does> {
-        let (no, close) = (does("close", "取消", Kindly::Plain, Act::Close), does("close", "关闭", Kindly::Plain, Act::Close));
-        let get = does("take", "安装", Kindly::Main, Act::Take);
+        let (no, close) = (does("close", tr("Cancel", "取消"), Kindly::Plain, Act::Close), does("close", tr("Close", "关闭"), Kindly::Plain, Act::Close));
+        let get = does("take", tr("Install", "安装"), Kindly::Main, Act::Take);
         match self.dialog {
             Some(Dialog::Leave) => match self.leaving.as_ref().map(|l| &l.found) {
                 Some(Some(Found { plan: Err(_), .. })) => vec![close],
-                Some(Some(_)) => vec![no, does("gone", "卸载", Kindly::Gone, Act::Gone)],
-                _ => vec![no, does("gone", "卸载", Kindly::Off, Act::Nothing)],
+                Some(Some(_)) => vec![no, does("gone", tr("Uninstall", "卸载"), Kindly::Gone, Act::Gone)],
+                _ => vec![no, does("gone", tr("Uninstall", "卸载"), Kindly::Off, Act::Nothing)],
             },
-            Some(Dialog::Many) => vec![no, does("gone", "卸载", Kindly::Gone, Act::AllGone)],
+            Some(Dialog::Many) => vec![no, does("gone", tr("Uninstall", "卸载"), Kindly::Gone, Act::AllGone)],
             Some(Dialog::File) => match self.file.as_ref().map(|f| &f.page) {
                 Some(Page::Package | Page::Flat(Some(_))) => vec![no, get],
-                Some(Page::Image) => vec![no, does("run", "直接运行", Kindly::Plain, Act::Run), get],
-                Some(Page::Match(o)) => vec![no, if o.again { does("take", "重新安装", Kindly::Main, Act::Take) } else { get }],
+                Some(Page::Image) => vec![no, does("run", tr("Run", "直接运行"), Kindly::Plain, Act::Run), get],
+                Some(Page::Match(o)) => vec![no, if o.again { does("take", tr("Reinstall", "重新安装"), Kindly::Main, Act::Take) } else { get }],
                 Some(Page::Nothing | Page::Bad(_)) => vec![close],
                 _ => vec![no],
             },

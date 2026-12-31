@@ -1,6 +1,7 @@
 //! Moving something without ever replacing anything, copying it if that's to another disk. The original only goes once the
 //! copy is safe on the disk and nobody has changed the original meanwhile.
 
+use qingqi::{lang::{Tr, about, tr}, trf};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hasher};
 use std::os::fd::AsRawFd;
@@ -31,7 +32,7 @@ impl std::ops::Deref for Progress { type Target = qingqi::process::Progress; fn 
 
 impl Progress {
     pub(crate) fn check(&self) -> io::Result<()> {
-        if self.cancel.load(Relaxed) { Err(io::Error::new(io::ErrorKind::Interrupted, "已取消")) } else { Ok(()) }
+        if self.cancel.load(Relaxed) { Err(io::Error::new(io::ErrorKind::Interrupted, tr("Canceled", "已取消"))) } else { Ok(()) }
     }
 }
 
@@ -209,7 +210,7 @@ fn copy_tree(from: &Path, to: &Path, d: &mut Disk, copied: &mut Vec<Seen>) -> io
     } else if kind.is_file() {
         copy_data(from, to, d)?
     } else {
-        return Err(io::Error::other("不是普通文件，不能复制"));
+        return Err(io::Error::other(tr("Not a regular file, can't be copied", "不是普通文件，不能复制")));
     };
     copied.push(seen);
     Ok(())
@@ -218,7 +219,7 @@ fn copy_tree(from: &Path, to: &Path, d: &mut Disk, copied: &mut Vec<Seen>) -> io
 fn with_path(e: io::Error, p: &Path) -> io::Error {
     let s = e.to_string();
     // "Input/output error" isn't one.
-    if s.starts_with('/') || s.contains("：/") || s.starts_with("写入失败") { e } else { io::Error::new(e.kind(), format!("{}：{s}", p.display())) }
+    if s.starts_with('/') || s.contains(tr(": /", "：/")) || s.starts_with(super::UNWRITTEN.get()) { e } else { io::Error::new(e.kind(), about(p.display(), s)) }
 }
 
 /// Which file it is.
@@ -253,12 +254,12 @@ fn remove(copied: &[Seen], d: &mut Disk) -> io::Result<Vec<PathBuf>> {
             Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => if !kept.iter().any(|k| k.starts_with(&c.path)) { kept.insert(&c.path); },
             // Someone else was faster.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            r => r.map_err(|e| io::Error::new(e.kind(), format!("已复制，但无法删除原文件：{}：{e}", c.path.display())))?,
+            r => r.map_err(|e| io::Error::new(e.kind(), trf!("Copied, but the original couldn't be deleted: {}: {e}", "已复制，但无法删除原文件：{}：{e}", c.path.display())))?,
         }
     }
     Ok(copied.iter().filter(|c| kept.contains(&*c.path)).map(|c| c.path.clone()).collect())
 }
-const KEPT: &str = "移动时有改动，原文件已保留";
+const KEPT: Tr = Tr("It changed while being moved, so the original was kept", "移动时有改动，原文件已保留");
 /// Says how much `remove` has to look at, if that takes long enough to be told.
 fn weigh<'a>(all: impl Iterator<Item = &'a Seen>, d: &Disk) {
     let n = all.filter(|c| c.path.symlink_metadata().is_ok_and(|m| c.is(&m, &d.cut).is_none())).map(|c| c.size).sum::<u64>();
@@ -285,7 +286,7 @@ pub(crate) fn move_new(from: &Path, to: &Path, p: &Progress) -> io::Result<()> {
     let r = remove(&copied, &mut d);
     p.to_look.store(0, Relaxed);
     match r {
-        Ok(v) => match &v[..] { [] => Ok(()), [k] => Err(io::Error::other(format!("{}：{KEPT}", k.display()))), [k, ..] => Err(io::Error::other(format!("{} 等 {} 项：{KEPT}", k.display(), v.len()))) },
+        Ok(v) => match &v[..] { [] => Ok(()), [k] => Err(io::Error::other(about(k.display(), KEPT))), [k, ..] => Err(io::Error::other(trf!("{} and others, {} in all: {KEPT}", "{} 等 {} 项：{KEPT}", k.display(), v.len()))) },
         Err(e) => { if e.kind() == io::ErrorKind::Interrupted { give_up(&copied, &mut d); } Err(e) }
     }
 }

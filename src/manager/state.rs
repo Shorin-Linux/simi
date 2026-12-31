@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use qingqi::lang::tr;
 use qingqi::apps::{Focus, Started};
 use qingqi::theme::{self, Theme};
 use qingqi::edit::TextEdit;
@@ -111,7 +112,7 @@ impl Manager {
             Msg::Chosen(r) => { self.choosing = false; match r { Ok(Some(p)) => self.dropped(p), Ok(None) => {} Err(e) => {
                 eprintln!("simi: {e}");
                 // Without a portal nobody can choose, though a file can still be dropped here.
-                self.complain("无法打开文件选择窗口".into());
+                self.complain(tr("Couldn't open the file chooser", "无法打开文件选择窗口").into());
             } } }
             // What's open by now matters more.
             Msg::Cant(e) => if self.dialog.is_none() { self.complain(e); },
@@ -205,7 +206,7 @@ impl Manager {
         self.items.extend(over.into_iter().chain(after));
     }
     pub fn title(&self) -> &'static str {
-        match self.tab { Tab::Has => "已安装", _ if self.is_searching() => "全部", Tab::Up => "更新", Tab::Hot => "热门", Tab::Get(0) => "全部", Tab::Get(c) => super::front::CATS.get(c as usize - 1).copied().unwrap_or("全部") }
+        match self.tab { Tab::Has => tr("Installed", "已安装"), _ if self.is_searching() => tr("All", "全部"), Tab::Up => tr("Updates", "更新"), Tab::Hot => tr("Popular", "热门"), Tab::Get(0) => tr("All", "全部"), Tab::Get(c) => super::front::CATS.get(c as usize - 1).map_or(tr("All", "全部"), |c| c.get()) }
     }
     pub fn count(&self) -> String { if self.is_searching() { format!("{} / {}", self.items.len(), self.stock.pool(self.prefs.view, self.tab)) } else if self.items.is_empty() { String::new() } else { self.items.len().to_string() } }
 
@@ -232,12 +233,12 @@ impl Manager {
     /// What there is to say about where it's from.
     pub fn about_source(&self, i: u32) -> &'static str {
         match self.stock.kind(i) {
-            Kind::Aur => "用户制作并上传的软件包，不是官方提供的",
-            Kind::Flat => "Flatpak 应用商店，和系统隔离运行，占用空间较大",
-            Kind::Repo if OFFICIAL.contains(&self.stock.from(i)) => "Arch Linux 官方维护的软件",
+            Kind::Aur => tr("Packages made and uploaded by users, not official ones", "用户制作并上传的软件包，不是官方提供的"),
+            Kind::Flat => tr("The Flatpak app store. Its apps run isolated from the system and take more space", "Flatpak 应用商店，和系统隔离运行，占用空间较大"),
+            Kind::Repo if OFFICIAL.contains(&self.stock.from(i)) => tr("Software maintained by Arch Linux", "Arch Linux 官方维护的软件"),
             // Put there by hand.
             Kind::Repo if i >= MORE => "",
-            Kind::Repo => "系统里另外添加的第三方软件仓库",
+            Kind::Repo => tr("A third-party repository that was added to this system", "系统里另外添加的第三方软件仓库"),
         }
     }
     pub fn site(&self, i: u32) -> Option<String> {
@@ -248,7 +249,7 @@ impl Manager {
     /// What the order is by, where that can be seen.
     pub fn value(&self, i: u32) -> Option<String> {
         match self.sort()? {
-            Sort::Size => Some(match self.stock.size(i) { 0 => "大小未知".into(), n => size(n) }),
+            Sort::Size => Some(match self.stock.size(i) { 0 => tr("Size unknown", "大小未知").into(), n => size(n) }),
             Sort::Time => Some(self.stock.has(i).filter(|o| o.time > 0).map_or_else(String::new, |o| day(o.time))),
             _ => None,
         }
@@ -432,7 +433,7 @@ impl Manager {
 }
 
 /// What people call a repository.
-pub fn source(repo: &str) -> &str { if OFFICIAL.contains(&repo) { "官方仓库" } else { repo } }
+pub fn source(repo: &str) -> &str { if OFFICIAL.contains(&repo) { tr("Official repositories", "官方仓库") } else { repo } }
 /// A size in KiB as it's shown.
 pub fn size(k: u32) -> String { let v = f64::from(k); if k < 1 << 10 { format!("{k} KiB") } else if v < 1024.0 * 1024.0 { format!("{:.1} MiB", v / 1024.0) } else { format!("{:.1} GiB", v / 1024.0 / 1024.0) } }
 fn day(t: i64) -> String { let s = qingqi::local(std::time::UNIX_EPOCH + Duration::from_secs(t.max(0) as u64), " ", false); s.split(' ').next().unwrap_or_default().into() }

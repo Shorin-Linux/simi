@@ -5,7 +5,7 @@
 //! fit. Only when there's nothing at all are loose letters looked for, as fzf does.
 
 use crate::pinyin::{self, Fits};
-use qingqi::edit::TextEdit;
+use qingqi::{edit::TextEdit, lang};
 
 use super::front::CATS;
 use super::shelf::{Kind, PROGRAM, Rec, Shelf, UNSEEN};
@@ -99,7 +99,7 @@ fn fits(s: &Shelf, word: &str) -> Vec<u8> {
         if let Some(o) = out.get_mut(n) { *o = (*o).max(MORE); }
     });
     // Categories and sources by their names, and what's written in Chinese by how it sounds.
-    let cats: Vec<bool> = std::iter::once(false).chain(CATS.iter().map(|c| c.contains(word) || w.len() > 1 && pinyin::starts(c, word) == Some(Fits::Whole))).collect();
+    let cats: Vec<bool> = std::iter::once(false).chain(CATS.iter().map(|c| if lang::zh() { c.1.contains(word) || w.len() > 1 && pinyin::starts(c.1, word) == Some(Fits::Whole) } else { w.len() > 2 && c.0.to_lowercase().starts_with(word) })).collect();
     let from: Vec<bool> = s.sources.iter().map(|k| k.name.to_lowercase().starts_with(word)).collect();
     if cats.contains(&true) || from.contains(&true) {
         for (o, r) in out.iter_mut().zip(recs) { if *o == 0 && (cats.get(r.cat as usize) == Some(&true) || from.get(r.source as usize) == Some(&true)) { *o = MORE; } }
@@ -229,6 +229,11 @@ mod tests {
         assert_eq!((ask("media", true), ask("edia", true), ask("aur", false).len()), (vec!["vlc".to_owned()], vec![], 2));
         // Several of them in any order, and each of them somewhere.
         assert_eq!((ask("extra vlc", true), ask("media vlc", true), ask("media fire", true)), (vec!["vlc".to_owned()], vec!["vlc".to_owned()], vec![]));
+    }
+    #[test]
+    fn categories_by_their_english_names() {
+        if !lang::in_english("manager::seek::tests::categories_by_their_english_names") { return; }
+        assert_eq!((ask("Browsers", false), ask("聊天", false), ask("ga", true)), (vec!["firefox".to_owned()], vec!["wechat-bin".to_owned()], vec![]));
     }
     #[test]
     fn loose_letters_only_when_theres_nothing_else() {

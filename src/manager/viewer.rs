@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use qingqi::{lang::tr, trf};
 use qingqi::el::{Cut, col, el, row, text};
 
 use super::recipe::{self, File, Recipe};
@@ -58,7 +59,7 @@ pub fn sheets(v: &[Arc<Recipe>]) -> Vec<Sheet> {
 /// The scripts among what only showed once it was built.
 pub fn scripts(v: &[Odd]) -> Vec<Sheet> { v.iter().filter_map(|o| if let Odd::Script(n, b) = o { Some(Sheet { name: format!("{n}/.INSTALL"), lines: lines(&File { path: String::new(), bytes: b.clone(), runs: false }) }) } else { None }).collect() }
 fn lines(f: &File) -> Vec<String> {
-    let Some(s) = recipe::text(f) else { return vec![format!("二进制文件，{}", qingqi::human_size(f.bytes.len() as u64))] };
+    let Some(s) = recipe::text(f) else { return vec![trf!("Binary file, {}", "二进制文件，{}", qingqi::human_size(f.bytes.len() as u64))] };
     let mut v: Vec<String> = s.split('\n').take(MOST).map(seen).collect();
     if v.len() == MOST { v.push("…".into()); } else if v.len() > 1 && v.last().is_some_and(String::is_empty) { v.pop(); }
     v
@@ -96,11 +97,11 @@ pub fn page(s: &Manager, l: &Tone, size: (f32, f32), c: El) -> El {
     let n = r.count();
     let (w, h) = room(size, n);
     let c = c.w((size.0 - FREE).min(WIDE));
-    let title = text("构建文件", HEAD, l.ink).bold().line(21.6);
-    let close = ends(s, l, vec![("close", "关闭", Kindly::Plain, Act::Close)]);
+    let title = text(tr("Build files", "构建文件"), HEAD, l.ink).bold().line(21.6);
+    let close = ends(s, l, vec![("close", tr("Close", "关闭"), Kindly::Plain, Act::Close)]);
     let body = row().w_full().h(h + PAD * 2.0).gap(GAP);
     let body = match &r.sheets {
-        None => body.center().child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在获取构建文件", l.mute).line(LINE))),
+        None => body.center().child(row().gap(8.0).center_y().child(turning(s, l)).child(t(tr("Getting the build files", "正在获取构建文件"), l.mute).line(LINE))),
         Some(Err(w)) => body.center().child(t(crate::view::why(w), l.ink).line(LINE)),
         Some(Ok(v)) => {
             let at = s.ui.file.at;

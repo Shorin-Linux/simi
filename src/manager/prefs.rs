@@ -1,5 +1,6 @@
 //! What's kept between two starts: how things are shown, and what's chosen in the settings.
 
+use qingqi::lang::tr;
 use std::time::Duration;
 
 use super::gather::Aur;
@@ -15,8 +16,9 @@ const AGE: u32 = 24;
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Review { Claude, Codex, Miyu, DeepSeek, /** A server of the user's own. */ Own, #[default] Off }
 impl Review {
-    pub const ALL: [(Review, &'static str, &'static str); 6] = [(Review::Claude, "claude", "Claude Code"), (Review::Codex, "codex", "Codex"), (Review::Miyu, "litemiyu", "LiteMiyu"), (Review::DeepSeek, "deepseek", "DeepSeek"), (Review::Own, "custom", "自定义"), (Review::Off, "off", "关闭")];
-    pub fn title(self) -> &'static str { Self::ALL.iter().find(|a| a.0 == self).map_or("", |a| a.2) }
+    /// What each is called in the settings, and what the program calls itself.
+    pub const ALL: [(Review, &'static str, &'static str); 6] = [(Review::Claude, "claude", "Claude Code"), (Review::Codex, "codex", "Codex"), (Review::Miyu, "litemiyu", "LiteMiyu"), (Review::DeepSeek, "deepseek", "DeepSeek"), (Review::Own, "custom", ""), (Review::Off, "off", "")];
+    pub fn title(self) -> &'static str { match self { Review::Own => tr("Custom", "自定义"), Review::Off => tr("Off", "关闭"), _ => Self::ALL.iter().find(|a| a.0 == self).map_or("", |a| a.2) } }
     pub fn key(self) -> &'static str { Self::ALL.iter().find(|a| a.0 == self).map_or("", |a| a.1) }
     /// The model that's asked if none is set by hand. Without one it's what the tool has chosen itself.
     fn model(self) -> &'static str { match self { Review::Claude => "sonnet", Review::DeepSeek => "deepseek-flash", _ => "" } }
@@ -24,13 +26,14 @@ impl Review {
     pub fn is_server(self) -> bool { matches!(self, Review::DeepSeek | Review::Own) }
 }
 impl Aur {
-    pub const ALL: [(Aur, &'static str); 2] = [(Aur::Vaur, "VAUR"), (Aur::Official, "官方 AUR")];
-    pub fn title(self) -> &'static str { Self::ALL.iter().find(|a| a.0 == self).map_or("", |a| a.1) }
+    pub const ALL: [Aur; 2] = [Aur::Vaur, Aur::Official];
+    pub fn title(self) -> &'static str { match self { Aur::Vaur => "VAUR", Aur::Official => tr("Official AUR", "官方 AUR") } }
 }
 impl Sort {
     fn key(self) -> &'static str { match self { Sort::Common => "common", Sort::Name => "name", Sort::Size => "size", Sort::Time => "time" } }
     /// What there is to choose from where that's shown.
-    pub fn of(tab: Tab) -> &'static [(Sort, &'static str)] { match tab { Tab::Get(_) => &[(Sort::Common, "常用优先"), (Sort::Name, "名称"), (Sort::Size, "大小")], Tab::Has => &[(Sort::Name, "名称"), (Sort::Size, "大小"), (Sort::Time, "安装时间")], _ => &[] } }
+    pub fn of(tab: Tab) -> &'static [Sort] { match tab { Tab::Get(_) => &[Sort::Common, Sort::Name, Sort::Size], Tab::Has => &[Sort::Name, Sort::Size, Sort::Time], _ => &[] } }
+    pub fn title(self) -> &'static str { match self { Sort::Common => tr("Common first", "常用优先"), Sort::Name => tr("Name", "名称"), Sort::Size => tr("Size", "大小"), Sort::Time => tr("Install date", "安装时间") } }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -43,7 +46,7 @@ impl Prefs {
     fn read(s: &str) -> Self {
         let mut p = Prefs::default();
         for (k, v) in s.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim())) {
-            let sort = |tab: Tab, now: Sort| Sort::of(tab).iter().find(|s| s.0.key() == v).map_or(now, |s| s.0);
+            let sort = |tab: Tab, now: Sort| Sort::of(tab).iter().find(|s| s.key() == v).map_or(now, |s| *s);
             match k {
                 "view" => p.view = if v == "list" { View::List } else { View::Cards },
                 "sidebar" => p.side = v != "0",

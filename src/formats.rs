@@ -175,10 +175,7 @@ pub fn any_entry(s: &str, lang: &str) -> Option<(Entry, bool)> {
     (!e.exec.is_empty() && !e.name.is_empty()).then_some((e, app))
 }
 /// As the user's desktop names its language: zh_CN.
-pub fn lang() -> String {
-    let v = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty())).unwrap_or_default();
-    v.split(['.', '@']).next().unwrap_or("").to_owned()
-}
+pub fn lang() -> String { qingqi::lang::tags().first().cloned().unwrap_or_default() }
 
 #[cfg(test)]
 mod tests {

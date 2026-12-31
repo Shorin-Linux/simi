@@ -1,49 +1,49 @@
-# 首页的常用软件，用户 2026-12-29 定的：分类 | 名称 | 介绍 | 来源，前面的优先。开发工具除了 VS Code 不放，开发者会自己搜索。
-聊天 | 微信 | 腾讯聊天软件 | wechat-bin
-聊天 | QQ | 腾讯聊天软件 | linuxqq, flathub:com.qq.QQ
-聊天 | Telegram | 即时通讯 | telegram-desktop
-聊天 | Discord | 语音和文字聊天 | discord
-聊天 | 飞书 | 团队协作 | feishu-bin
-聊天 | 钉钉 | 团队协作 | dingtalk-bin
-聊天 | 腾讯会议 | 视频会议 | flathub:com.tencent.wemeet
-聊天 | Thunderbird | 邮件客户端 | thunderbird
-浏览器 | Firefox | 开源浏览器 | firefox
-浏览器 | Google Chrome | 谷歌浏览器 | google-chrome
-浏览器 | Chromium | 开源浏览器 | chromium
-浏览器 | Microsoft Edge | 微软浏览器 | microsoft-edge-stable-bin
-办公 | WPS Office | 文档、表格和演示 | wps-office-cn + wps-office-mui-zh-cn + wps-office-mime-cn
-办公 | LibreOffice | 开源办公套件 | libreoffice-fresh
-办公 | WordCraft | 文字处理 | wordcraft-bin
-办公 | GridCraft | 电子表格 | gridcraft-bin
-办公 | DeckCraft | 演示文稿 | deckcraft-bin
-办公 | PdfCraft | PDF 阅读和编辑 | pdfcraft-bin
-办公 | Obsidian | Markdown 笔记 | obsidian
-办公 | Typora | Markdown 编辑器 | typora
-办公 | XMind | 思维导图 | xmind, flathub:net.xmind.XMind
-办公 | Foliate | 电子书阅读器 | foliate
-影音 | OBS Studio | 录屏和直播 | obs-studio
-影音 | mpv | 极简视频播放器 | mpv
-影音 | 哔哩哔哩 | 视频网站客户端 | bilibili-bin
-影音 | Spotify | 在线音乐 | spotify-launcher, flathub:com.spotify.Client, spotify
-影音 | Easy Effects | 音效调节 | easyeffects
-创作 | PhotoCraft | 图片编辑 | photocraft-bin
-创作 | Krita | 数字绘画 | krita
-创作 | Blender | 三维建模 | blender
-创作 | Shotcut | 视频剪辑 | shotcut
-创作 | Audacity | 音频编辑 | audacity
-创作 | FreeCAD | 三维机械设计 | freecad
-开发 | Visual Studio Code | 微软代码编辑器 | visual-studio-code-bin
-游戏 | Steam | 游戏平台 | steam
-游戏 | Heroic | Epic 和 GOG 游戏 | flathub:com.heroicgameslauncher.hgl
-游戏 | Lutris | 游戏管理 | lutris
-游戏 | Bottles | 运行 Windows 程序 | flathub:com.usebottles.bottles
-游戏 | Prism Launcher | 我的世界启动器 | prismlauncher
-游戏 | XMCL | 我的世界启动器 | flathub:app.xmcl.voxelum
-工具 | Mission Center | 系统监视器 | mission-center
-工具 | 百度网盘 | 网盘客户端 | baidunetdisk-bin, flathub:com.baidu.NetDisk
-工具 | LocalSend | 局域网传文件 | localsend-bin, flathub:org.localsend.localsend_app
-工具 | FlClash | 网络代理 | flclash-bin
-工具 | 向日葵 | 远程控制 | sunloginclient
-工具 | virt-manager | 虚拟机 | virt-manager
-工具 | GParted | 磁盘分区 | gparted
-工具 | Flatseal | Flatpak 权限管理 | flatseal
+# 首页的常用软件，用户 2026-12-29 定的：分类 | 名称 | 介绍 | 来源，前面的优先。名称和介绍写成“中文 / 英文”，两种语言一样的只写一个。开发工具除了 VS Code 不放，开发者会自己搜索。
+聊天 | 微信 / WeChat | 腾讯聊天软件 / Chat by Tencent | wechat-bin
+聊天 | QQ | 腾讯聊天软件 / Chat by Tencent | linuxqq, flathub:com.qq.QQ
+聊天 | Telegram | 即时通讯 / Instant messaging | telegram-desktop
+聊天 | Discord | 语音和文字聊天 / Voice and text chat | discord
+聊天 | 飞书 / Feishu | 团队协作 / Team collaboration | feishu-bin
+聊天 | 钉钉 / DingTalk | 团队协作 / Team collaboration | dingtalk-bin
+聊天 | 腾讯会议 / Tencent Meeting | 视频会议 / Video meetings | flathub:com.tencent.wemeet
+聊天 | Thunderbird | 邮件客户端 / Email client | thunderbird
+浏览器 | Firefox | 开源浏览器 / Web browser | firefox
+浏览器 | Google Chrome | 谷歌浏览器 / Google's browser | google-chrome
+浏览器 | Chromium | 开源浏览器 / Web browser | chromium
+浏览器 | Microsoft Edge | 微软浏览器 / Microsoft's browser | microsoft-edge-stable-bin
+办公 | WPS Office | 文档、表格和演示 / Office suite | wps-office-cn + wps-office-mui-zh-cn + wps-office-mime-cn
+办公 | LibreOffice | 开源办公套件 / Office suite | libreoffice-fresh
+办公 | WordCraft | 文字处理 / Word processor | wordcraft-bin
+办公 | GridCraft | 电子表格 / Spreadsheets | gridcraft-bin
+办公 | DeckCraft | 演示文稿 / Presentations | deckcraft-bin
+办公 | PdfCraft | PDF 阅读和编辑 / PDF editor | pdfcraft-bin
+办公 | Obsidian | Markdown 笔记 / Markdown notes | obsidian
+办公 | Typora | Markdown 编辑器 / Markdown editor | typora
+办公 | XMind | 思维导图 / Mind maps | xmind, flathub:net.xmind.XMind
+办公 | Foliate | 电子书阅读器 / E-book reader | foliate
+影音 | OBS Studio | 录屏和直播 / Screen recording | obs-studio
+影音 | mpv | 极简视频播放器 / Video player | mpv
+影音 | 哔哩哔哩 / Bilibili | 视频网站客户端 / Video site | bilibili-bin
+影音 | Spotify | 在线音乐 / Music streaming | spotify-launcher, flathub:com.spotify.Client, spotify
+影音 | Easy Effects | 音效调节 / Audio effects | easyeffects
+创作 | PhotoCraft | 图片编辑 / Image editor | photocraft-bin
+创作 | Krita | 数字绘画 / Digital painting | krita
+创作 | Blender | 三维建模 / 3D modeling | blender
+创作 | Shotcut | 视频剪辑 / Video editor | shotcut
+创作 | Audacity | 音频编辑 / Audio editor | audacity
+创作 | FreeCAD | 三维机械设计 / Mechanical design | freecad
+开发 | Visual Studio Code | 微软代码编辑器 / Microsoft's editor | visual-studio-code-bin
+游戏 | Steam | 游戏平台 / Game platform | steam
+游戏 | Heroic | Epic 和 GOG 游戏 / Epic & GOG games | flathub:com.heroicgameslauncher.hgl
+游戏 | Lutris | 游戏管理 / Game manager | lutris
+游戏 | Bottles | 运行 Windows 程序 / Windows programs | flathub:com.usebottles.bottles
+游戏 | Prism Launcher | 我的世界启动器 / Minecraft launcher | prismlauncher
+游戏 | XMCL | 我的世界启动器 / Minecraft launcher | flathub:app.xmcl.voxelum
+工具 | Mission Center | 系统监视器 / System monitor | mission-center
+工具 | 百度网盘 / Baidu Netdisk | 网盘客户端 / Cloud storage | baidunetdisk-bin, flathub:com.baidu.NetDisk
+工具 | LocalSend | 局域网传文件 / Local file sharing | localsend-bin, flathub:org.localsend.localsend_app
+工具 | FlClash | 网络代理 / Network proxy | flclash-bin
+工具 | 向日葵 / Sunlogin | 远程控制 / Remote control | sunloginclient
+工具 | virt-manager | 虚拟机 / Virtual machines | virt-manager
+工具 | GParted | 磁盘分区 / Disk partitions | gparted
+工具 | Flatseal | Flatpak 权限管理 / Flatpak permissions | flatseal

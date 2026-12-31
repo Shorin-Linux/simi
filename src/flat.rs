@@ -1,5 +1,6 @@
 //! Programs from Flathub, with the flatpak that's installed. Where there's none, or Flathub isn't set up in it, nothing of this ever shows.
 
+use qingqi::lang::tr;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -311,16 +312,16 @@ pub fn instead(id: &str, title: &str) -> Option<Answer> {
 pub fn take(id: &str) -> Result<Take, Why> {
     let there = flathub();
     let say = |s: &str| Err(Why::Say(s.into()));
-    if there.is_empty() { return say(if is_there() { "未启用 Flathub" } else { "未安装 Flatpak" }); }
-    first(&Ref { id: id.into(), branch: "stable".into() }, there).or_else(|n| match n { No::Without | No::Gone => say("Flathub 上没有此软件"), No::Old => say("此软件已停止维护"), No::Renamed => say("此软件已更名"), No::Offline => Err(Why::Pacman(Trouble::Offline)), No::Server => Err(Why::Pacman(Trouble::Server)) })
+    if there.is_empty() { return say(if is_there() { tr("Flathub isn't enabled", "未启用 Flathub") } else { tr("Flatpak isn't installed", "未安装 Flatpak") }); }
+    first(&Ref { id: id.into(), branch: "stable".into() }, there).or_else(|n| match n { No::Without | No::Gone => say(tr("Not on Flathub", "Flathub 上没有此软件")), No::Old => say(tr("This software is no longer maintained", "此软件已停止维护")), No::Renamed => say(tr("This software has been renamed", "此软件已更名")), No::Offline => Err(Why::Pacman(Trouble::Offline)), No::Server => Err(Why::Pacman(Trouble::Server)) })
 }
 /// For a .flatpakref, or why it's of no use.
 pub fn open(r: &Ref, early: impl FnOnce(Meta) + Send + 'static) -> Result<Answer, &'static str> {
     // It may be here in another way.
     if let Some(w) = table::by_flat(&r.id) && let Some(l) = find::installed(&w, &pacman::locals()) && pacman::is_whole(&l.name) { return Ok(Answer::Have { title: Some(w.title), name: l.name, version: l.version }); }
-    if !is_there() { return Err("未安装 Flatpak"); }
+    if !is_there() { return Err(tr("Flatpak isn't installed", "未安装 Flatpak")); }
     if let Some(version) = have(&r.id) { return Ok(Answer::Have { title: None, name: r.id.clone(), version }); }
-    match look(r, None, early) { Ok(o) => Ok(Answer::Offer(Box::new(o))), Err(No::Without) => Err("未启用 Flathub"), Err(No::Gone) => Ok(Answer::None), Err(No::Old) => Err("此软件已停止维护"), Err(No::Renamed) => Err("此软件已更名"), Err(No::Offline) => Ok(Answer::Offline), Err(No::Server) => Ok(Answer::Server) }
+    match look(r, None, early) { Ok(o) => Ok(Answer::Offer(Box::new(o))), Err(No::Without) => Err(tr("Flathub isn't enabled", "未启用 Flathub")), Err(No::Gone) => Ok(Answer::None), Err(No::Old) => Err(tr("This software is no longer maintained", "此软件已停止维护")), Err(No::Renamed) => Err(tr("This software has been renamed", "此软件已更名")), Err(No::Offline) => Ok(Answer::Offline), Err(No::Server) => Ok(Answer::Server) }
 }
 
 /// What kept flatpak from it, as far as that's known.

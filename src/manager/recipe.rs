@@ -7,12 +7,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use qingqi::{lang::tr, trf};
 use qingqi::process::Progress;
 pub use simaur::{Change, File, History, Recipe};
 use simaur::{Built, Fail, For, Options, Plan, Updates};
 
 use super::gather::Aur;
-use super::jobs::some;
+use crate::view::some;
 use crate::aur::{self, Allowed, Listed, Place};
 use crate::check::Item;
 use crate::install::Why;
@@ -99,7 +100,7 @@ pub fn resolve(w: &Wish, p: &Progress) -> Result<(Make, Vec<Item>), Why> {
     let new = pacman::pending();
     let plan = if w.renew { Updates::default().plan(&names, &o, &p.cancel) } else { simaur::plan(&names, &o, &p.cancel) }.map_err(why)?;
     if let Some((_, f)) = plan.left.first() { return Err(why(f.clone())); }
-    if w.renew && plan.aur.is_empty() { return Err(Why::Say("AUR 中没有新版本".into())); }
+    if w.renew && plan.aur.is_empty() { return Err(Why::Say(tr("No newer version in the AUR", "AUR 中没有新版本").into())); }
     let stays = |n: &str| plan.aur.iter().flat_map(|a| &a.packages).any(|p| p.0 == n && p.1 != For::Build);
     let (go, not): (Vec<_>, Vec<_>) = plan.remove.iter().partition(|g| stays(&g.by));
     if !not.is_empty() { return Err(Why::Pacman(Trouble::Conflict(not.into_iter().map(|g| g.name.clone()).collect()))); }
@@ -136,24 +137,24 @@ fn known(r: &Recipe, names: &[String], w: &Wish) -> (Known, Option<aur::Recipe>)
 pub fn why(f: Fail) -> Why {
     let say = |s: &str| Why::Say(s.into());
     match f {
-        Fail::Missing(v) => Why::Say(format!("AUR 中没有 {}", some(&v))),
+        Fail::Missing(v) => Why::Say(trf!("Not in the AUR: {}", "AUR 中没有 {}", some(&v))),
         Fail::Needs { what, .. } => Why::Pacman(Trouble::Needs(what)),
-        Fail::Cycle(_) => say("依赖互相循环，无法构建"),
-        Fail::Arch(n) => Why::Say(format!("{n} 不支持 {} 架构", pacman::machine())),
+        Fail::Cycle(_) => say(tr("Circular dependencies, can't be built", "依赖互相循环，无法构建")),
+        Fail::Arch(n) => Why::Say(trf!("{n} isn't made for {}", "{n} 不支持 {} 架构", pacman::machine())),
         // One of them may be there, and then the user can do something about it.
-        Fail::Conflict(a, b) => { let l = pacman::locals(); match [&b, &a].into_iter().find(|n| l.iter().any(|l| l.name == **n)) { Some(n) => Why::Pacman(Trouble::Conflict(vec![n.clone()])), None => Why::Say(format!("{a} 与 {b} 冲突")) } }
+        Fail::Conflict(a, b) => { let l = pacman::locals(); match [&b, &a].into_iter().find(|n| l.iter().any(|l| l.name == **n)) { Some(n) => Why::Pacman(Trouble::Conflict(vec![n.clone()])), None => Why::Say(trf!("{a} conflicts with {b}", "{a} 与 {b} 冲突")) } }
         Fail::Breaks { broken, gone } if gone.is_empty() => Why::Pacman(Trouble::Breaks(broken)),
         Fail::Breaks { broken, gone } => never(&gone, &broken),
         Fail::Removes { gone, .. } => Why::Pacman(Trouble::Conflict(gone)),
         Fail::Outdated(_) => Why::Pacman(Trouble::Old),
-        Fail::Recipe(_) => say("无法读取构建文件"),
+        Fail::Recipe(_) => say(tr("Couldn't read the build files", "无法读取构建文件")),
         Fail::Offline => Why::Pacman(Trouble::Offline), Fail::Server(_) => Why::Pacman(Trouble::Server), Fail::Space => Why::Pacman(Trouble::Space), Fail::Locked => Why::Pacman(Trouble::Locked),
         Fail::Build { why, .. } => match why {
-            simaur::Why::Sources => say("源文件下载失败"), simaur::Why::Sums => say("下载的文件与构建文件中的校验值不符"), simaur::Why::Signature => say("无法验证源文件的签名"),
-            simaur::Why::Lacks(n) => Why::Say(format!("没有构建出 {n}")), simaur::Why::Older { made, .. } => Why::Say(format!("构建的版本 {made} 低于已安装的版本")),
+            simaur::Why::Sources => say(tr("Couldn't download the source files", "源文件下载失败")), simaur::Why::Sums => say(tr("The downloaded files have wrong checksums", "下载的文件与构建文件中的校验值不符")), simaur::Why::Signature => say(tr("Couldn't verify the source signatures", "无法验证源文件的签名")),
+            simaur::Why::Lacks(n) => Why::Say(trf!("The build didn't produce {n}", "没有构建出 {n}")), simaur::Why::Older { made, .. } => Why::Say(trf!("The build gave an older version: {made}", "构建的版本 {made} 低于已安装的版本")),
             simaur::Why::Package => Why::Pacman(Trouble::Broken), simaur::Why::Needs(_) | simaur::Why::Failed => Why::Build,
         },
-        Fail::Many => say("需要的 AUR 软件包过多"),
+        Fail::Many => say(tr("Needs too many AUR packages", "需要的 AUR 软件包过多")),
         Fail::Changed => Why::Changed,
         Fail::Files => Why::Pacman(Trouble::Files(None)),
         Fail::Stopped => say(""),
@@ -163,7 +164,7 @@ pub fn why(f: Fail) -> Why {
     }
 }
 /// These would have to go, and others that stay need them.
-pub fn never(gone: &[String], hurt: &[String]) -> Why { Why::Never(format!("与 {} 冲突，而 {} 需要它", some(gone), some(hurt))) }
+pub fn never(gone: &[String], hurt: &[String]) -> Why { Why::Never(trf!("Conflicts with {}, which is needed by {}", "与 {} 冲突，而 {} 需要它", some(gone), some(hurt))) }
 /// What's installed once that one is built the way the installer does.
 pub fn as_built(r: &Recipe, b: aur::Built) -> Built { Built { base: r.base.clone(), file: b.file, size: b.size, sum: b.sum, local: simaur::Local { version: b.version, ..r.info.as_local(&b.name) }, odd: vec![] } }
 

@@ -1,6 +1,7 @@
 //! Getting files onto the disk itself. `write` only fills memory, and the disk gets it whenever it can: a slow stick
 //! would still be busy minutes after everything is "copied", and what goes wrong then is told to nobody who doesn't ask.
 
+use qingqi::lang::{about, tr};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -225,7 +226,7 @@ fn blind(kind: &str, dir: &Path) -> bool {
 }
 
 /// Nobody knows which file it was about.
-fn whose(e: io::Error) -> io::Error { if e.kind() == io::ErrorKind::Interrupted { e } else { io::Error::new(e.kind(), format!("写入失败：{e}")) } }
+fn whose(e: io::Error) -> io::Error { if e.kind() == io::ErrorKind::Interrupted { e } else { io::Error::new(e.kind(), about(super::UNWRITTEN, e)) } }
 
 /// Some can't be asked at all, which is no failure.
 fn told(r: i32) -> io::Result<()> {
@@ -250,7 +251,7 @@ fn hear(rx: &Answer, p: &Progress, until: &mut Option<Instant>, long: u64) -> io
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(r) => return r,
-            Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("无法确认已写入磁盘")),
+            Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other(tr("Couldn't confirm that it was written to the disk", "无法确认已写入磁盘"))),
             Err(RecvTimeoutError::Timeout) => if p.cancel.load(Relaxed) && *until.get_or_insert_with(|| Instant::now() + Duration::from_millis(long)) <= Instant::now() { return p.check(); }
         }
     }
@@ -411,7 +412,7 @@ impl<'a> Disk<'a> {
         let rest = at - sure;
         if self.each {
             // Some only send it when it's closed.
-            let r = sync(&dst).and_then(|()| close(dst)).and_then(|()| if self.fuse && to.symlink_metadata()?.len() < at { Err(io::Error::other("没有完整写入")) } else { Ok(()) });
+            let r = sync(&dst).and_then(|()| close(dst)).and_then(|()| if self.fuse && to.symlink_metadata()?.len() < at { Err(io::Error::other(tr("It wasn't written completely", "没有完整写入"))) } else { Ok(()) });
             self.target(r)?;
             self.count(rest);
             // Whoever serves it may set its times only now.
@@ -428,7 +429,7 @@ impl<'a> Disk<'a> {
     /// Sends off what's saved up once that's enough, after the last batch is there.
     pub fn step(&mut self) -> io::Result<()> {
         let late = self.before.is_none() && self.now.since.is_some_and(|t| t.elapsed() >= WHILE);
-        if let Some((_, rx, _)) = &self.before { match rx.try_recv() { Err(TryRecvError::Empty) => {} r => self.arrived(r.unwrap_or_else(|_| Err(io::Error::other("无法确认已写入磁盘"))))? } }
+        if let Some((_, rx, _)) = &self.before { match rx.try_recv() { Err(TryRecvError::Empty) => {} r => self.arrived(r.unwrap_or_else(|_| Err(io::Error::other(tr("Couldn't confirm that it was written to the disk", "无法确认已写入磁盘")))))? } }
         if self.each || late || self.now.cost >= self.limit || self.now.bytes >= (self.there / 6).clamp(ROOM.0, ROOM.1) { self.send()?; }
         Ok(())
     }

@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use qingqi::human_size;
+use qingqi::{lang::{Tr, about, tr}, trf};
 use qingqi::el::{Color, Cut, col, el, picture, row, text};
 use qingqi::paint::Painter;
 
@@ -44,31 +45,36 @@ fn facts(s: &App) -> Vec<Fact> {
     // Also what's only needed for building it.
     if let Page::Match(o) = &s.page && o.but.is_none() {
         let needs = o.brings();
-        if !needs.is_empty() { let (t, all) = list(&needs); add("依赖", t, false, all); }
+        if !needs.is_empty() { let (t, all) = list(&needs); add(tr("Dependencies", "依赖"), t, false, all); }
     }
     let (Page::Ask, Some(f)) = (&s.page, &s.facts) else { return v };
     if f.kind == crate::formats::Kind::Flat {
         let of = |f: fn(&crate::flat::Take) -> u64| s.flat.as_ref().and_then(|o| o.flat.as_ref()).map_or(String::new(), |t| human_size(f(t)));
-        add("占用空间", of(crate::flat::Take::size), false, None);
-        add("下载", of(crate::flat::Take::load), false, None);
-        add("来源", s.flat.as_ref().map_or("Flathub".into(), |o| o.from.clone()), false, None);
+        add(tr("Installed size", "占用空间"), of(crate::flat::Take::size), false, None);
+        add(tr("Download size", "下载"), of(crate::flat::Take::load), false, None);
+        add(tr("Source", "来源"), s.flat.as_ref().map_or("Flathub".into(), |o| o.from.clone()), false, None);
         return v;
     }
-    if f.size > 0 { add("占用空间", human_size(f.size), false, None); }
+    if f.size > 0 { add(tr("Installed size", "占用空间"), human_size(f.size), false, None); }
     // Not what's said above the card already.
     let needs = if let Some(Trouble::Needs(_) | Trouble::Old | Trouble::Aged) = s.but() { &[][..] } else { &s.needs };
-    if !needs.is_empty() { let (t, all) = list(needs); add("依赖", t, false, all); }
-    if !f.script.is_empty() { add("安装脚本", "以管理员身份运行".into(), false, Some(f.script.clone())); }
-    let (value, warn) = match &s.sign { None => (String::new(), false), Some(Sign::Repo(r)) => (r.clone(), false), Some(Sign::By(n)) => (n.clone(), false), Some(Sign::Strange) => ("未知签名".into(), true), Some(Sign::Wrong | Sign::None) => ("没有签名".into(), true) };
-    add("来源", value, warn, None);
+    if !needs.is_empty() { let (t, all) = list(needs); add(tr("Dependencies", "依赖"), t, false, all); }
+    if !f.script.is_empty() { add(tr("Install script", "安装脚本"), tr("Runs as administrator", "以管理员身份运行").into(), false, Some(f.script.clone())); }
+    let (value, warn) = match &s.sign { None => (String::new(), false), Some(Sign::Repo(r)) => (r.clone(), false), Some(Sign::By(n)) => (n.clone(), false), Some(Sign::Strange) => (tr("Unknown signature", "未知签名").into(), true), Some(Sign::Wrong | Sign::None) => (tr("Not signed", "没有签名").into(), true) };
+    add(tr("Source", "来源"), value, warn, None);
     v
 }
 /// Names in one line, and all of them if that takes more.
 fn list(v: &[String]) -> (String, Option<String>) {
     let long = |n: usize| v.iter().take(n).map(|s| s.chars().count() + 1).sum::<usize>() > if n < v.len() { 26 } else { 34 };
-    if v.len() == 1 || v.len() <= 3 && !long(3) { return (v.join("、"), None); }
-    (format!("{} 等 {} 个", v[..if long(2) { 1 } else { 2 }].join("、"), v.len()), Some(v.join("\n")))
+    if v.len() == 1 || v.len() <= 3 && !long(3) { return (joined(v), None); }
+    (first(v, if long(2) { 1 } else { 2 }), Some(v.join("\n")))
 }
+pub fn joined(v: &[String]) -> String { v.join(tr(", ", "、")) }
+/// The first `n` names, and how many there are.
+fn first(v: &[String], n: usize) -> String { let (some, all, more) = (joined(&v[..n]), v.len(), v.len() - n); trf!("{some} and {more} more", "{some} 等 {all} 个") }
+/// A few names, and how many there are.
+pub fn some(v: &[String]) -> String { if v.len() <= 3 { joined(v) } else { first(v, 2) } }
 /// What would be installed with it: those it names itself first, then what these need.
 pub fn needs(s: &App) -> Vec<String> {
     let (Some(f), Some(l)) = (&s.facts, &s.locals) else { return vec![] };
@@ -84,27 +90,32 @@ pub fn needs(s: &App) -> Vec<String> {
 
 pub fn words(t: &Trouble) -> String {
     match t {
-        Trouble::Old => "请先更新系统".into(), Trouble::Aged => "此软件包版本过旧".into(), Trouble::Breaks(v) => format!("安装后 {} 将无法使用", v.join("、")), Trouble::Broken => "安装包已损坏".into(), Trouble::Needs(n) => format!("缺少依赖 {}", crate::versions::wish(n).0), Trouble::Conflict(v) if v.is_empty() => "与已安装的软件冲突".into(), Trouble::Conflict(v) => format!("与 {} 冲突，请先卸载", v.join("、")),
-        Trouble::Offline => "网络连接失败".into(), Trouble::Server => "无法连接软件包服务器".into(), Trouble::Gone => "下载失败，软件包可能已过期".into(), Trouble::Locked => "正在进行另一项安装，请稍后再试".into(), Trouble::Left => "上次安装意外中断".into(), Trouble::Space => "磁盘空间不足".into(), Trouble::Files(None) => "与其他软件的文件冲突".into(), Trouble::Files(Some(p)) => format!("文件已存在：{p}"), Trouble::Write => "写入文件失败".into(), Trouble::Other(s) => format!("pacman：{s}"),
+        Trouble::Old => tr("Please update the system first", "请先更新系统").into(), Trouble::Aged => tr("This package is too old", "此软件包版本过旧").into(), Trouble::Breaks(v) => trf!("Installing this would break {}", "安装后 {} 将无法使用", joined(v)), Trouble::Broken => tr("The package is damaged", "安装包已损坏").into(), Trouble::Needs(n) => trf!("Missing dependency: {}", "缺少依赖 {}", crate::versions::wish(n).0), Trouble::Conflict(v) if v.is_empty() => tr("Conflicts with installed software", "与已安装的软件冲突").into(), Trouble::Conflict(v) => trf!("Conflicts with {}, please uninstall it first", "与 {} 冲突，请先卸载", joined(v)),
+        Trouble::Offline => tr("Network connection failed", "网络连接失败").into(), Trouble::Server => tr("Couldn't reach the package server", "无法连接软件包服务器").into(), Trouble::Gone => tr("Download failed, the package may be outdated", "下载失败，软件包可能已过期").into(), Trouble::Locked => tr("Another installation is running, try again later", "正在进行另一项安装，请稍后再试").into(), Trouble::Left => tr("The last installation was interrupted", "上次安装意外中断").into(), Trouble::Space => tr("Not enough disk space", "磁盘空间不足").into(), Trouble::Files(None) => tr("Conflicts with files of other software", "与其他软件的文件冲突").into(), Trouble::Files(Some(p)) => trf!("File already exists: {p}", "文件已存在：{p}"), Trouble::Write => tr("Couldn't write the files", "写入文件失败").into(), Trouble::Other(s) => about("pacman", s),
     }
 }
-pub const ODD: &str = "构建出的软件包与构建文件不符";
+pub const ODD: Tr = Tr("The built package doesn't match its build files", "构建出的软件包与构建文件不符");
 pub fn why(w: &Why) -> String {
     match w {
-        Why::Late => "下载失败，请先更新系统".into(), Why::NoAgent => "无法显示密码窗口".into(), Why::Changed => "软件包已有变化，请重新打开".into(), Why::Build => "构建失败".into(), Why::Flat => "Flatpak 出错".into(), Why::Say(s) | Why::Never(s) => s.clone(), Why::Odd(..) => ODD.into(),
+        Why::Late => tr("Download failed, update the system first", "下载失败，请先更新系统").into(), Why::NoAgent => tr("Couldn't show the password prompt", "无法显示密码窗口").into(), Why::Changed => tr("The package has changed, open it again", "软件包已有变化，请重新打开").into(), Why::Build => tr("Build failed", "构建失败").into(), Why::Flat => tr("Flatpak failed", "Flatpak 出错").into(), Why::Say(s) | Why::Never(s) => s.clone(), Why::Odd(..) => ODD.to_string(),
         // The log says it all.
-        Why::Pacman(Trouble::Other(_)) => "pacman 出错".into(), Why::Pacman(t) => words(t),
+        Why::Pacman(Trouble::Other(_)) => tr("pacman failed", "pacman 出错").into(), Why::Pacman(t) => words(t),
     }
 }
-pub fn failed(title: &str) -> String { join(title, "安装失败") }
-/// A Latin name keeps a little distance.
-pub fn join(a: &str, b: &str) -> String { let latin = |c: Option<char>| c.is_some_and(|c| c.is_ascii_graphic()); format!("{a}{}{b}", if latin(a.chars().last()) || latin(b.chars().next()) && !a.is_empty() { " " } else { "" }) }
+pub fn failed(title: &str) -> String { let n = ahead(title); trf!("Couldn't install {title}", "{n}安装失败") }
+pub fn installing(title: &str) -> String { let n = behind(title); trf!("Installing {title}", "正在安装{n}") }
+pub fn installed(title: &str) -> String { let n = ahead(title); trf!("{title} is installed", "{n}已安装") }
+fn is_latin(c: Option<char>) -> bool { c.is_some_and(|c| c.is_ascii_graphic()) }
+/// A name that Chinese follows. A Latin one keeps a little distance.
+pub fn ahead(n: &str) -> String { if is_latin(n.chars().last()) { format!("{n} ") } else { n.into() } }
+/// The same if it comes after that.
+pub fn behind(n: &str) -> String { if is_latin(n.chars().next()) { format!(" {n}") } else { n.into() } }
 
 /// The text between the head and the card.
 fn note(s: &App) -> Option<String> {
     Some(match &s.page {
         Page::Ask => match (s.but(), &s.facts) { (Some(t), _) => words(&t), (None, Some(f)) if !f.about.is_empty() => f.about.clone(), _ => return None },
-        Page::Match(o) => match &o.but { Some(t) => words(t), None if o.again => join(&s.title(), "安装不完整，是否重新安装？"), None => "已自动为您找到适配的软件包，是否安装？".into() },
+        Page::Match(o) => match &o.but { Some(t) => words(t), None if o.again => { let t = s.title(); let n = ahead(&t); trf!("{t} isn't installed completely. Reinstall it?", "{n}安装不完整，是否重新安装？") } None => tr("A matching package was found. Install it?", "已自动为您找到适配的软件包，是否安装？").into() },
         _ => return None,
     })
 }
@@ -133,37 +144,37 @@ pub fn stops(s: &App) -> Vec<Act> {
 pub fn buttons(s: &App) -> Vec<(&'static str, bool, Act, bool)> {
     let leave = |t| (t, false, Act::Leave, true);
     let old = s.old.is_some() && matches!(s.page, Page::Match(_) | Page::Offline(_));
-    old.then_some(("打开", false, Act::Open, true)).into_iter().chain(match &s.page {
-        Page::Ask | Page::Match(_) => if s.but().is_some() { vec![leave("关闭")] } else { vec![leave("取消"), (s.verb(), true, Act::Main, s.ready())] },
-        Page::Reading | Page::Search => vec![leave("取消")],
-        Page::Nothing | Page::Bad(_) => vec![leave("关闭")],
-        Page::Offline(_) => vec![leave("关闭"), ("重试", true, Act::Again, true)],
-        Page::Left => vec![leave("取消"), ("继续", true, Act::Again, true)],
-        Page::Work { safe, .. } => if *safe { vec![leave("取消")] } else { vec![] },
-        Page::Done { open, bad, .. } => bad.then_some(("查看日志", false, Act::Log, true)).into_iter().chain([leave("关闭")]).chain(open.is_some().then_some(("打开", true, Act::Main, true))).collect(),
-        Page::Failed(Why::NoAgent | Why::Pacman(Trouble::Locked)) => vec![leave("关闭"), ("重试", true, Act::Again, true)],
-        Page::Failed(Why::Changed) => vec![leave("关闭")],
-        Page::Failed(Why::Pacman(Trouble::Offline | Trouble::Server)) => vec![("查看日志", false, Act::Log, true), leave("关闭"), ("重试", true, Act::Again, true)],
-        Page::Failed(_) => vec![("查看日志", false, Act::Log, true), leave("关闭")],
+    old.then_some((tr("Open", "打开"), false, Act::Open, true)).into_iter().chain(match &s.page {
+        Page::Ask | Page::Match(_) => if s.but().is_some() { vec![leave(tr("Close", "关闭"))] } else { vec![leave(tr("Cancel", "取消")), (s.verb(), true, Act::Main, s.ready())] },
+        Page::Reading | Page::Search => vec![leave(tr("Cancel", "取消"))],
+        Page::Nothing | Page::Bad(_) => vec![leave(tr("Close", "关闭"))],
+        Page::Offline(_) => vec![leave(tr("Close", "关闭")), (tr("Retry", "重试"), true, Act::Again, true)],
+        Page::Left => vec![leave(tr("Cancel", "取消")), (tr("Continue", "继续"), true, Act::Again, true)],
+        Page::Work { safe, .. } => if *safe { vec![leave(tr("Cancel", "取消"))] } else { vec![] },
+        Page::Done { open, bad, .. } => bad.then_some((tr("View log", "查看日志"), false, Act::Log, true)).into_iter().chain([leave(tr("Close", "关闭"))]).chain(open.is_some().then_some((tr("Open", "打开"), true, Act::Main, true))).collect(),
+        Page::Failed(Why::NoAgent | Why::Pacman(Trouble::Locked)) => vec![leave(tr("Close", "关闭")), (tr("Retry", "重试"), true, Act::Again, true)],
+        Page::Failed(Why::Changed) => vec![leave(tr("Close", "关闭"))],
+        Page::Failed(Why::Pacman(Trouble::Offline | Trouble::Server)) => vec![(tr("View log", "查看日志"), false, Act::Log, true), leave(tr("Close", "关闭")), (tr("Retry", "重试"), true, Act::Again, true)],
+        Page::Failed(_) => vec![(tr("View log", "查看日志"), false, Act::Log, true), leave(tr("Close", "关闭"))],
     }).collect()
 }
 
 pub fn at_work(d: Option<&Doing>, since: Duration) -> String {
-    let long = |t: u64| if t < 60 { format!("{t} 秒") } else if t < 3600 { format!("{} 分 {} 秒", t / 60, t % 60) } else { format!("{} 小时 {} 分", t / 3600, t / 60 % 60) };
+    let long = |t: u64| if t < 60 { trf!("{t} s", "{t} 秒") } else if t < 3600 { trf!("{} min {} s", "{} 分 {} 秒", t / 60, t % 60) } else { trf!("{} h {} min", "{} 小时 {} 分", t / 3600, t / 60 % 60) };
     match d {
-        None | Some(Doing::Prepare) => "准备中".into(),
-        Some(Doing::Wait) => "等待其他安装完成".into(),
-        Some(Doing::Clean) => "正在清理".into(),
-        Some(Doing::Build) => format!("正在构建\u{3000}已用 {}", long(since.as_secs())),
-        Some(Doing::Install) => "正在写入".into(),
+        None | Some(Doing::Prepare) => tr("Preparing", "准备中").into(),
+        Some(Doing::Wait) => tr("Waiting for another installation", "等待其他安装完成").into(),
+        Some(Doing::Clean) => tr("Cleaning up", "正在清理").into(),
+        Some(Doing::Build) => trf!("Building · {}", "正在构建\u{3000}已用 {}", long(since.as_secs())),
+        Some(Doing::Install) => tr("Writing files", "正在写入").into(),
         Some(Doing::Load(have, all, speed)) => {
-            let mut v = vec!["正在下载".to_owned()];
+            let mut v = vec![tr("Downloading", "正在下载").to_owned()];
             if *speed > 0 {
                 v.push(format!("{}/s", human_size(*speed)));
                 // Only once it's worth knowing.
-                if let Some(n) = all { let t = n.saturating_sub(*have) / speed; if t >= 5 { v.push(if t < 60 { format!("剩余 {t} 秒") } else if t < 3600 { format!("剩余 {} 分钟", t.div_ceil(60)) } else { format!("剩余 {} 小时", t / 3600) }); } }
+                if let Some(n) = all { let t = n.saturating_sub(*have) / speed; if t >= 5 { v.push(if t < 60 { trf!("{t} s left", "剩余 {t} 秒") } else if t < 3600 { trf!("{} min left", "剩余 {} 分钟", t.div_ceil(60)) } else { trf!("{} h left", "剩余 {} 小时", t / 3600) }); } }
             }
-            v.join("\u{3000}")
+            v.join(tr(" · ", "\u{3000}"))
         }
     }
 }
@@ -256,11 +267,11 @@ fn plain(s: &App) -> Option<Plain> {
     match &s.page {
         Page::Reading => Some(Plain { face: Face::Large, title: file(), note: String::new(), file: true }),
         Page::Bad(why) => Some(Plain { face: Face::Sign, title: why.clone(), note: file(), file: true }),
-        Page::Nothing => Some(Plain { face: Face::Sign, title: "没有找到适配的软件包".into(), note: file(), file: true }),
-        Page::Offline(t) => of(Face::Sign, words(t), "无法查找适配的软件包".into()),
-        Page::Left => of(Face::Sign, words(&Trouble::Left), format!("{}？", join("是否仍要安装", &title))),
-        Page::Work { doing, .. } => of(Face::Ring, join("正在安装", &title), at_work(doing.as_ref(), s.since.elapsed())),
-        Page::Done { version, bad, .. } => of(Face::Large, join(&title, "已安装"), if *bad { "安装后的脚本运行失败".into() } else { version.clone() }),
+        Page::Nothing => Some(Plain { face: Face::Sign, title: tr("No matching package found", "没有找到适配的软件包").into(), note: file(), file: true }),
+        Page::Offline(t) => of(Face::Sign, words(t), tr("Couldn't look for a matching package", "无法查找适配的软件包").into()),
+        Page::Left => of(Face::Sign, words(&Trouble::Left), { let n = behind(&title); trf!("Install {title} anyway?", "是否仍要安装{n}？") }),
+        Page::Work { doing, .. } => of(Face::Ring, installing(&title), at_work(doing.as_ref(), s.since.elapsed())),
+        Page::Done { version, bad, .. } => of(Face::Large, installed(&title), if *bad { tr("Its install script failed", "安装后的脚本运行失败").into() } else { version.clone() }),
         Page::Failed(w) => of(if s.lines.is_empty() { Face::Large } else { Face::Lines }, failed(&title), why(w)),
         Page::Ask | Page::Search | Page::Match(_) => None,
     }
@@ -280,11 +291,11 @@ pub fn view(s: &App, l: &Look) -> El {
             let n = if name == title { n } else { format!("{name} {n}").trim_end().to_owned() };
             p.head(v, false, title, n, Cut::End)
         }
-        _ => p.head(v, true, "不支持此安装包".into(), s.file_name.clone(), Cut::Middle),
+        _ => p.head(v, true, tr("This package isn't supported", "不支持此安装包").into(), s.file_name.clone(), Cut::Middle),
     };
     if let Some(i) = s.open && let Some(f) = facts.get(i) {
         // All of the room there is, under the row it belongs to.
-        let mono = f.label == "安装脚本";
+        let mono = f.label == tr("Install script", "安装脚本");
         let all = f.more.as_deref().unwrap_or("").lines().map(|t| if mono { text(t, 12.0 * k, l.ink).mono().line(18.0 * k) } else { p.plain(t) }.w_full().cut(Cut::Wrap(20)));
         let list = col().key("open").w_full().grow(1.0).px(14.0 * k).py(8.0 * k).scroll(s.scroll).children(all);
         v = v.child(p.card(UNDER).h((END - UNDER) * k).pt(5.0 * k).child(p.fact(i, f, true, 29.0)).child(p.rule()).child(list));
@@ -303,7 +314,7 @@ pub fn view(s: &App, l: &Look) -> El {
                 for (i, f) in facts.iter().enumerate() { c = c.child(p.rule()).child(p.fact(i, f, false, 29.0)); }
                 v.child(c)
             }
-            _ => v.child(picture(s.moving.clone(), SIZE.0 * k, l.ink).key("strip").h(Strip::HIGH * k).pin(Some(0.0), Some(100.0 * k), None, None)).child(p.on(p.plain("正在查找适配的软件包…").text_center(), PAD, 214.0, WIDE)),
+            _ => v.child(picture(s.moving.clone(), SIZE.0 * k, l.ink).key("strip").h(Strip::HIGH * k).pin(Some(0.0), Some(100.0 * k), None, None)).child(p.on(p.plain(tr("Looking for a matching package…", "正在查找适配的软件包…")).text_center(), PAD, 214.0, WIDE)),
         };
     }
     v.child(p.buttons(buttons(s)))
@@ -392,7 +403,7 @@ pub mod tests {
     }
     #[test]
     fn names_and_words() {
-        assert_eq!([join("微信", "已安装"), join("Google Chrome", "已安装"), join("正在安装", "QQ"), join("正在安装", "微信")], ["微信已安装", "Google Chrome 已安装", "正在安装 QQ", "正在安装微信"]);
+        assert_eq!([installed("微信"), installed("Google Chrome"), installing("QQ"), installing("微信")], ["微信已安装", "Google Chrome 已安装", "正在安装 QQ", "正在安装微信"]);
         let now = |d, t| at_work(Some(&d), Duration::from_secs(t));
         assert_eq!(now(Doing::Load(62 << 20, Some(100 << 20), 18 << 20), 9), "正在下载　18.0 MiB/s");
         assert_eq!(now(Doing::Load(1 << 20, Some(100 << 20), 1 << 20), 9), "正在下载　1.0 MiB/s　剩余 2 分钟");

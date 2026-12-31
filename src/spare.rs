@@ -1,5 +1,6 @@
 //! What flatpak's programs run on, once nobody needs it any more. Who needs what is only flatpak's to say, so it's asked what it would take for unused without a program, and nothing here goes by names. Its command can't be asked that, but its library can. That's loaded by a helper, which this program is once more, so the window never has it.
 
+use qingqi::trf;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::{BufRead, Read, Write};
@@ -10,6 +11,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::flat;
+use crate::view::some;
 
 /// How long it may take to find that out.
 const LONG: Duration = Duration::from_secs(20);
@@ -57,7 +59,7 @@ fn spare(refs: &[Option<Vec<String>>; 2], size: Option<u64>) -> Option<Spare> {
     } }
     if refs.iter().all(Vec::is_empty) { return None; }
     // What belongs to a runtime goes without saying.
-    let title = if base.is_empty() { format!("扩展 {}", some(&more)) } else { some(&base) };
+    let title = if base.is_empty() { trf!("Extension {}", "扩展 {}", some(&more)) } else { some(&base) };
     Some(Spare { refs, title, size })
 }
 /// The groups of what one says about itself, each with its lines.
@@ -94,7 +96,6 @@ fn apart(user: bool, v: &mut Vec<String>, going: &HashSet<String>) {
         if v.len() == now.len() { return; }
     }
 }
-fn some(v: &[String]) -> String { if v.len() <= 3 { v.join("、") } else { format!("{} 等 {} 个", v[..2].join("、"), v.len()) } }
 /// `GNOME 51`, of `runtime/org.gnome.Platform/x86_64/51`.
 fn called(full: &str) -> String {
     let v: Vec<&str> = full.split('/').collect();

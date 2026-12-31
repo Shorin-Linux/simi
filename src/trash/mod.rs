@@ -1,12 +1,16 @@
 //! Moving to the trash, as freedesktop.org describes it: `files/x` is the thing, `info/x.trashinfo` says where it was.
 //! The note is written first and nothing is ever replaced, so a failure leaves the file where it was.
 
+use qingqi::lang::{Tr, tr};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::ffi::OsString;
+
+/// How it begins if nobody knows which file it was about.
+const UNWRITTEN: Tr = Tr("Couldn't write", "写入失败");
 
 mod disk;
 mod moves;
@@ -45,16 +49,16 @@ fn on_disk(top: &Path) -> Vec<PathBuf> {
 pub fn delete(p: &Path) -> io::Result<()> { delete_with(p, &home(), &mounts(), &Progress::default()) }
 
 fn delete_with(p: &Path, home: &Path, mounts: &[PathBuf], job: &Progress) -> io::Result<()> {
-    let name = p.file_name().ok_or_else(|| io::Error::other("不能操作这个位置"))?;
+    let name = p.file_name().ok_or_else(|| io::Error::other(tr("This location can't be changed", "不能操作这个位置")))?;
     // Only the folder: a link itself goes to the trash, not what it points to.
     let p = p.parent().unwrap_or(Path::new("/")).canonicalize()?.join(name);
     p.symlink_metadata()?;
     fs::create_dir_all(home.parent().unwrap_or(home))?;
     let home = home.parent().unwrap_or(home).canonicalize()?.join(home.file_name().unwrap_or_default());
-    if home.starts_with(&p) || p.starts_with(&home) { return Err(io::Error::other("这个位置不能移到回收站")); }
+    if home.starts_with(&p) || p.starts_with(&home) { return Err(io::Error::other(tr("This location can't be moved to Trash", "这个位置不能移到回收站"))); }
     let top = |p: &Path| mounts.iter().find(|m| p.starts_with(m)).cloned();
     let t = top(&p);
-    if t.as_deref() == Some(&p) { return Err(io::Error::other("磁盘的挂载位置不能移到回收站")); }
+    if t.as_deref() == Some(&p) { return Err(io::Error::other(tr("A mount point can't be moved to Trash", "磁盘的挂载位置不能移到回收站"))); }
     if let Some(t) = t.filter(|t| Some(t) != top(&home).as_ref()) {
         let own = on_disk(&t).into_iter().next().map(Ok).unwrap_or_else(|| {
             let d = t.join(format!(".Trash-{}", rustix::process::getuid().as_raw()));
@@ -95,7 +99,7 @@ fn put(p: &Path, trash: &Path, original: &Path, job: &Progress) -> io::Result<()
             }
         }
     }
-    Err(io::Error::other("回收站里重名的文件太多"))
+    Err(io::Error::other(tr("Too many files with the same name in Trash", "回收站里重名的文件太多")))
 }
 
 #[cfg(test)]

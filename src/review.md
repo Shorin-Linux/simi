@@ -81,4 +81,4 @@ Return exactly one JSON object and nothing else — no prose, no code fences:
   "notes": ["<0-2 short notes in plain language for a non-expert user: only something they should do or know before installing. Do not restate checks that passed, and avoid jargon>"]
 }
 
-Write `intent`, `summary` and `notes` in Simplified Chinese, plainly and briefly. Keep keys and category names in English exactly as shown.
+Write `intent`, `summary` and `notes` in {LANGUAGE}, plainly and briefly. Keep keys and category names in English exactly as shown.

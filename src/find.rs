@@ -175,7 +175,7 @@ fn recipes(place: Place, p: &[String], l: &[Listed], there: &[There], allowed: &
     let (mut bases, mut near): (Vec<(&Listed, Vec<String>)>, _) = (vec![], vec![]);
     for n in p {
         if let Some(t) = there.iter().find(|t| t.name == *n) { near.push(format!("{}/{}", t.repo, t.name)); continue; }
-        let Some(f) = l.iter().find(|l| l.name == *n) else { if cfg!(test) { println!("  {} 没有 {n}", place.name()); } return Ok(None) };
+        let Some(f) = l.iter().find(|l| l.name == *n) else { if cfg!(test) { println!("  {} has no {n}", place.name()); } return Ok(None) };
         match bases.iter_mut().find(|b| b.0.base == f.base) { Some(b) => b.1.push(n.clone()), None => bases.push((f, vec![n.clone()])) }
     }
     let got: Vec<_> = std::thread::scope(|s| bases.into_iter().map(|(l, names)| s.spawn(move || aur::fetch(place, l, names, allowed))).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap_or(Err(Miss::Down))).collect());
@@ -236,7 +236,7 @@ fn to_build(r: Option<&Row>, main: &str, mut recipes: Vec<Recipe>, near: Vec<Str
     let (new, needs, plan) = loop {
         let (new, needs, plan) = lacks(&recipes, &near, locals);
         let Err(Trouble::Needs(n)) = &plan else { break (new, needs, plan) };
-        match need(n, &recipes)? { Some(r) => recipes.push(r), None => { if cfg!(test) { println!("  {main}: 软件源里没有 {n}"); } return Ok(None); } }
+        match need(n, &recipes)? { Some(r) => recipes.push(r), None => { if cfg!(test) { println!("  {main}: no {n} in the repositories"); } return Ok(None); } }
     };
     let Some(recipes) = aur::in_order(recipes) else { return Ok(None) };
     let Some(first) = recipes.iter().find(|r| r.names.iter().any(|n| n == main)) else { return Ok(None) };

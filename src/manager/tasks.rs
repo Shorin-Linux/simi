@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime};
 
+use qingqi::{count, lang::tr, trf};
 use qingqi::process::Progress;
 
 use super::jobs::{self, News, Work};
@@ -36,10 +37,14 @@ pub type Name = (bool, String);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum What { Install, Renew, Remove }
 impl What {
-    pub fn verb(self) -> &'static str { match self { What::Install => "安装", What::Renew => "更新", What::Remove => "卸载" } }
-    pub fn doing(self) -> &'static str { match self { What::Install => "正在安装", What::Renew => "正在更新", What::Remove => "正在卸载" } }
-    pub fn done(self) -> &'static str { match self { What::Install => "已安装", What::Renew => "已更新", What::Remove => "已卸载" } }
-    pub fn failed(self) -> &'static str { match self { What::Install => "安装失败", What::Renew => "更新失败", What::Remove => "卸载失败" } }
+    pub fn verb(self) -> &'static str { match self { What::Install => tr("Install", "安装"), What::Renew => tr("Update", "更新"), What::Remove => tr("Uninstall", "卸载") } }
+    pub fn done(self) -> &'static str { match self { What::Install => tr("Installed", "已安装"), What::Renew => tr("Updated", "已更新"), What::Remove => tr("Uninstalled", "已卸载") } }
+    /// The same with a name.
+    pub fn asked(self, n: &str) -> String { match self { What::Install => trf!("Install {n}?", "安装 {n}？"), What::Renew => trf!("Update {n}?", "更新 {n}？"), What::Remove => trf!("Uninstall {n}?", "卸载 {n}？") } }
+    pub fn doing_with(self, n: &str) -> String { match self { What::Install => trf!("Installing {n}", "正在安装 {n}"), What::Renew => trf!("Updating {n}", "正在更新 {n}"), What::Remove => trf!("Uninstalling {n}", "正在卸载 {n}") } }
+    pub fn done_with(self, n: &str) -> String { match self { What::Install => trf!("Installed {n}", "已安装 {n}"), What::Renew => trf!("Updated {n}", "已更新 {n}"), What::Remove => trf!("Uninstalled {n}", "已卸载 {n}") } }
+    pub fn failed_with(self, n: &str) -> String { match self { What::Install => trf!("Couldn't install {n}", "{n} 安装失败"), What::Renew => trf!("Couldn't update {n}", "{n} 更新失败"), What::Remove => trf!("Couldn't uninstall {n}", "{n} 卸载失败") } }
+    pub fn failed(self) -> &'static str { match self { What::Install => tr("Couldn't install", "安装失败"), What::Renew => tr("Couldn't update", "更新失败"), What::Remove => tr("Couldn't uninstall", "卸载失败") } }
 }
 /// Before the question is there at all it waits so long for what's asked, most of the time long enough. Otherwise it would grow at once.
 const HOLD: Duration = Duration::from_millis(300);
@@ -88,9 +93,9 @@ impl Task {
     /// What it's at. `alone` where nothing else says whether it's being removed.
     pub fn phase(&self, alone: bool) -> String {
         match &self.at {
-            At::Look | At::Run(Doing::Prepare) => "准备中".into(), At::Wait => "等待中".into(), At::Ask(_) | At::Decide(_) | At::Choose(_) => "等待确认".into(), At::Review(_) => "正在审查".into(), At::Password => "等待输入密码".into(),
-            At::Run(Doing::Install) | At::Done(_) if self.what == What::Remove => if alone { "正在卸载".into() } else { String::new() },
-            At::Run(Doing::Install) | At::Done(_) => "正在安装".into(),
+            At::Look | At::Run(Doing::Prepare) => tr("Preparing", "准备中").into(), At::Wait => tr("Waiting", "等待中").into(), At::Ask(_) | At::Decide(_) | At::Choose(_) => tr("Needs confirmation", "等待确认").into(), At::Review(_) => tr("Reviewing", "正在审查").into(), At::Password => tr("Waiting for password", "等待输入密码").into(),
+            At::Run(Doing::Install) | At::Done(_) if self.what == What::Remove => if alone { tr("Uninstalling", "正在卸载").into() } else { String::new() },
+            At::Run(Doing::Install) | At::Done(_) => tr("Installing", "正在安装").into(),
             // How long it still takes isn't said here, there's no room for it.
             At::Run(Doing::Load(n, _, speed)) => crate::view::at_work(Some(&Doing::Load(*n, None, *speed)), self.since.elapsed()),
             At::Run(d) => crate::view::at_work(Some(d), self.since.elapsed()),
@@ -197,7 +202,7 @@ impl Manager {
     /// All that the repositories have in a newer version, and what that is called.
     fn whole(&self) -> (Vec<String>, String) {
         let v: Vec<u32> = self.stock.updates().iter().copied().filter(|i| self.stock.new_one(*i).is_some_and(|n| n.by == By::Repo)).collect();
-        (v.iter().map(|i| self.stock.name(*i).to_owned()).collect(), if let [one] = v[..] { self.stock.title(one).to_owned() } else { format!("{} 个软件", v.len()) })
+        (v.iter().map(|i| self.stock.name(*i).to_owned()).collect(), if let [one] = v[..] { self.stock.title(one).to_owned() } else { count!(v.len(), "{} package", "{} packages", "{} 个软件", v.len()) })
     }
     fn renew_whole(&mut self, anyway: bool) -> Option<u64> {
         let (more, title) = self.whole();

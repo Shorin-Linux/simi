@@ -33,6 +33,7 @@ mod view;
 mod viewer;
 mod work;
 
+use qingqi::{lang::{self, tr}, trf};
 use std::sync::{Arc, Mutex};
 
 /// More would only be faster if many threads asked for memory all the time.
@@ -63,7 +64,7 @@ pub fn run(token: Option<String>) {
     let family = theme.font.clone();
     let whole = |v: (f32, f32)| (v.0 as i32, v.1 as i32);
     let lanes = s.lanes.clone();
-    let r = qingqi::window::run("simi-manager", "软件管理", None, whole(view::SIZE), whole(view::LEAST), &family, |w| {
+    let r = qingqi::window::run("simi-manager", tr("Software", "软件管理"), None, whole(view::SIZE), whole(view::LEAST), &family, |w| {
         *waker.lock().unwrap() = Some(w.waker());
         if token.is_some() { w.activate(token.as_deref()); }
         // What was sent before there was one.
@@ -74,13 +75,13 @@ pub fn run(token: Option<String>) {
     let (mut fine, mut say): (Vec<String>, Vec<String>) = (vec![], vec![]);
     for (title, what, r) in lanes.finish() {
         match r {
-            Ok(None) => fine.push(format!("{} {title}", what.done())),
-            Ok(Some(s)) => say.push(format!("{title} {s}")),
-            Err(e) => if let crate::install::End::Why(w) = e { say.push(format!("{title} {}：{}", what.failed(), crate::view::why(&w))); },
+            Ok(None) => fine.push(what.done_with(&title)),
+            Ok(Some(s)) => say.push(trf!("{title}: {s}", "{title} {s}")),
+            Err(e) => if let crate::install::End::Why(w) = e { say.push(lang::about(what.failed_with(&title), crate::view::why(&w))); },
         }
     }
     // Once, for all of it, and what went wrong first.
     say.extend(fine);
-    if !say.is_empty() { crate::tell("软件管理", &say.join("\n")); }
+    if !say.is_empty() { crate::tell(tr("Software", "软件管理"), &say.join("\n")); }
     if let Err(e) = r { eprintln!("simi: {e}"); std::process::exit(1); }
 }

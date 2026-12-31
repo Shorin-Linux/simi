@@ -8,8 +8,8 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
-use qingqi::process::Progress;
-use qingqi::process::{self, TempDir};
+use qingqi::process::{self, Progress, TempDir};
+use qingqi::{lang::tr, trf};
 
 use crate::{audit, makers, pacman};
 use crate::formats::{bare, has_control, lines};
@@ -165,21 +165,21 @@ pub fn fetch(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed) ->
 pub fn fetch_by(place: Place, l: &Listed, names: Vec<String>, allowed: &Allowed, file: &(dyn Fn(&str) -> Result<Vec<u8>, Miss> + Sync)) -> Result<Option<Recipe>, Miss> {
     let no = |why: &str| { if cfg!(test) { println!("  {} {}: {why}", place.name(), l.base); } Ok(None) };
     // One it hasn't looked at yet is no better than the AUR's.
-    if place == Place::Vaur && l.score.is_none_or(|s| s > ODD) { return no("没有评分或评分太高"); }
+    if place == Place::Vaur && l.score.is_none_or(|s| s > ODD) { return no("no score, or one that's too high"); }
     // Whoever takes over a package can put anything in it.
-    if match allowed { Allowed::Row(r) => !r.keepers.iter().any(|k| *k == l.keeper), Allowed::Makers(_) => place == Place::Aur } { return no(&format!("维护者现在是 {}", l.keeper)); }
+    if match allowed { Allowed::Row(r) => !r.keepers.iter().any(|k| *k == l.keeper), Allowed::Makers(_) => place == Place::Aur } { return no(&format!("its maintainer is {} now", l.keeper)); }
     let some = |r: Result<Vec<u8>, Miss>| match r { Ok(b) => Ok(Some(b)), Err(Miss::Gone) => Ok(None), Err(e) => Err(e) };
     // Both at once: each takes a second.
     let (build, said) = std::thread::scope(|s| { let a = s.spawn(|| file(".SRCINFO")); (file("PKGBUILD"), a.join().unwrap_or(Err(Miss::Down))) });
-    let (Some(build), Some(said)) = (some(build)?, some(said)?) else { return no("没有配方") };
-    let Some(i) = Info::read(&String::from_utf8_lossy(&said)) else { return no("读不了 .SRCINFO") };
-    if i.base != l.base { return no("配方和说明不一致"); }
+    let (Some(build), Some(said)) = (some(build)?, some(said)?) else { return no("no recipe") };
+    let Some(i) = Info::read(&String::from_utf8_lossy(&said)) else { return no(".SRCINFO can't be read") };
+    if i.base != l.base { return no("the recipe isn't what .SRCINFO says"); }
     // What a stranger wrote doesn't run before somebody has agreed to it. Until then what counts is what's written beside it, and what it really does is looked at when it's built.
-    let near = match sources(&i, allowed) { Ok(s) => s.1, Err(u) => return no(&format!("下载来源不在表里：{u}")) };
-    if near.len() > 64 { return no("文件太多"); }
+    let near = match sources(&i, allowed) { Ok(s) => s.1, Err(u) => return no(&format!("a source that isn't in the table: {u}")) };
+    if near.len() > 64 { return no("too many files"); }
     let mut files = vec![("PKGBUILD".to_owned(), build)];
     let got: Vec<_> = std::thread::scope(|s| near.iter().map(|n| s.spawn(|| (n.clone(), file(n)))).collect::<Vec<_>>().into_iter().map(|t| t.join()).collect());
-    for r in got { let Ok((n, b)) = r else { return Err(Miss::Down) }; let Some(b) = some(b)? else { return no(&format!("缺少 {n}")) }; files.push((n, b)); }
+    for r in got { let Ok((n, b)) = r else { return Err(Miss::Down) }; let Some(b) = some(b)? else { return no(&format!("{n} is missing")) }; files.push((n, b)); }
     let r = Recipe { place, names, info: i, files, row: if let Allowed::Row(r) = allowed { Some((*r).clone()) } else { None } };
     match r.sources(&r.info, allowed) { Ok(_) => Ok(Some(r)), Err(w) => no(&w) }
 }
@@ -191,14 +191,14 @@ impl Recipe {
     pub fn allowed<'a>(&'a self, makers: &'a [String]) -> Allowed<'a> { match &self.row { Some(r) => Allowed::Row(r), None => Allowed::Makers(makers) } }
     /// What has to be downloaded for it if this is what it does, or why it isn't one to be offered.
     fn sources(&self, i: &Info, allowed: &Allowed) -> Result<Vec<Far>, String> {
-        let (far, near) = sources(i, allowed).map_err(|u| format!("下载来源不在表里：{u}"))?;
-        if i.base != self.info.base || !self.names.iter().all(|n| i.fits_here(n)) || near.iter().any(|n| !self.files.iter().any(|f| f.0 == *n)) { return Err("配方和说明不一致".into()); }
-        if let Some(t) = i.fetcher() { return Err(format!("{t} 构建时要联网")); }
+        let (far, near) = sources(i, allowed).map_err(|u| trf!("A source that isn't in the table: {u}", "下载来源不在表里：{u}"))?;
+        if i.base != self.info.base || !self.names.iter().all(|n| i.fits_here(n)) || near.iter().any(|n| !self.files.iter().any(|f| f.0 == *n)) { return Err(tr("The recipe doesn't match what .SRCINFO says", "配方和说明不一致").into()); }
+        if let Some(t) = i.fetcher() { return Err(trf!("{t} needs the network while it's built", "{t} 构建时要联网")); }
         // For what's in the table somebody has read them.
-        if matches!(allowed, Allowed::Makers(_)) && let Some(w) = crate::plain::unfit(&self.files, &i.scripts()) { return Err(format!("不只是打包：{w}")); }
+        if matches!(allowed, Allowed::Makers(_)) && let Some(w) = crate::plain::unfit(&self.files, &i.scripts()) { return Err(trf!("It does more than packaging: {w}", "不只是打包：{w}")); }
         // Any other script may only do what's harmless. What rights the makers give nobody has compared here.
         let is_fine = |f: &(String, Vec<u8>)| is_known(&f.1, allowed) || !f.0.ends_with(".hook") && std::str::from_utf8(&f.1).is_ok_and(|s| crate::plain::as_root(s, &crate::plain::World { rises: &|_| false, ..crate::plain::GUESS }).is_none());
-        if matches!(allowed, Allowed::Row(_)) && let Some((n, b)) = self.files.iter().find(|f| (i.scripts().contains(&f.0) || f.0.ends_with(".hook")) && !is_fine(f)) { return Err(format!("安装脚本 {n} 变了：{}", sum(b).unwrap_or_default().get(..32).unwrap_or(""))); }
+        if matches!(allowed, Allowed::Row(_)) && let Some((n, b)) = self.files.iter().find(|f| (i.scripts().contains(&f.0) || f.0.ends_with(".hook")) && !is_fine(f)) { return Err(trf!("The script {n} has changed: {}", "安装脚本 {n} 变了：{}", sum(b).unwrap_or_default().get(..32).unwrap_or(""))); }
         Ok(far)
     }
     /// Whether one of these needs makes use of it.

@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
+use qingqi::{lang::tr, trf};
 use qingqi::process;
 use simaur::State;
 
@@ -22,6 +23,7 @@ use crate::flat;
 use crate::install::Why;
 use crate::pacman::{self, Local, Trouble, Whole};
 use crate::versions;
+use crate::view::some;
 
 /// Our folder with the lists, and what was found out the last time.
 const REPOS: &str = "repos";
@@ -253,17 +255,17 @@ pub fn unread(cache: &Path, said: &str) -> Option<Why> {
     let (fails, lists) = (said.contains("failed to synchronize all databases"), folder(cache).join("sync"));
     if !fails && !said.contains("could not find database") { return None; }
     let v: Vec<String> = all.iter().filter(|n| if fails { said.contains(&format!("failed retrieving file '{n}.db'")) } else { !lists.join(format!("{n}.db")).exists() }).cloned().collect();
-    (!v.is_empty() && v.len() < all.len()).then(|| Why::Say(format!("无法读取软件仓库 {}", super::jobs::some(&v))))
+    (!v.is_empty() && v.len() < all.len()).then(|| Why::Say(trf!("Couldn't read these repositories: {}", "无法读取软件仓库 {}", some(&v))))
 }
 /// Why not all of it can be updated, from pacman's words. It's all or nothing, so one that's in the way keeps the rest from it too.
 pub fn why(said: &str) -> Why {
     let b = pacman::breaks(said);
-    if let Some((new, ..)) = b.first() { let mut by: Vec<String> = b.iter().filter(|x| x.0 == *new).map(|x| x.2.clone()).collect(); by.sort(); by.dedup(); return Why::Say(format!("{} 需要旧版本的 {new}", super::jobs::some(&by))); }
+    if let Some((new, ..)) = b.first() { let mut by: Vec<String> = b.iter().filter(|x| x.0 == *new).map(|x| x.2.clone()).collect(); by.sort(); by.dedup(); return Why::Say(trf!("An older version of {new} is needed by {}", "{} 需要旧版本的 {new}", some(&by))); }
     let lacks = said.lines().find_map(|l| l.split_once("unable to satisfy dependency '")?.1.split_once("' required by "));
     match pacman::trouble(said) {
         // It's there, but pacman was told to leave it.
-        Trouble::Needs(d) if let Some((_, by)) = lacks && pacman::locals().iter().any(|l| l.name == versions::wish(&d).0) => Why::Say(format!("{} 需要新版本的 {}", clean(by), versions::wish(&d).0)),
-        _ if said.contains("signature from") || said.contains("PGP signature") => Why::Say("软件包签名验证失败".into()),
+        Trouble::Needs(d) if let Some((_, by)) = lacks && pacman::locals().iter().any(|l| l.name == versions::wish(&d).0) => Why::Say({ let (by, n) = (clean(by), versions::wish(&d).0); trf!("A newer version of {n} is needed by {by}", "{by} 需要新版本的 {n}") }),
+        _ if said.contains("signature from") || said.contains("PGP signature") => Why::Say(tr("Couldn't verify the package's signature", "软件包签名验证失败").into()),
         t => Why::Pacman(t),
     }
 }

@@ -37,10 +37,13 @@ mod view;
 mod warn;
 mod web;
 
+use qingqi::{lang::{Tr, tr}, trf};
 use qingqi::{pictures, shut};
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
+
+qingqi::tests_in_chinese! {}
 
 /// How large the window is with an ordinary font.
 const START: (i32, i32) = (view::SIZE.0 as i32, view::SIZE.1 as i32);
@@ -55,7 +58,21 @@ fn drawing(how: &'static str, done: impl Fn(pictures::Got) + Send + 'static) -> 
     pictures::Pictures::with(own, |_| std::time::Duration::from_millis(1500), done)
 }
 
-const HELP: &str = "\
+/// In both languages.
+const HELP: Tr = Tr("\
+simi, a package manager and installer
+
+Usage:
+  simi [options] [package]
+
+Without a package it opens the package manager.
+A package can be an Arch package, a deb, rpm, AppImage or flatpakref file, or an install link from Flathub's website.
+
+Options:
+  -h, --help     Show this help
+  -V, --version  Show the version
+  --             Take what follows as a file, for names that begin with -
+", "\
 simi，软件管理和软件安装器
 
 用法：
@@ -68,7 +85,7 @@ simi，软件管理和软件安装器
   -h, --help     显示这份帮助
   -V, --version  显示版本
   --             后面的内容当作文件，用于以 - 开头的名字
-";
+");
 
 fn main() {
     qingqi::set_name("simi");
@@ -76,7 +93,7 @@ fn main() {
     let token = qingqi::apps::own_token();
     let Some(mut a) = std::env::args_os().nth(1) else { return manager::run(token) };
     match a.to_str() {
-        Some("-h" | "--help") => { use std::io::Write; std::io::stdout().write_all(HELP.as_bytes()).ok(); return }
+        Some("-h" | "--help") => { use std::io::Write; std::io::stdout().write_all(HELP.get().as_bytes()).ok(); return }
         Some("--read") => return read::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
         Some("--list") => return read::serve_list(),
         Some("--gather") => return manager::gather::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
@@ -90,7 +107,7 @@ fn main() {
         Some("--thumbnail") => std::process::exit(thumb::make(std::env::args_os().skip(2)).map_or(1, |()| 0)),
         Some("-V" | "--version") => return println!("simi {}", option_env!("SIMI_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))),
         Some("--") => { let Some(f) = std::env::args_os().nth(2) else { return manager::run(token) }; a = f; }
-        _ if a.as_encoded_bytes().starts_with(b"-") => { eprintln!("simi: 没有这个选项：{}\n用 simi --help 查看用法。", a.to_string_lossy()); std::process::exit(2) }
+        _ if a.as_encoded_bytes().starts_with(b"-") => { eprintln!("{}", trf!("simi: no such option: {}\nSee simi --help for the usage.", "simi: 没有这个选项：{}\n用 simi --help 查看用法。", a.to_string_lossy())); std::process::exit(2) }
         _ => {}
     }
     let link = flat::link(&a.to_string_lossy());
@@ -124,7 +141,7 @@ fn main() {
     let family = theme.font.clone();
     let running = app::Running::default();
     let (path, job) = (path.clone(), running.clone());
-    let r = qingqi::window::run("simi", "安装软件包", None, START, START, &family, |w| {
+    let r = qingqi::window::run("simi", tr("Install package", "安装软件包"), None, START, START, &family, |w| {
         *waker.lock().unwrap() = Some(w.waker());
         w.wake_after(app::LATEST.saturating_sub(began.elapsed()));
         app::App::new(theme, (pics, own), w.waker(), path, (from, to), (file, link), job, began).with(token)

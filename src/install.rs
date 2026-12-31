@@ -257,7 +257,7 @@ impl Root {
     /// `what` it may do: "install", or "manage" for everything.
     pub fn new(what: &str, left: bool, w: &Way) -> R<Self> {
         let Way { stop, log, tell } = *w;
-        let other = |e: std::io::Error| End::Why(Why::Pacman(Trouble::Other(format!("pkexec：{e}"))));
+        let other = |e: std::io::Error| End::Why(Why::Pacman(Trouble::Other(qingqi::lang::about("pkexec", e))));
         let mut c = Command::new(PKEXEC).args(["--disable-internal-agent", &helper(), what]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(other)?;
         *stop.to.lock().unwrap() = c.stdin.take();
         stop.asking.store(c.id(), Relaxed);

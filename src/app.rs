@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use qingqi::lang::tr;
 use qingqi::apps::{Focus, Started};
 use qingqi::icons::Icons;
 use qingqi::theme::{self, Theme};
@@ -135,7 +136,7 @@ impl App {
             Msg::News(n) if self.stage.is_some() => { let over = is_last(&n); self.stage_news(n); if over { self.joined(); } }
             Msg::Said(Said::Broken) if self.stage.is_some() => self.stage_broken(),
             // By its name it should have been one.
-            Msg::Said(Said::Other) if self.stage.is_some() && crate::image::bare(&self.file_name) != self.file_name => self.stage_bad("文件已损坏"),
+            Msg::Said(Said::Other) if self.stage.is_some() && crate::image::bare(&self.file_name) != self.file_name => self.stage_bad(tr("The file is damaged", "文件已损坏")),
             Msg::Said(Said::Name(n)) => self.called = Some(n),
             Msg::Said(Said::Icon(b)) => self.set_face(&b),
             Msg::Said(Said::Whole(more)) => {
@@ -144,16 +145,16 @@ impl App {
             }
             Msg::Said(Said::Broken) => {
                 // One that only its icon can't be read from is still good enough to search for.
-                if self.facts.as_ref().is_none_or(|f| f.kind == formats::Kind::Arch) { self.stop(); self.page = Page::Bad("安装包已损坏".into()); }
+                if self.facts.as_ref().is_none_or(|f| f.kind == formats::Kind::Arch) { self.stop(); self.page = Page::Bad(tr("The package is damaged", "安装包已损坏").into()); }
             }
-            Msg::Said(Said::Other) if [".deb", ".rpm"].iter().any(|e| self.file_name.to_ascii_lowercase().ends_with(e)) => { self.stage = None; self.page = Page::Bad("安装包已损坏".into()); }
+            Msg::Said(Said::Other) if [".deb", ".rpm"].iter().any(|e| self.file_name.to_ascii_lowercase().ends_with(e)) => { self.stage = None; self.page = Page::Bad(tr("The package is damaged", "安装包已损坏").into()); }
             Msg::Said(Said::Other) => { self.stage = None; let (p, t) = (self.path.clone(), self.token.take()); self.spawn(move || Msg::Passed(pass_on(&p, t))); }
             Msg::Passed(true) => w.close(),
             Msg::Away(r) => { self.going = false; match r { Err(e) if self.stage.is_some() => self.stage_stays(e), _ => w.close() } }
-            Msg::Passed(false) => self.page = Page::Bad("不是安装包".into()),
-            Msg::Sum(s) => { if s.is_none() { self.page = Page::Bad("无法读取文件".into()); } self.sum = Some(s); }
-            Msg::Plan(p) => { if p == Err(Trouble::Broken) { self.page = Page::Bad("安装包已损坏".into()); } self.plan = Some(p); }
-            Msg::Sign(s) => { if s == Sign::Wrong { self.page = Page::Bad("安装包与签名不符，可能已损坏".into()); } self.sign = Some(s); }
+            Msg::Passed(false) => self.page = Page::Bad(tr("Not a package", "不是安装包").into()),
+            Msg::Sum(s) => { if s.is_none() { self.page = Page::Bad(tr("Couldn't read the file", "无法读取文件").into()); } self.sum = Some(s); }
+            Msg::Plan(p) => { if p == Err(Trouble::Broken) { self.page = Page::Bad(tr("The package is damaged", "安装包已损坏").into()); } self.plan = Some(p); }
+            Msg::Sign(s) => { if s == Sign::Wrong { self.page = Page::Bad(tr("Wrong signature, the package may be damaged", "安装包与签名不符，可能已损坏").into()); } self.sign = Some(s); }
             Msg::Case(c, a) => {
                 if let Some((p, e)) = c.local.as_ref().and_then(|l| entry(&l.name, &l.version, &self.title())) { (self.old, self.mark) = (Some(p), Some(e.icon).filter(|i| !i.is_empty())); }
                 self.case = Some(Arc::new(c));
@@ -184,7 +185,7 @@ impl App {
         let (Some(f), Some(l)) = (&self.facts, &self.locals) else { return };
         if !matches!(self.page, Page::Reading) { return; }
         if f.kind != formats::Kind::Arch { let (f, l) = (f.clone(), l.clone()); return self.spawn(move || { let (c, a) = find::begin(&f, &l); Msg::Case(c, a) }); }
-        if !pacman::runs_here(&f.arch) { self.page = Page::Bad("不适用于这台电脑".into()); return; }
+        if !pacman::runs_here(&f.arch) { self.page = Page::Bad(tr("Doesn't work on this computer", "不适用于这台电脑").into()); return; }
         self.page = Page::Ask;
         let Some((file, _)) = &self.file else { return };
         let (Ok(a), Ok(b), Ok(c)) = (file.try_clone(), file.try_clone(), file.try_clone()) else { return };
@@ -239,9 +240,9 @@ impl App {
     pub fn ready(&self) -> bool { !self.asking && match &self.page { Page::Ask if self.is_flat() => self.flat.is_some(), Page::Ask => self.whole && self.sign.is_some() && matches!(self.sum, Some(Some(_))) && matches!(self.plan, Some(Ok(_))) && self.but().is_none(), Page::Match(o) => o.but.is_none(), Page::Done { open, .. } => open.is_some(), _ => false } }
     pub fn verb(&self) -> &'static str {
         match (self.have(), &self.facts, &self.page) {
-            (_, _, Page::Match(o)) if o.again => "重新安装",
-            (Some(old), Some(f), Page::Ask) => match versions::compare(&f.version, old) { std::cmp::Ordering::Greater => "更新", std::cmp::Ordering::Equal => "重新安装", _ => "降级" },
-            _ => "安装",
+            (_, _, Page::Match(o)) if o.again => tr("Reinstall", "重新安装"),
+            (Some(old), Some(f), Page::Ask) => match versions::compare(&f.version, old) { std::cmp::Ordering::Greater => tr("Update", "更新"), std::cmp::Ordering::Equal => tr("Reinstall", "重新安装"), _ => tr("Downgrade", "降级") },
+            _ => tr("Install", "安装"),
         }
     }
     /// What people call it.
@@ -549,14 +550,14 @@ pub fn begin(path: &std::path::Path, to: &mpsc::Sender<Msg>, wake: impl Fn() + S
     // Something else than a file may never answer.
     let f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path) {
         Ok(f) => f,
-        Err(e) => return bad(match e.kind() { std::io::ErrorKind::NotFound => "文件不存在", std::io::ErrorKind::PermissionDenied => "没有读取权限", _ => "无法读取文件" }),
+        Err(e) => return bad(match e.kind() { std::io::ErrorKind::NotFound => tr("File not found", "文件不存在"), std::io::ErrorKind::PermissionDenied => tr("No permission to read the file", "没有读取权限"), _ => tr("Couldn't read the file", "无法读取文件") }),
     };
-    if !f.metadata().is_ok_and(|m| m.is_file()) { return bad("不是安装包"); }
+    if !f.metadata().is_ok_and(|m| m.is_file()) { return bad(tr("Not a package", "不是安装包")); }
     let stamp = install::stamp(&f)?;
     let single = stage::is_for(&path.file_name().unwrap_or_default().to_string_lossy(), Some(&f));
     match flat::read(&f) {
         Some(Some(r)) => { ask_flathub(r, to.clone(), wake); return Some((f, stamp)); }
-        Some(None) => return bad("不支持此安装包"),
+        Some(None) => return bad(tr("This package isn't supported", "不支持此安装包")),
         None => {}
     }
     let (g, t, w, name) = (f.try_clone().ok()?, to.clone(), wake.clone(), path.file_name().unwrap_or_default().to_string_lossy().into_owned());
@@ -568,7 +569,7 @@ pub fn begin(path: &std::path::Path, to: &mpsc::Sender<Msg>, wake: impl Fn() + S
 }
 
 /// The same for a link: what it leads to, if that's anything.
-pub fn follow(r: Option<flat::Ref>, to: &mpsc::Sender<Msg>, wake: impl Fn() + Send + Clone + 'static) { match r { Some(r) => ask_flathub(r, to.clone(), wake), None => { to.send(Msg::Bad("不支持此安装包")).ok(); } } }
+pub fn follow(r: Option<flat::Ref>, to: &mpsc::Sender<Msg>, wake: impl Fn() + Send + Clone + 'static) { match r { Some(r) => ask_flathub(r, to.clone(), wake), None => { to.send(Msg::Bad(tr("This package isn't supported", "不支持此安装包"))).ok(); } } }
 
 /// What's known of a .flatpakref's program right away, and the rest as it comes.
 fn ask_flathub(r: flat::Ref, to: mpsc::Sender<Msg>, wake: impl Fn() + Send + Clone + 'static) {

@@ -1,5 +1,6 @@
 //! What there's to see of the jobs: how far one is, what's asked before it, why it failed, and the list of all of them.
 
+use qingqi::{count, lang::tr, trf};
 use qingqi::el::{Cut, col, el, picture, row, text};
 use qingqi::paint::Painter;
 use qingqi::widgets;
@@ -8,12 +9,11 @@ use super::pics::Icon;
 use super::review::{Kind, Level, Verdict};
 use super::signs::Sign;
 use super::state::{self, Act, Manager, Strip};
-use super::tasks::{At, Decide, Found, Runs, Said, Task};
+use super::tasks::{At, Decide, Found, Runs, Said, Task, What};
 use super::tone::Tone;
 use super::view::{ASK, El, HEAD, Kindly, LINE, Rect, SAFE, alarm, danger, ends, face, facts, files, flat, flat_off, lit, said, scroll_bar, side_buttons, sign, small, t, title, turning};
 use crate::aur::Odd;
 use crate::spare::Spare;
-use crate::view::join;
 
 /// How wide the line around the icon is, and how much smaller that is meanwhile.
 const RING: f32 = 3.5;
@@ -60,7 +60,7 @@ fn whose(s: &Manager, t: &Task) -> (Option<u32>, String) {
 
 /// What the details show instead of the program, if there's something.
 pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<El> {
-    let e = col().key("side").label("介绍").padding(16.0).gap(GAP).radius(14.0).fill(l.card).scroll(s.ui.side.at).on_press(Act::Nothing);
+    let e = col().key("side").label(tr("Details", "介绍")).padding(16.0).gap(GAP).radius(14.0).fill(l.card).scroll(s.ui.side.at).on_press(Act::Nothing);
     // The buttons are at the bottom, or below everything if there's more than fits.
     let mut foot = |e: El, log: &[String], act: Vec<El>| {
         let room = r[3] - e.high(p, k, r[2]) - GAP;
@@ -76,13 +76,13 @@ pub fn page(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> Option<E
             At::Ask(go) => {
                 let i = s.stock.find(t.name.0, &t.name.1);
                 let old = go.iter().map(|g| format!("{} {}", g.name, g.version)).collect::<Vec<_>>().join("\n");
-                let e = e.child(head(i.map_or_else(|| cube(s, l, 56.0, 1.1), |i| face(s, l, i, 56.0, 1.1)), l, format!("{} {}？", t.what.verb(), t.title), String::new())).child(facts(l, vec![("替换", said(old, l.ink))]));
+                let e = e.child(head(i.map_or_else(|| cube(s, l, 56.0, 1.1), |i| face(s, l, i, 56.0, 1.1)), l, t.what.asked(&t.title), String::new())).child(facts(l, vec![(tr("Replaces", "替换"), said(old, l.ink))]));
                 foot(e, &[], act)
             }
-            At::Review(_) => foot(e.child(name(s, l, t)).child(row().gap(8.0).center_y().child(turning(s, l)).child(self::t("正在审查", l.mute).line(LINE))), &[], act),
+            At::Review(_) => foot(e.child(name(s, l, t)).child(row().gap(8.0).center_y().child(turning(s, l)).child(self::t(tr("Reviewing", "正在审查"), l.mute).line(LINE))), &[], act),
             At::Decide(d) => foot(decide(s, l, e, t, d), &[], act),
-            At::Failed(w) => foot(middle(s, l, e, t, format!("{} {}", whose(s, t).1, t.what.failed()), crate::view::why(w)), &t.lines, act),
-            _ => foot(middle(s, l, e, t, if t.has_begun() { format!("{} {}", t.what.doing(), whose(s, t).1) } else { whose(s, t).1 }, t.phase(false)), &t.lines, act),
+            At::Failed(w) => foot(middle(s, l, e, t, t.what.failed_with(&whose(s, t).1), crate::view::why(w)), &t.lines, act),
+            _ => foot(middle(s, l, e, t, if t.has_begun() { t.what.doing_with(&whose(s, t).1) } else { whose(s, t).1 }, t.phase(false)), &t.lines, act),
         });
     }
     None
@@ -92,25 +92,25 @@ fn decide(s: &Manager, l: &Tone, e: El, k: &Task, d: &Decide) -> El {
     let e = e.child(name(s, l, k));
     let mut v = vec![];
     let words = match d.said.first() { Some((_, true, Said::Unsafe(n, why))) => Some(danger(l, *n, why)), Some((_, true, Said::Judged(j))) if !j.says.is_empty() => Some(t(&*j.says, l.ink).line(LINE).cut(Cut::Wrap(8)).w_full()), _ => None };
-    let level = |v: Level| match v { Level::Low => ("低风险", l.green), Level::Medium => ("中风险", l.amber), Level::High => ("高风险", l.red) };
+    let level = |v: Level| match v { Level::Low => (tr("Low risk", "低风险"), l.green), Level::Medium => (tr("Medium risk", "中风险"), l.amber), Level::High => (tr("High risk", "高风险"), l.red) };
     for (name, own, x) in &d.said {
         match (own, x) {
             (true, Said::Unsafe(..)) => {}
-            (true, Said::Nobody) => v.push((SAFE, said("未审查", l.amber))),
-            (true, Said::Failed(why)) => v.push(("AI 审查", said(format!("审查失败\n{why}"), l.amber))),
-            (true, Said::Judged(j)) => { let (n, c) = level(j.level); v.push(("AI 审查", said(n, c))); v.extend(found(l, j)); }
-            (false, Said::Nobody) => v.push(("依赖", said(format!("{name}\n未审查"), l.amber))),
-            (false, Said::Failed(why)) => v.push(("依赖", said(format!("{name}\n审查失败\n{why}"), l.amber))),
-            (false, Said::Unsafe(n, why)) => v.push(("依赖", said(format!("{name}\n不安全，危险等级 {n}\n{why}"), l.red))),
+            (true, Said::Nobody) => v.push((SAFE.get(), said(tr("Not reviewed", "未审查"), l.amber))),
+            (true, Said::Failed(why)) => v.push((tr("AI review", "AI 审查"), said(trf!("Review failed\n{why}", "审查失败\n{why}"), l.amber))),
+            (true, Said::Judged(j)) => { let (n, c) = level(j.level); v.push((tr("AI review", "AI 审查"), said(n, c))); v.extend(found(l, j)); }
+            (false, Said::Nobody) => v.push((tr("Dependency", "依赖"), said(trf!("{name}\nNot reviewed", "{name}\n未审查"), l.amber))),
+            (false, Said::Failed(why)) => v.push((tr("Dependency", "依赖"), said(trf!("{name}\nReview failed\n{why}", "{name}\n审查失败\n{why}"), l.amber))),
+            (false, Said::Unsafe(n, why)) => v.push((tr("Dependency", "依赖"), said(trf!("{name}\nUnsafe, danger level {n}\n{why}", "{name}\n不安全，危险等级 {n}\n{why}"), l.red))),
             // Only what an attack would have is worth a line there.
-            (false, Said::Judged(j)) => { let (n, c) = level(j.level); v.push(("依赖", said(std::iter::once(format!("{name}\n{n}")).chain(j.found.iter().filter(|f| f.0 <= Kind::Odd).map(|f| f.1.clone())).collect::<Vec<_>>().join("\n"), c))); }
+            (false, Said::Judged(j)) => { let (n, c) = level(j.level); v.push((tr("Dependency", "依赖"), said(std::iter::once(format!("{name}\n{n}")).chain(j.found.iter().filter(|f| f.0 <= Kind::Odd).map(|f| f.1.clone())).collect::<Vec<_>>().join("\n"), c))); }
         }
     }
-    for (n, w) in [("额外替换", pick(&d.odd, |o| if let Odd::Replaces(n) = o { Some(n) } else { None })), ("额外提供", pick(&d.odd, |o| if let Odd::Provides(n) = o { Some(n) } else { None })), ("额外脚本", pick(&d.odd, |o| if let Odd::Script(n, _) = o { Some(n) } else { None }))] { if !w.is_empty() { v.push((n, said(w, l.amber))); } }
-    if !d.go.is_empty() { v.push(("替换", said(d.go.iter().map(|g| format!("{} {}", g.name, g.version)).collect::<Vec<_>>().join("\n"), l.ink))); }
+    for (n, w) in [(tr("Also replaces", "额外替换"), pick(&d.odd, |o| if let Odd::Replaces(n) = o { Some(n) } else { None })), (tr("Also provides", "额外提供"), pick(&d.odd, |o| if let Odd::Provides(n) = o { Some(n) } else { None })), (tr("Extra scripts", "额外脚本"), pick(&d.odd, |o| if let Odd::Script(n, _) = o { Some(n) } else { None }))] { if !w.is_empty() { v.push((n, said(w, l.amber))); } }
+    if !d.go.is_empty() { v.push((tr("Replaces", "替换"), said(d.go.iter().map(|g| format!("{} {}", g.name, g.version)).collect::<Vec<_>>().join("\n"), l.ink))); }
     v.push(files(l));
-    let bad = match d.said.first() { Some((_, true, Said::Judged(j))) => [(Kind::Bad, "危险内容", l.red), (Kind::Odd, "可疑内容", l.amber)].into_iter().filter_map(|(k, n, c)| Some(alarm(l, n, &all(j, k)?, c))).collect(), _ => vec![] };
-    let bad = bad.into_iter().chain((!d.odd.is_empty()).then(|| t(crate::view::ODD, l.amber).bold().line(LINE).cut(Cut::Wrap(4)).w_full()));
+    let bad = match d.said.first() { Some((_, true, Said::Judged(j))) => [(Kind::Bad, tr("Dangerous content", "危险内容"), l.red), (Kind::Odd, tr("Suspicious content", "可疑内容"), l.amber)].into_iter().filter_map(|(k, n, c)| Some(alarm(l, n, &all(j, k)?, c))).collect(), _ => vec![] };
+    let bad = bad.into_iter().chain((!d.odd.is_empty()).then(|| t(crate::view::ODD.get(), l.amber).bold().line(LINE).cut(Cut::Wrap(4)).w_full()));
     e.children(words).children(bad).child(facts(l, v))
 }
 fn pick(v: &[Odd], f: fn(&Odd) -> Option<&String>) -> String { v.iter().filter_map(f).map(String::as_str).collect::<Vec<_>>().join("\n") }
@@ -120,7 +120,7 @@ fn all(v: &Verdict, k: Kind) -> Option<String> { let v: Vec<&str> = v.found.iter
 fn name(s: &Manager, l: &Tone, k: &Task) -> El { s.stock.find(k.name.0, &k.name.1).map_or_else(|| head(cube(s, l, 56.0, 1.1), l, k.title.clone(), String::new()), |i| title(s, l, i)) }
 /// What the AI has found that's no danger, but good to know.
 fn found(l: &Tone, v: &Verdict) -> Vec<(&'static str, El)> {
-    [(Kind::Built, "源代码", Some("预编译程序，无法审查")), (Kind::Loose, "下载的文件", Some("未校验")), (Kind::Fetches, "构建时下载", Some("未锁定版本")), (Kind::Changes, "系统改动", None), (Kind::Partly, "未完整审查", None)]
+    [(Kind::Built, tr("Source code", "源代码"), Some(tr("Prebuilt, can't be reviewed", "预编译程序，无法审查"))), (Kind::Loose, tr("Downloads", "下载的文件"), Some(tr("Not verified", "未校验"))), (Kind::Fetches, tr("Build downloads", "构建时下载"), Some(tr("Version not pinned", "未锁定版本"))), (Kind::Changes, tr("System changes", "系统改动"), None), (Kind::Partly, tr("Not fully reviewed", "未完整审查"), None)]
         .into_iter().filter_map(|(k, name, say)| { let all = all(v, k)?; Some((name, said(say.map_or(all, str::to_owned), l.amber))) }).collect()
 }
 /// Names of packages beside each other. Lines end between them.
@@ -145,7 +145,7 @@ fn lines(l: &Tone, v: &[String], high: f32) -> El {
 pub fn switch(s: &Manager, l: &Tone) -> Option<El> {
     if s.tasks.is_empty() && s.over.is_empty() { return None; }
     let n = s.at_work();
-    let say = if n > 0 { format!("{n} 个任务正在进行") } else if s.tasks.is_empty() { "任务已完成".into() } else { "任务失败".into() };
+    let say = if n > 0 { count!(n, "{n} task is running", "{n} tasks are running", "{n} 个任务正在进行") } else if s.tasks.is_empty() { tr("Tasks finished", "任务已完成").into() } else { tr("A task failed", "任务失败").into() };
     let c = l.accent;
     let e = row().key("jobs").label(&*say).hint(&*say).h(34.0).px(8.0).gap(6.0).radius(10.0).center().fill(if s.panel { l.pick } else { [0; 4] }).on_press(Act::Tasks).child(sign(s, Sign::Get, 18.0, c)).children((n > 0).then(|| t(n.to_string(), c).bold()));
     Some(if s.panel { e } else { e.hover(l.hover) })
@@ -165,15 +165,15 @@ pub fn panel(s: &Manager, l: &Tone, (w, h): (f32, f32)) -> El {
         let hot = s.ui.is_hot(&key) || stop.is_some_and(|(i, _)| s.ui.is_hot(&format!("stop-{i}")));
         row().key(key).label(label).h(ONE).w_full().pl(12.0).pr(6.0).gap(14.0).center_y().radius(10.0).fill(if hot { l.hover } else { [0; 4] }).on_press(act).child(icon)
             .child(col().grow(1.0).child(t(one, l.ink).line(LINE).cut(Cut::End).w_full()).children((!two.is_empty()).then(|| small(two, if red { l.red } else { l.mute }).line(18.0).cut(Cut::End).w_full())))
-            .children(stop.map(|(i, can)| { let key = format!("stop-{i}"); if can { flat(s, l, &key, "取消", Sign::Close, None, false, Act::Stop(i)) } else { flat_off(s, l, &key, "取消", Sign::Close) } }))
+            .children(stop.map(|(i, can)| { let key = format!("stop-{i}"); if can { flat(s, l, &key, tr("Cancel", "取消"), Sign::Close, None, false, Act::Stop(i)) } else { flat_off(s, l, &key, tr("Cancel", "取消"), Sign::Close) } }))
     };
     let on = s.tasks.iter().map(|t| {
-        let (one, two) = if let At::Failed(w) = &t.at { (format!("{} {}", t.title, t.what.failed()), crate::view::why(w)) } else { (if t.has_begun() { format!("{} {}", t.what.doing(), t.title) } else { t.title.clone() }, t.phase(false)) };
+        let (one, two) = if let At::Failed(w) = &t.at { (t.what.failed_with(&t.title), crate::view::why(w)) } else { (if t.has_begun() { t.what.doing_with(&t.title) } else { t.title.clone() }, t.phase(false)) };
         line(format!("task-{}", t.id), icon(s, l, t, SMALL_ICON), one, two, !t.is_on(), Act::Task(t.id), t.is_on().then(|| (t.id, t.can_stop())))
     });
     let old = s.over.iter().enumerate().map(|(n, o)| line(format!("over-{n}"), s.stock.find(o.name.0, &o.name.1).map_or_else(|| cube(s, l, SMALL_ICON, 1.1), |i| face(s, l, i, SMALL_ICON, 1.1)), o.title.clone(), o.say.clone(), false, Act::Over(n), None));
     let at = s.ui.tasks.at;
-    col().key("tasks").floats().label("任务").pin(None, Some(PANEL.1), Some(PANEL.2), None).size(wide, high + PAD * 2.0).padding(PAD).radius(16.0).fill(l.top).border(l.edge).shadow(28.0).on_press(Act::Nothing)
+    col().key("tasks").floats().label(tr("Tasks", "任务")).pin(None, Some(PANEL.1), Some(PANEL.2), None).size(wide, high + PAD * 2.0).padding(PAD).radius(16.0).fill(l.top).border(l.edge).shadow(28.0).on_press(Act::Nothing)
         .child(col().w_full().h(high).scroll(at).children(on).children(old))
         .child(scroll_bar(l, Strip::Tasks, [0.0, PAD, wide, high], s))
 }
@@ -189,35 +189,35 @@ fn box_row(s: &Manager, l: &Tone, key: &str, on: bool, name: String, size: Optio
     row().key(key).label(&*name).w_full().py(7.5).gap(14.0).center_y().on_press(act).child(mark).child(t(name, l.ink).line(LINE).cut(Cut::Wrap(6)).grow(1.0)).children(size.map(|n| small(qingqi::human_size(n), l.mute)))
 }
 /// What nobody needs any more then.
-fn spare(s: &Manager, l: &Tone, v: &Spare, on: bool) -> [El; 2] { [t("同时卸载不再使用的运行环境", l.ink).line(LINE), sheet(l).child(lit(s, l, "spare", (7.0, 0.0), 7.0, box_row(s, l, "spare", on, v.title.clone(), v.size, Act::Spare)))] }
+fn spare(s: &Manager, l: &Tone, v: &Spare, on: bool) -> [El; 2] { [t(tr("Also uninstall the runtime that's no longer used", "同时卸载不再使用的运行环境"), l.ink).line(LINE), sheet(l).child(lit(s, l, "spare", (7.0, 0.0), 7.0, box_row(s, l, "spare", on, v.title.clone(), v.size, Act::Spare)))] }
 /// One is to go: what goes along, and what it leaves behind.
 pub fn leave(s: &Manager, p: &mut Painter, k: f32, l: &Tone, (w, h): (f32, f32), c: El) -> El {
     let Some((v, i)) = s.leaving.as_ref().and_then(|v| Some((v, s.stock.find(v.name.0, &v.name.1)?))) else { return c };
     let along = v.found.as_ref().map_or(vec![], |f| f.along(&v.name.1));
     let all = std::iter::once(i).chain(along.iter().filter_map(|n| s.stock.find(false, n))).map(|i| u64::from(s.stock.size(i))).sum::<u64>();
     let cant = v.found.as_ref().is_some_and(|f| f.plan.is_err());
-    let head = head(face(s, l, i, 56.0, 1.1), l, if cant { format!("无法卸载 {}", s.stock.title(i)) } else { format!("卸载 {}？", s.stock.title(i)) }, if all > 0 && !cant { join("释放", &state::size(all.min(u64::from(u32::MAX)) as u32)) } else { String::new() });
+    let head = head(face(s, l, i, 56.0, 1.1), l, if cant { trf!("Can't uninstall {}", "无法卸载 {}", s.stock.title(i)) } else { What::Remove.asked(s.stock.title(i)) }, if all > 0 && !cant { trf!("Frees {}", "释放 {}", state::size(all.min(u64::from(u32::MAX)) as u32)) } else { String::new() });
     let mut e = col().key("leave").w_full().gap(14.0).scroll(s.ui.leave.at);
     match &v.found {
-        None => { e = e.child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在查找残留文件", l.mute).line(LINE))); }
+        None => { e = e.child(row().gap(8.0).center_y().child(turning(s, l)).child(t(tr("Looking for leftover files", "正在查找残留文件"), l.mute).line(LINE))); }
         Some(Found { plan: Err(w), .. }) => { e = e.child(t(crate::view::why(w), l.ink).line(LINE).cut(Cut::Wrap(12)).w_full()); }
         Some(Found { left, spare: runs, .. }) => {
             if !along.is_empty() {
                 // Often it's a lot, and what's asked below is to be seen as well.
                 let (rest, hot) = (folded(along.len()), s.ui.is_hot("all"));
                 let some = if v.all || rest == 0 { &along[..] } else { &along[..FEW] };
-                let more = (rest > 0).then(|| row().w_full().child(el().grow(1.0)).child(lit(s, l, "all", (0.0, 0.0), 7.0, row().key("all").h(26.0).px(8.0).radius(7.0).center_y().fill(if hot { l.hover } else { [0; 4] }).on_press(Act::Whole).child(small(if v.all { "收起".into() } else { format!("还有 {rest} 个") }, if hot { l.ink } else { l.mute }))).pin(None, Some(0.0), Some(-8.0), None)).h(LINE));
-                e = e.child(facts(l, vec![("一同卸载", col().grow(1.0).child(names(some, 99, l)).children(more))]));
+                let more = (rest > 0).then(|| row().w_full().child(el().grow(1.0)).child(lit(s, l, "all", (0.0, 0.0), 7.0, row().key("all").h(26.0).px(8.0).radius(7.0).center_y().fill(if hot { l.hover } else { [0; 4] }).on_press(Act::Whole).child(small(if v.all { tr("Show less", "收起").into() } else { trf!("{rest} more", "还有 {rest} 个") }, if hot { l.ink } else { l.mute }))).pin(None, Some(0.0), Some(-8.0), None)).h(LINE));
+                e = e.child(facts(l, vec![(tr("Also uninstalled", "一同卸载"), col().grow(1.0).child(names(some, 99, l)).children(more))]));
             }
             if !left.is_empty() {
                 let home = qingqi::home();
-                e = e.child(t("同时将残留文件移入回收站", l.ink).line(LINE)).child(sheet(l).children(left.iter().enumerate().map(|(n, (f, on))| {
+                e = e.child(t(tr("Also move leftover files to Trash", "同时将残留文件移入回收站"), l.ink).line(LINE)).child(sheet(l).children(left.iter().enumerate().map(|(n, (f, on))| {
                     let one = box_row(s, l, &format!("left-{n}"), *on, super::left::shown(&home, &f.path), Some(f.size), Act::Tick(n));
                     let one = if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) };
                     lit(s, l, &format!("left-{n}"), (7.0, 0.0), 7.0, one)
                 })));
             }
-            match runs { Runs::Free(v, on) => e = e.children(spare(s, l, v, *on)), Runs::Look => e = e.child(row().gap(8.0).center_y().child(turning(s, l)).child(t("正在查找不再使用的运行环境", l.mute).line(LINE))), Runs::None => {} }
+            match runs { Runs::Free(v, on) => e = e.children(spare(s, l, v, *on)), Runs::Look => e = e.child(row().gap(8.0).center_y().child(turning(s, l)).child(t(tr("Looking for unused runtimes", "正在查找不再使用的运行环境"), l.mute).line(LINE))), Runs::None => {} }
         }
     }
     let act = ends(s, l, asked(s));
@@ -233,7 +233,7 @@ pub fn asked(s: &Manager) -> Vec<(&'static str, &'static str, Kindly, Act)> { s.
 /// Several are to go, and take others along.
 pub fn many(s: &Manager, l: &Tone, h: f32, c: El) -> El {
     let Some(m) = s.many.first() else { return c };
-    c.child(text(format!("卸载 {} 个软件？", m.count()), HEAD, l.ink).bold().line(21.6)).children((!m.along.is_empty()).then(|| facts(l, vec![("一同卸载", names(&m.along, (((h - REST) / LINE) as usize).max(3), l).grow(1.0))]))).children(m.spare.iter().flat_map(|(v, on)| spare(s, l, v, *on))).child(ends(s, l, asked(s)))
+    c.child(text(count!(m.count(), "Uninstall {} package?", "Uninstall {} packages?", "卸载 {} 个软件？", m.count()), HEAD, l.ink).bold().line(21.6)).children((!m.along.is_empty()).then(|| facts(l, vec![(tr("Also uninstalled", "一同卸载"), names(&m.along, (((h - REST) / LINE) as usize).max(3), l).grow(1.0))]))).children(m.spare.iter().flat_map(|(v, on)| spare(s, l, v, *on))).child(ends(s, l, asked(s)))
 }
 
 #[cfg(test)]

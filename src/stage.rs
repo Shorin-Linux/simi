@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use qingqi::{lang::tr, trf};
 use qingqi::apps::{Focus, Started};
 use qingqi::el::{Cut, col, el};
 use qingqi::paint::{Painter, Pixels, Quad};
@@ -21,7 +22,7 @@ use crate::image::{Fuse, Image};
 use crate::install::{Doing, Job, News, Why};
 use crate::pacman::Trouble;
 use crate::look::Look;
-use crate::view::{self, El, Face, LARGE, Pen, Plain, SIZE, SMALL, at_work, join, why, words};
+use crate::view::{self, El, Face, LARGE, Pen, Plain, SIZE, SMALL, ahead, at_work, behind, failed, installed, installing, why, words};
 use crate::{entry, formats, starts, turn};
 
 /// What's installed of the same program.
@@ -87,15 +88,15 @@ pub fn allow(f: &File) { if let Ok(m) = f.metadata() && m.permissions().mode() &
 /// Starts it as its menu entry says. Why it can't be started, if it can't.
 pub fn run(file: &Path, i: &Image, name: &str, focus: &Focus) -> Result<Started, String> {
     let start = entry::start(&entry::get(&i.entry, "Exec").unwrap_or_default());
-    if !qingqi::is_executable(file) { return Err(if file.exists() { "此位置的文件不能运行" } else { "文件不存在" }.into()); }
-    let mut p = if is_in_terminal(i) { qingqi::apps::in_terminal(&start.words(file, name)).ok_or("没有找到终端程序")? } else { start.command(file, name) };
-    focus.spawn(p.current_dir(qingqi::home()), "").map_err(|_| "系统无法启动此文件".into())
+    if !qingqi::is_executable(file) { return Err(if file.exists() { tr("Files in this location can't be run", "此位置的文件不能运行") } else { tr("File not found", "文件不存在") }.into()); }
+    let mut p = if is_in_terminal(i) { qingqi::apps::in_terminal(&start.words(file, name)).ok_or(tr("No terminal found", "没有找到终端程序"))? } else { start.command(file, name) };
+    focus.spawn(p.current_dir(qingqi::home()), "").map_err(|_| tr("The system couldn't start this file", "系统无法启动此文件").into())
 }
 fn is_in_terminal(i: &Image) -> bool { entry::get(&i.entry, "Terminal").as_deref() == Some("true") }
 /// Why it couldn't be put into its place, or taken away.
 pub fn reason(n: No) -> String {
     let folder = || home::place().file_name().unwrap_or_default().to_string_lossy().into_owned();
-    match n { No::Space => words(&Trouble::Space), No::Changed => "文件已有变化，请重新打开".into(), No::Place => format!("“{}”不是文件夹", folder()), No::Still => format!("“{}”中的文件不能运行", folder()), No::Trash => "无法移到回收站".into(), No::Running => "请先退出正在运行的程序".into(), No::Write | No::Stopped => words(&Trouble::Write) }
+    match n { No::Space => words(&Trouble::Space), No::Changed => tr("The file has changed, open it again", "文件已有变化，请重新打开").into(), No::Place => trf!("“{}” isn't a folder", "“{}”不是文件夹", folder()), No::Still => trf!("Files in “{}” can't be run", "“{}”中的文件不能运行", folder()), No::Trash => tr("Couldn't move it to Trash", "无法移到回收站").into(), No::Running => tr("Please quit the running program first", "请先退出正在运行的程序").into(), No::Write | No::Stopped => words(&Trouble::Write) }
 }
 
 /// Whether two files are the same, by their sizes and both ends. What a folder in a file has inside is listed at its end.
@@ -146,10 +147,10 @@ impl App {
     fn fail(&mut self, title: String, why: String, again: bool) { self.lines.clear(); self.show(Scene::Failed(title, why, again)); }
     pub fn stage_bad(&mut self, why: &'static str) { self.whole = true; self.show(Scene::Bad(why)); }
     /// Its helper gave up. If that was only over the icon, it does without one.
-    pub fn stage_broken(&mut self) { if self.on().name.is_empty() { self.stage_bad("文件已损坏"); } else { self.whole = true; } }
+    pub fn stage_broken(&mut self) { if self.on().name.is_empty() { self.stage_bad(tr("The file is damaged", "文件已损坏")); } else { self.whole = true; } }
     /// What it is. Whether it's installed is still to be found out.
     pub fn stage_image(&mut self, i: Image) {
-        if i.foreign { return self.stage_bad("不适用于这台电脑"); }
+        if i.foreign { return self.stage_bad(tr("Doesn't work on this computer", "不适用于这台电脑")); }
         let path = self.path.clone();
         let s = self.on();
         s.name = formats::entry(&i.entry, &formats::lang()).map_or_else(|| home::name(&i, &path), |e| e.name);
@@ -226,7 +227,7 @@ impl App {
         self.leave_for(move |f| run(&file, &image, &name, f));
     }
     /// It couldn't be started.
-    pub fn stage_stays(&mut self, why: String) { let name = self.on().name.clone(); self.fail(join("无法运行", &name), why, true); }
+    pub fn stage_stays(&mut self, why: String) { let name = self.on().name.clone(); let n = behind(&name); self.fail(trf!("Couldn't run {name}", "无法运行{n}"), why, true); }
     /// Does something of our own on a thread, which the window's end waits for.
     fn start(&mut self, stop: Arc<AtomicBool>, f: impl FnOnce(&dyn Fn(f32)) -> Msg + Send + 'static) {
         if self.on().job.is_some() { return; }
@@ -257,7 +258,8 @@ impl App {
             Err(No::Stopped) => self.show(Scene::Ask),
             Err(n) => {
                 let again = n != No::Changed;
-                self.fail(join(&name, if aim == Aim::Remove { "卸载失败" } else { "安装失败" }), reason(n), again);
+                let title = if aim == Aim::Remove { let n = ahead(&name); trf!("Couldn't uninstall {name}", "{n}卸载失败") } else { failed(&name) };
+                self.fail(title, reason(n), again);
             }
         }
     }
@@ -266,7 +268,7 @@ impl App {
         // Asked for twice, it's answered twice.
         if !self.asking || self.has_job() || !matches!(self.on().scene, Scene::Fuse | Scene::Left) { return; }
         let n = self.on().tool;
-        let bad = |s: &mut Self, why: String| { s.asking = false; s.fail(join(n, "安装失败"), why, true); };
+        let bad = |s: &mut Self, why: String| { s.asking = false; s.fail(failed(n), why, true); };
         match a {
             Answer::Offer(o) => if let Some(t) = &o.but { let t = words(t); bad(self, t); } else { let left = std::mem::take(&mut self.left); self.begin_job(Job::Offer(o), left, n.into()); },
             Answer::Offline => bad(self, words(&Trouble::Offline)),
@@ -283,7 +285,7 @@ impl App {
             }
             News::Done(..) => { self.asking = false; let a = self.on().aim; if let Scene::Getting(.., safe) = &mut self.on().scene { *safe = false; } self.aim(a); }
             News::Back => { self.asking = false; if std::mem::take(&mut self.on().away) { self.go_back(); } else { self.show(Scene::Fuse); } }
-            News::Failed(y) => { self.asking = false; self.hear(); self.show(if y == Why::Pacman(Trouble::Left) { Scene::Left } else { Scene::Failed(join(self.stage.as_ref().map_or("", |s| s.tool), "安装失败"), why(&y), true) }); }
+            News::Failed(y) => { self.asking = false; self.hear(); self.show(if y == Why::Pacman(Trouble::Left) { Scene::Left } else { Scene::Failed(failed(self.stage.as_ref().map_or("", |s| s.tool)), why(&y), true) }); }
         }
     }
 
@@ -314,16 +316,16 @@ impl App {
     pub fn stage_stops(&self) -> Vec<Act> { (self.stage.as_ref().is_some_and(|s| s.scene == Scene::Ask)).then_some(Act::Carry).into_iter().chain(self.stage_buttons().into_iter().filter(|b| b.3).map(|b| b.2)).collect() }
     pub fn stage_buttons(&self) -> Vec<(&'static str, bool, Act, bool)> {
         let Some(s) = &self.stage else { return vec![] };
-        let (leave, close, again) = (("取消", false, Act::Leave, true), ("关闭", false, Act::Leave, true), |t| (t, true, Act::Again, !self.asking));
+        let (leave, close, again) = ((tr("Cancel", "取消"), false, Act::Leave, true), (tr("Close", "关闭"), false, Act::Leave, true), |t| (t, true, Act::Again, !self.asking));
         match &s.scene {
             Scene::Reading | Scene::Busy | Scene::Getting(_, _, true) => vec![leave],
             Scene::Getting(..) => vec![],
-            Scene::Ask => vec![("直接运行", false, Act::Run, true)],
-            Scene::Here(new) => (!new).then_some(("卸载", false, Act::Remove, s.job.is_none())).into_iter().chain([close, ("打开", true, Act::Open, true)]).collect(),
+            Scene::Ask => vec![(tr("Run", "直接运行"), false, Act::Run, true)],
+            Scene::Here(new) => (!new).then_some((tr("Uninstall", "卸载"), false, Act::Remove, s.job.is_none())).into_iter().chain([close, (tr("Open", "打开"), true, Act::Open, true)]).collect(),
             Scene::Gone | Scene::Bad(_) | Scene::Failed(.., false) => vec![close],
-            Scene::Fuse => vec![leave, again("安装")], Scene::Left => vec![leave, again("继续")],
-            Scene::Failed(.., true) if !self.lines.is_empty() => vec![("查看日志", false, Act::Log, true), leave, again("重试")],
-            Scene::Quit | Scene::Failed(.., true) => vec![leave, again("重试")],
+            Scene::Fuse => vec![leave, again(tr("Install", "安装"))], Scene::Left => vec![leave, again(tr("Continue", "继续"))],
+            Scene::Failed(.., true) if !self.lines.is_empty() => vec![(tr("View log", "查看日志"), false, Act::Log, true), leave, again(tr("Retry", "重试"))],
+            Scene::Quit | Scene::Failed(.., true) => vec![leave, again(tr("Retry", "重试"))],
         }
     }
 
@@ -448,19 +450,19 @@ impl App {
         let page = match &s.scene {
             Scene::Ask => {
                 let v1 = &s.image.version;
-                let version = match &s.now { Now::Other(o) if !o.is_empty() && !v1.is_empty() && o != v1 => format!("{o} → {v1}"), Now::Other(..) => "替换已安装的版本".into(), _ => v1.clone() };
-                let v = v.child(p.on(col().child(p.big(s.name.clone()).text_center()).child(p.small(version).line(20.0 * k).cut(Cut::Middle).text_center()), 28.0, 202.0, 200.0)).child(p.on(col().child(p.big("应用").text_center()), 272.0, 202.0, 200.0));
+                let version = match &s.now { Now::Other(o) if !o.is_empty() && !v1.is_empty() && o != v1 => format!("{o} → {v1}"), Now::Other(..) => tr("Replaces the installed version", "替换已安装的版本").into(), _ => v1.clone() };
+                let v = v.child(p.on(col().child(p.big(s.name.clone()).text_center()).child(p.small(version).line(20.0 * k).cut(Cut::Middle).text_center()), 28.0, 202.0, 200.0)).child(p.on(col().child(p.big(tr("Applications", "应用")).text_center()), 272.0, 202.0, 200.0));
                 let v = if self.at == Some(Act::Carry) && s.grab.is_none() && s.drop.is_none() { v.child(p.on(el().h(ICON[3] * k).child(p.focus(24.0, 6.0)), ICON[0], ICON[1], ICON[2])) } else { v };
                 // For the keys, as the icon itself isn't in here.
                 return v.child(el().key(CARRY)).child(p.buttons(self.stage_buttons()));
             }
             Scene::Reading => Plain { face: Face::Large, title: self.file_name.clone(), note: String::new(), file: true },
-            Scene::Here(_) => of(Face::Large, join(&s.name, "已安装"), s.image.version.clone()), Scene::Gone => of(Face::Large, join(&s.name, "已卸载"), String::new()),
-            Scene::Fuse => of(Face::Large, format!("需要安装 {} 才能运行", s.tool), String::new()),
-            Scene::Left => of(Face::Sign, words(&Trouble::Left), "是否仍要安装？".into()),
-            Scene::Quit => of(Face::Large, join("请先退出", &s.name), String::new()),
-            Scene::Getting(d, ..) => of(Face::Ring, join("正在安装", s.tool), at_work(d.as_ref(), self.since.elapsed())),
-            Scene::Busy => of(Face::Low, join("正在安装", &s.name), String::new()),
+            Scene::Here(_) => of(Face::Large, installed(&s.name), s.image.version.clone()), Scene::Gone => of(Face::Large, { let (name, n) = (&s.name, ahead(&s.name)); trf!("{name} was uninstalled", "{n}已卸载") }, String::new()),
+            Scene::Fuse => of(Face::Large, trf!("This needs {} to run", "需要安装 {} 才能运行", s.tool), String::new()),
+            Scene::Left => of(Face::Sign, words(&Trouble::Left), tr("Install it anyway?", "是否仍要安装？").into()),
+            Scene::Quit => of(Face::Large, { let (name, n) = (&s.name, behind(&s.name)); trf!("Please quit {name} first", "请先退出{n}") }, String::new()),
+            Scene::Getting(d, ..) => of(Face::Ring, installing(s.tool), at_work(d.as_ref(), self.since.elapsed())),
+            Scene::Busy => of(Face::Low, installing(&s.name), String::new()),
             Scene::Bad(t) => Plain { face: Face::Sign, title: (*t).into(), note: self.file_name.clone(), file: true },
             Scene::Failed(t, n, _) => of(if self.lines.is_empty() { Face::Large } else { Face::Lines }, t.clone(), n.clone()),
         };

@@ -1,5 +1,6 @@
 //! All software in one place: what the lists have, what's installed, what there's a newer version of, and in which order it's shown.
 
+use qingqi::lang::tr;
 use std::collections::{HashMap, HashSet};
 
 use super::fresh::Ups;
@@ -273,7 +274,7 @@ impl Stock {
 
 /// A list of those that are installed and in no other.
 fn foreign(own: &[Own], which: &[usize]) -> Shelf {
-    let from = [Source { kind: Kind::Repo, name: "本地".into() }, Source { kind: Kind::Flat, name: "Flatpak".into() }];
+    let from = [Source { kind: Kind::Repo, name: tr("Local", "本地").into() }, Source { kind: Kind::Flat, name: "Flatpak".into() }];
     let mut v: Vec<Draft> = which.iter().map(|n| &own[*n]).map(|o| {
         let e = o.entry.clone().unwrap_or_default();
         Draft { name: o.name.clone(), title: if e.title.is_empty() { o.name.clone() } else { e.title }, about: if e.about.is_empty() { o.about.clone() } else { e.about }, own: o.about.clone(), version: o.version.clone(), base: if o.base == o.name { String::new() } else { o.base.clone() },
