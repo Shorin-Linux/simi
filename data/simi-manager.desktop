@@ -12,5 +12,5 @@ Comment[zh_TW]=尋找、安裝和移除軟體
 Exec=simi
 Icon=simi
 Categories=System;PackageManager;
-Keywords=package;install;uninstall;remove;update;pacman;aur;flatpak;软件;安装;卸载;更新;
+Keywords=simi;software;package;install;uninstall;remove;update;pacman;aur;flatpak;软件;安装;卸载;更新;
 StartupNotify=true
