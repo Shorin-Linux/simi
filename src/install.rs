@@ -89,7 +89,7 @@ fn free_log(d: &std::path::Path, s: &Shelf) -> Option<(File, PathBuf)> {
 }
 /// How much of a log is kept at most.
 const LARGEST: u64 = if cfg!(test) { 4 << 10 } else { 16 << 20 };
-/// How many lines the window shows, how many 软件管理 has for its own, which may be high, and how long they are at most.
+/// How many lines the window shows, how many 软件 has for its own, which may be high, and how long they are at most.
 const LINES: usize = 3;
 pub const MANY: usize = 120;
 const LONG: usize = 200;

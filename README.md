@@ -6,7 +6,7 @@
 
 由 Rust 编写的 Arch Linux 图形软件包管理器，极速，秒开，也可以直接打开下载的软件包和 AppImage。
 
-![软件管理](data/screenshots/home.webp)
+![软件](data/screenshots/home.webp)
 
 | 使用拼音搜索 | 安装软件 |
 |:-:|:-:|
@@ -20,7 +20,7 @@
 simi [选项] [软件包]
 ```
 
-- 不给软件包时，打开软件管理。软件包可以是 Arch 软件包、deb、rpm、AppImage 或 flatpakref 文件，也可以是 Flathub 网页上的安装链接。
+- 不给软件包时，打开主窗口。软件包可以是 Arch 软件包、deb、rpm、AppImage 或 flatpakref 文件，也可以是 Flathub 网页上的安装链接。
 - `-h`、`--help`：显示帮助。
 - `-V`、`--version`：显示版本。
 
@@ -32,7 +32,7 @@ simi [选项] [软件包]
 
 ## 配置文件
 
-软件管理的设置保存在 `~/.config/simi/config`，AI 供应商的密钥保存在 `~/.config/simi/keys`，只有你能读取。
+设置保存在 `~/.config/simi/config`，AI 供应商的密钥保存在 `~/.config/simi/keys`，只有你能读取。
 
 下面几项只能在 `~/.config/simi/config` 里设置，每行一个：
 

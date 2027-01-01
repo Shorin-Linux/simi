@@ -1,4 +1,4 @@
-//! The colours of 软件管理: the design's where the theme has none of its own, and otherwise what follows from the theme's.
+//! The colours of 软件: the design's where the theme has none of its own, and otherwise what follows from the theme's.
 
 use qingqi::theme::Theme;
 use qingqi::el::Color;

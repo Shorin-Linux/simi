@@ -1,4 +1,4 @@
-//! 软件管理: finding, installing, removing and updating software.
+//! 软件: finding, installing, removing and updating software.
 
 mod ai;
 pub mod choose;
@@ -64,7 +64,7 @@ pub fn run(token: Option<String>) {
     let family = theme.font.clone();
     let whole = |v: (f32, f32)| (v.0 as i32, v.1 as i32);
     let lanes = s.lanes.clone();
-    let r = qingqi::window::run("simi-manager", tr("Software", "软件管理"), None, whole(view::SIZE), whole(view::LEAST), &family, |w| {
+    let r = qingqi::window::run("simi-manager", tr("Software", "软件"), None, whole(view::SIZE), whole(view::LEAST), &family, |w| {
         *waker.lock().unwrap() = Some(w.waker());
         if token.is_some() { w.activate(token.as_deref()); }
         // What was sent before there was one.
@@ -82,6 +82,6 @@ pub fn run(token: Option<String>) {
     }
     // Once, for all of it, and what went wrong first.
     say.extend(fine);
-    if !say.is_empty() { crate::tell(tr("Software", "软件管理"), &say.join("\n")); }
+    if !say.is_empty() { crate::tell(tr("Software", "软件"), &say.join("\n")); }
     if let Err(e) = r { eprintln!("simi: {e}"); std::process::exit(1); }
 }

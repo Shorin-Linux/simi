@@ -1,5 +1,5 @@
 //! simi. With a file or a link it's 安装软件包, which installs a package somebody has downloaded, or what fits this system in its place.
-//! Without one it's 软件管理, for all the software there is.
+//! Without one it's 软件, for all the software there is.
 
 mod app;
 mod audit;
@@ -78,7 +78,7 @@ simi，软件管理和软件安装器
 用法：
   simi [选项] [软件包]
 
-不给软件包时，打开软件管理。
+不给软件包时，打开主窗口。
 软件包可以是 Arch 软件包、deb、rpm、AppImage 或 flatpakref 文件，也可以是 Flathub 网页上的安装链接。
 
 选项：

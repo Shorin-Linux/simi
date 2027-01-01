@@ -1,4 +1,4 @@
-//! What 软件管理 is showing, and what can be done with it.
+//! What 软件 is showing, and what can be done with it.
 
 use std::cell::Cell;
 use std::collections::HashMap;
