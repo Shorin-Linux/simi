@@ -22,8 +22,7 @@ optdepends=('vulkan-driver: draw with the GPU'
 provides=('shorin-pac')
 conflicts=('shorin-pac')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# There's no release yet. updpkgsums puts its sum here.
-sha256sums=('SKIP')
+sha256sums=('54299bd0539d140b763a84fc0185f91ef08aa66bd85750e573c77ceca4968570')
 options=('!debug' '!lto')
 
 prepare() {
