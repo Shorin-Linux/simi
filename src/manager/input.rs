@@ -173,6 +173,7 @@ impl Manager {
             Act::Chosen => self.chosen_ai(), Act::Judge(id) => self.look_through(id),
             Act::Aurs => { let v = menu::aurs(self); self.menu_by("aurs", v, 152.0, true); }
             Act::Reviews => { let v = menu::reviews(self); self.menu_by("reviews", v, 152.0, true); }
+            Act::Places => { let v = menu::places(self); self.menu_by("places", v, 152.0, true); }
             Act::Entry(top, i) => {
                 let Some(m) = &mut self.menu else { return };
                 if let Some(c) = m.choice(top, i) { self.menu = None; self.run(c, w); } else if top && m.is_sub(i) { m.sub = Some(i); }
@@ -258,7 +259,7 @@ impl Manager {
                 if clicks == 2 { let n = e.text.len(); e.set_selection(0, n); } else { e.go(to, w.mods().shift); self.ui.held = Held::Text; }
             }
             // What's only shown doesn't have to wait for the button to be let go.
-            Act::Item(_) | Act::More | Act::Tasks | Act::Source | Act::Aurs | Act::Reviews | Act::Blank => self.act(act, w),
+            Act::Item(_) | Act::More | Act::Tasks | Act::Source | Act::Aurs | Act::Reviews | Act::Places | Act::Blank => self.act(act, w),
             // It may be something else by the time the button is let go.
             Act::Nothing => {}
             _ => self.ui.held = Held::On(key),
@@ -1046,7 +1047,7 @@ pub mod tests {
         assert_eq!((names(&s).split(' ').next(), s.value(0).as_deref(), s.value(5).as_deref()), (Some("alpha"), Some("7 KiB"), Some("大小未知")));
         s.go(Tab::Has);
         s.settle();
-        assert_eq!((names(&s).as_str(), s.sort(), s.value(0)), ("alpha mine org.g.Gamma", Some(Sort::Name), None));
+        assert_eq!((names(&s).as_str(), s.sort(), s.value(0).as_deref()), ("mine org.g.Gamma alpha", Some(Sort::Time), Some("1970-01-01")));
         s.go(Tab::Hot);
         assert!(s.sort().is_none() && !s.is_sortable());
         // There's nothing to go by, and nobody to ask.

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use super::fresh::Ups;
 use super::front;
 use super::gather::{self, KNOWN, collate, key, owns, site, slug, variants};
-use super::own::{Entry, Own};
+use super::own::{Entry, IMAGE, Own};
 use super::seek;
 use super::shelf::{ALONE, COMMON, Draft, Kind, NONE, OLD, Orders, PROGRAM, Rec, Shelf, Source, write};
 use crate::versions;
@@ -52,7 +52,7 @@ impl Stock {
             match shelf.look(o.flat, &o.name).next() { Some(i) => { have.insert(i, n as u32); } None => rest.push(n) }
         }
         let more = foreign(&own, &rest);
-        for i in 0..more.len() { if let Some(n) = own.iter().position(|o| o.name == more.name(i) && o.flat == (more.kind(i) == Kind::Flat)) { have.insert(MORE + i, n as u32); } }
+        for i in 0..more.len() { if let Some(n) = own.iter().position(|o| o.name == more.name(i) && kind(o) == more.kind(i)) { have.insert(MORE + i, n as u32); } }
         let mut ranked = vec![NONE; shelf.len() as usize];
         for (i, r) in (0..).zip(shelf.recs()) { if let Some(p) = ranked.get_mut(r.rank as usize) { *p = i; } }
         ranked.retain(|i| *i != NONE);
@@ -78,6 +78,8 @@ impl Stock {
     pub fn from(&self, i: u32) -> &str { let (s, i) = self.at(i); s.source(i).map_or("", |s| &s.name) }
     pub fn has(&self, i: u32) -> Option<&Own> { if i >= PARTS { return self.under.get((i - PARTS) as usize); } self.own.get(*self.have.get(&i)? as usize) }
     fn entry(&self, i: u32) -> Option<&Entry> { self.has(i)?.entry.as_ref() }
+    /// The file of an AppImage that's installed.
+    pub fn file(&self, i: u32) -> Option<&std::path::Path> { self.has(i).filter(|o| o.is_image()).map(|o| &*o.file) }
     fn known(&self, i: u32) -> bool { self.rec(i).flags & PROGRAM != 0 }
     /// Whether it's something with a face, and not only a part of something.
     pub fn is_program(&self, i: u32) -> bool { self.known(i) || self.entry(i).is_some() }
@@ -93,7 +95,7 @@ impl Stock {
     pub fn needs(&self, i: u32) -> &str { let (s, n) = self.at(i); Some(s.needs(n)).filter(|u| !u.is_empty()).or_else(|| Some(&self.has(i)?.needs)).unwrap_or("") }
     pub fn why(&self, i: u32) -> &str { let (s, i) = self.at(i); s.why(i) }
     /// Whether it's called something that can be handed to pacman, git or flatpak. The list may say anything.
-    pub fn is_sound(&self, i: u32) -> bool { if i >= PARTS { crate::flat::is_full(self.name(i)) } else if self.kind(i) == Kind::Flat { crate::flat::is_id(self.name(i)) } else { [self.name(i), self.base(i)].iter().all(|n| crate::check::is_name(n)) } }
+    pub fn is_sound(&self, i: u32) -> bool { if i >= PARTS { crate::flat::is_full(self.name(i)) } else if self.kind(i) == Kind::Flat { crate::flat::is_id(self.name(i)) } else if self.kind(i) == Kind::Image { self.name(i).strip_prefix(IMAGE).is_some_and(|n| !n.is_empty() && !n.contains('/')) } else { [self.name(i), self.base(i)].iter().all(|n| crate::check::is_name(n)) } }
     pub fn base(&self, i: u32) -> &str { let (s, i) = self.at(i); s.base(i) }
     /// A file with a * for the size, or the name of one of the desktop's icons.
     pub fn icon(&self, i: u32) -> &str { let (s, n) = self.at(i); self.entry(i).map(|e| e.icon.as_str()).filter(|i| !i.is_empty()).unwrap_or_else(|| s.icon(n)) }
@@ -252,7 +254,7 @@ impl Stock {
         // The first source that can be recommended.
         v.into_iter().filter_map(|(lead, _)| {
             let all = self.same(lead);
-            all.iter().copied().find(|i| self.has(*i).is_some()).or_else(|| all.iter().copied().find(|i| match self.kind(*i) { Kind::Repo => true, Kind::Aur => sound(*i), Kind::Flat => flatpak }))
+            all.iter().copied().find(|i| self.has(*i).is_some()).or_else(|| all.iter().copied().find(|i| match self.kind(*i) { Kind::Repo => true, Kind::Aur => sound(*i), Kind::Flat => flatpak, Kind::Image => false }))
         }).take(HOT).collect()
     }
     /// Which package each of them is. Without flatpak nothing says so directly, and then it's told as for everything else.
@@ -272,13 +274,16 @@ impl Stock {
     }
 }
 
+/// What it is, as far as that's known without any list.
+fn kind(o: &Own) -> Kind { if o.flat { Kind::Flat } else if o.is_image() { Kind::Image } else { Kind::Repo } }
 /// A list of those that are installed and in no other.
 fn foreign(own: &[Own], which: &[usize]) -> Shelf {
-    let from = [Source { kind: Kind::Repo, name: tr("Local", "本地").into() }, Source { kind: Kind::Flat, name: "Flatpak".into() }];
+    // Flatpak's are the last in every list.
+    let from = [Source { kind: Kind::Repo, name: tr("Local", "本地").into() }, Source { kind: Kind::Image, name: "AppImage".into() }, Source { kind: Kind::Flat, name: "Flatpak".into() }];
     let mut v: Vec<Draft> = which.iter().map(|n| &own[*n]).map(|o| {
         let e = o.entry.clone().unwrap_or_default();
         Draft { name: o.name.clone(), title: if e.title.is_empty() { o.name.clone() } else { e.title }, about: if e.about.is_empty() { o.about.clone() } else { e.about }, own: o.about.clone(), version: o.version.clone(), base: if o.base == o.name { String::new() } else { o.base.clone() },
-            rec: Rec { source: o.flat.into(), size: o.size, next: NONE, cat: e.cat, flags: if o.entry.is_some() { PROGRAM } else { 0 }, ..Default::default() }, ..Default::default() }
+            rec: Rec { source: from.iter().position(|s| s.kind == kind(o)).unwrap_or(0) as u8, size: o.size, next: NONE, cat: e.cat, flags: if o.entry.is_some() { PROGRAM } else { 0 }, ..Default::default() }, ..Default::default() }
     }).collect();
     v.sort_by(|a, b| (a.rec.source, &a.name).cmp(&(b.rec.source, &b.name)));
     // The same program may be there for everybody and for this user.
@@ -340,6 +345,23 @@ pub mod tests {
         let mut mine = own("mine", "1-1", 3, 50);
         mine.entry = Some(Entry { title: "Common Name".into(), ..Default::default() });
         vec![own("alpha", "1-1", 7, 30), own("beta", "2-1", 8, 20), own("lib", "1", 1, 10), mine, Own { flat: true, ..own("org.g.Gamma", "2-1", 2, 40) }]
+    }
+    /// An AppImage as `own` has it.
+    pub fn image(id: &str, title: &str, time: i64) -> Own { let f = std::path::PathBuf::from(format!("/h/AppImages/{title}.AppImage")); Own { file: f.clone(), entry: Some(Entry { file: f, title: title.into(), about: "draws".into(), ..Default::default() }), ..own(&format!("{IMAGE}{id}"), "1.0", 9, time) } }
+    /// Something of everything that can be installed.
+    pub fn with_images() -> Stock { Stock::new(shelf(0), [owned(), vec![image("alpha", "Alpha", 60), image("zed", "Zed", 5)]].concat(), Ups::default()) }
+    #[test]
+    fn appimages_are_among_all_others() {
+        let s = with_images();
+        // One line of time for all of them, the last one first.
+        assert_eq!(names(&s, &s.list(View::List, Tab::Has, Sort::Time, true, &[])), ["/alpha", "mine", "org.g.Gamma", "alpha", "beta", "lib", "/zed"]);
+        assert_eq!(names(&s, &s.list(View::Cards, Tab::Has, Sort::Time, true, &[])), ["/alpha", "mine", "org.g.Gamma", "alpha", "/zed"]);
+        // A package with the same name is something else.
+        let (a, p) = (s.find(false, "/alpha").unwrap(), s.find(false, "alpha").unwrap());
+        assert_eq!((a != p, s.kind(a), s.from(a), s.title(a), s.plain(a), s.about(a), s.version(a), s.size(a), s.same(a), s.main(a)), (true, Kind::Image, "AppImage", "Alpha", "Alpha", "draws", "1.0", 9, vec![a], a));
+        assert!(s.is_program(a) && s.is_sound(a) && s.file(a).is_some() && s.file(p).is_none() && s.find(true, "/alpha").is_none() && s.again(&s, a) == Some(a));
+        assert_eq!(names(&s, &s.search(View::List, Tab::Has, &["zed".into()])), ["/zed"]);
+        for bad in ["/", "/a/b", "/../x"] { let s = Stock::new(nothing(), vec![Own { name: bad.into(), ..image("x", "X", 1) }], Ups::default()); assert!(!s.is_sound(MORE), "{bad}"); }
     }
     fn names(s: &Stock, v: &[u32]) -> Vec<String> { v.iter().map(|i| s.name(*i).to_owned()).collect() }
 

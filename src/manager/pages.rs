@@ -196,7 +196,7 @@ pub fn leave(s: &Manager, p: &mut Painter, k: f32, l: &Tone, (w, h): (f32, f32),
     let along = v.found.as_ref().map_or(vec![], |f| f.along(&v.name.1));
     let all = std::iter::once(i).chain(along.iter().filter_map(|n| s.stock.find(false, n))).map(|i| u64::from(s.stock.size(i))).sum::<u64>();
     let cant = v.found.as_ref().is_some_and(|f| f.plan.is_err());
-    let head = head(face(s, l, i, 56.0, 1.1), l, if cant { trf!("Can't uninstall {}", "无法卸载 {}", s.stock.title(i)) } else { What::Remove.asked(s.stock.title(i)) }, if all > 0 && !cant { trf!("Frees {}", "释放 {}", state::size(all.min(u64::from(u32::MAX)) as u32)) } else { String::new() });
+    let head = head(face(s, l, i, 56.0, 1.1), l, if cant { trf!("Can't uninstall {}", "无法卸载 {}", s.stock.title(i)) } else { What::Remove.asked(s.stock.title(i)) }, if all > 0 && !cant { let n = state::size(all.min(u64::from(u32::MAX)) as u32); if s.stock.file(i).is_some() { trf!("The program ({n}) goes to Trash", "程序文件（{n}）会移入回收站") } else { trf!("Frees {n}", "释放 {n}") } } else { String::new() });
     let mut e = col().key("leave").w_full().gap(14.0).scroll(s.ui.leave.at);
     match &v.found {
         None => { e = e.child(row().gap(8.0).center_y().child(turning(s, l)).child(t(tr("Looking for leftover files", "正在查找残留文件"), l.mute).line(LINE))); }

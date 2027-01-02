@@ -132,6 +132,15 @@ impl<'a> Squash<'a> {
         let b = self.raw(at, n)?;
         if size & 1 << 24 != 0 { Some(b) } else { self.packing.open(&b, self.block) }
     }
+    /// `n` bytes from the middle of a file, without what's before them.
+    fn piece(&self, f: &Node, from: u64, n: usize) -> Option<Vec<u8>> {
+        let Node::File { start, size, part, blocks } = f else { return None };
+        if from.checked_add(n as u64)? > *size { return None; }
+        let (first, skip) = ((from / self.block as u64) as usize, (from % self.block as u64) as usize);
+        let at = blocks.get(..first)?.iter().try_fold(*start, |a, b| a.checked_add((b & 0xff_ffff) as u64))?;
+        let rest = Node::File { start: at, size: size - first as u64 * self.block as u64, part: *part, blocks: blocks[first..].to_vec() };
+        Some(self.read(&rest, skip + n)?.get(skip..)?.to_vec())
+    }
     fn read(&self, n: &Node, most: usize) -> Option<Vec<u8>> {
         let Node::File { start, size, part, blocks } = n else { return None };
         let want = (*size).min(most as u64) as usize;
@@ -161,6 +170,8 @@ pub trait Tree {
     fn link(&mut self, path: &str) -> Option<String>;
     /// The first `most` bytes of a file.
     fn file(&mut self, path: &str, most: usize) -> Option<Vec<u8>>;
+    /// So many from a place in there. None if that can't be had without reading all before it.
+    fn piece(&mut self, _path: &str, _from: u64, _n: usize) -> Option<Vec<u8>> { None }
     /// Whether it gave up looking.
     fn is_over(&self) -> bool;
 }
@@ -191,5 +202,6 @@ impl Tree for Squash<'_> {
     fn names(&mut self, path: &str) -> Option<Vec<String>> { Some(self.list(&self.walk(path)?)?.into_iter().map(|e| e.0).collect()) }
     fn link(&mut self, path: &str) -> Option<String> { if let Node::Link(t) = self.walk(path)? { Some(t) } else { None } }
     fn file(&mut self, path: &str, most: usize) -> Option<Vec<u8>> { self.read(&self.walk(path)?, most) }
+    fn piece(&mut self, path: &str, from: u64, n: usize) -> Option<Vec<u8>> { Squash::piece(self, &self.walk(path)?, from, n) }
     fn is_over(&self) -> bool { self.limit.is_over() }
 }

@@ -127,7 +127,7 @@ fn want(id: u32, k: &Key, stop: &Arc<AtomicBool>) -> Want { Want { id, file: k.0
 /// Our own icon for a common program from the AUR, which nobody else has one for while it isn't installed.
 fn ours(s: &Stock, i: u32) -> Option<PathBuf> {
     let all = std::iter::once(i).chain(s.same(i));
-    all.filter(|i| s.kind(*i) != super::shelf::Kind::Flat).map(|i| Path::new(OURS).join(format!("{}.png", s.name(i)))).find(|f| f.is_file())
+    all.filter(|i| !matches!(s.kind(*i), super::shelf::Kind::Flat | super::shelf::Kind::Image)).map(|i| Path::new(OURS).join(format!("{}.png", s.name(i)))).find(|f| f.is_file())
 }
 /// The file for a place with a `*` for its size: the smallest that's large enough, or the largest there is.
 fn sized(p: &str, px: u32) -> Option<PathBuf> {

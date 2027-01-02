@@ -1,4 +1,4 @@
-//! Has the desktop let somebody choose a package file. Which window that is in is up to the portal.
+//! Has the desktop let somebody choose a package file, or a folder. Which window that is in is up to the portal.
 
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -18,23 +18,26 @@ struct Asked { at: String, who: String, answer: Option<Option<String>> }
 /// The file, or None if nobody wants one after all. An error if there's no portal that could ask.
 ///
 /// A process of its own asks for it: the portal wants to look at who asks, and nobody may look at this one.
-pub fn file() -> Result<Option<PathBuf>, String> {
+pub fn file() -> Result<Option<PathBuf>, String> { one(false) }
+/// The same for a folder.
+pub fn folder() -> Result<Option<PathBuf>, String> { one(true) }
+fn one(folder: bool) -> Result<Option<PathBuf>, String> {
     let mut c = Command::new("/proc/self/exe");
     qingqi::process::die_with_us(&mut c);
-    let o = c.arg("--choose").stdin(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
+    let o = c.arg("--choose").args(folder.then_some("folder")).stdin(Stdio::null()).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
     if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).trim().into()); }
     Ok(Some(o.stdout).filter(|p| !p.is_empty()).map(|p| std::ffi::OsString::from_vec(p).into()))
 }
 /// That process: what was chosen is written to its output, and nothing if nothing was.
-pub fn serve() {
-    match asked() {
+pub fn serve(folder: bool) {
+    match asked(folder) {
         Ok(p) => { std::io::stdout().write_all(p.unwrap_or_default().as_os_str().as_bytes()).ok(); }
         Err(e) => { eprintln!("{e}"); std::process::exit(1); }
     }
 }
-fn asked() -> Result<Option<PathBuf>, String> {
+fn asked(folder: bool) -> Result<Option<PathBuf>, String> {
     let mut bus = Bus::new(c"/", Asked { at: String::new(), who: String::new(), answer: None }, took)?;
-    let r = ask(&mut bus);
+    let r = ask(&mut bus, folder);
     bus.close();
     r.map(|u| u.and_then(|u| qingqi::from_uri(&u)))
 }
@@ -48,7 +51,7 @@ fn took(s: &mut Asked, m: Msg) -> Took {
     s.answer = Some(uris.into_iter().next().filter(|_| chosen));
     Took::Yes
 }
-fn ask(bus: &mut Bus<Asked>) -> Result<Option<String>, String> {
+fn ask(bus: &mut Bus<Asked>, folder: bool) -> Result<Option<String>, String> {
     // It's listened for before anything is asked, so that no answer is too quick.
     let token = "simi";
     let at = format!("/org/freedesktop/portal/desktop/request/{}/{token}", bus.name().trim_start_matches(':').replace('.', "_"));
@@ -58,9 +61,10 @@ fn ask(bus: &mut Bus<Asked>) -> Result<Option<String>, String> {
     let [who, path, of] = DESK;
     let r = bus.ask([who, path, of, c"OpenFile"], |m| {
         m.put_text("");
-        m.put_text(tr("Choose a package", "选择安装包"));
+        m.put_text(if folder { tr("Choose the folder for AppImages", "选择 AppImage 的安装位置") } else { tr("Choose a package", "选择安装包") });
         m.put_list(c"{sv}", || {
             m.put_option("handle_token", c"s", || m.put_text(token));
+            if folder { return m.put_option("directory", c"b", || m.put_flag(true)); }
             m.put_option("filters", c"a(sa(us))", || m.put_list(c"(sa(us))", || for (n, v) in [(tr("Packages", "安装包"), &NAMES[..]), (tr("All files", "所有文件"), &["*"])] {
                 m.put_tuple(c"sa(us)", || { m.put_text(n); m.put_list(c"(us)", || for g in v { m.put_tuple(c"us", || { m.put_number(0); m.put_text(g); }); }); });
             }));

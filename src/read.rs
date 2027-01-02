@@ -45,7 +45,8 @@ fn start(args: &[&str], file: &File) -> Option<(Option<Child>, ChildStdout)> { l
 fn start(args: &[&str], file: &File) -> Option<(Option<Child>, ChildStdout)> {
     let (from, to) = std::io::pipe().ok()?;
     let (f, name) = (file.try_clone().ok()?, args.get(1).map(|n| (*n).to_owned()));
-    std::thread::spawn(move || { let mut out = Out(Box::new(to)); match name { Some(n) => out.whole(&f, &n), None => out.list(&f) } });
+    let named = args == ["--settings"];
+    std::thread::spawn(move || { let mut out = Out(Box::new(to)); match name { Some(n) => out.whole(&f, &n), None if named => out.settings(&f), None => out.list(&f) } });
     Some((None, std::os::fd::OwnedFd::from(from).into()))
 }
 
@@ -90,6 +91,16 @@ fn unpacked(b: &[u8]) -> Option<Part> {
     let h: Vec<&str> = head.split(' ').collect();
     let [kind, root, mode, more, cut, sum] = h[..] else { return None };
     Some(Part { path, to, kind: match kind { "f" => Sort::File, "d" => Sort::Folder, "l" => Sort::Link, _ => Sort::Odd }, root: root == "1", mode: u32::from_str_radix(mode, 8).ok()?, more: more == "1", cut: cut == "1", sum: sum.into(), text: s.next()?.to_vec() })
+}
+/// What a program made with Electron calls its folder of settings.
+pub fn settings(file: &File) -> Option<String> {
+    let mut h = Helper::new(&["--settings"], file, FIRST)?;
+    piece(&mut h.1).filter(|p| p.0 == b'n').and_then(|p| String::from_utf8(p.1).ok())
+}
+pub fn serve_settings() {
+    qingqi::pictures::confine();
+    qingqi::shut::shut_in(qingqi::shut::Needs::Nothing);
+    if let Some(f) = given() { Out(Box::new(std::io::stdout())).settings(&f); }
 }
 /// The helper's side of it.
 pub fn serve_list() {
@@ -173,6 +184,7 @@ fn put(f: &mut Facts, tag: u8, v: String) {
 struct Out(Box<dyn Write>);
 impl Out {
     fn whole(&mut self, f: &File, name: &str) { match tell(f, name, self) { Ok(Some(more)) => self.put(b'=', more.as_bytes()), Ok(None) => self.put(b'-', b""), Err(Broken) => self.put(b'!', b"") } }
+    fn settings(&mut self, f: &File) { if let Some(n) = image::settings(f) { self.put(b'n', n.as_bytes()); } }
     fn list(&mut self, f: &File) { let r = tell_all(f, |t, b| self.put(t, b)); self.put(if r.is_some() { b'=' } else { b'!' }, b""); }
     fn put(&mut self, tag: u8, b: &[u8]) {
         let r = self.0.write_all(&[&[tag][..], &(b.len() as u32).to_le_bytes(), b].concat()).and_then(|()| self.0.flush());

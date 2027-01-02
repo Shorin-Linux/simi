@@ -1,4 +1,4 @@
-//! What's installed: pacman's packages, and flatpak's programs. All of it is read from their own files, which takes less time
+//! What's installed: pacman's packages, flatpak's programs, and our AppImages. All of it is read from their own files, which takes less time
 //! than asking them, and works while they're busy.
 
 use std::collections::HashMap;
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use super::gather::{category, flatpaks, languages};
 use super::shelf::clean;
 use crate::check::is_name;
+use crate::home;
 use crate::pacman::{read, read_text};
 
 /// pacman's folder. While something is changed there's a lock in it.
@@ -24,6 +25,14 @@ pub struct Entry { pub file: PathBuf, pub title: String, pub about: String, pub 
 pub struct Own {
     /** From flatpak. */ pub flat: bool, /** Only this user's, which only flatpak has. */ pub user: bool, pub name: String, pub version: String, /** In KiB. */ pub size: u32, /** When, in seconds. */ pub time: i64,
     /** It only came with something else. */ pub along: bool, /** pacman is told to leave it as it is. */ pub held: bool, pub groups: Vec<String>, pub about: String, pub url: String, pub licence: String, pub needs: String, pub base: String, pub entry: Option<Entry>,
+    /** Where an AppImage is, and nothing for all others. */ pub file: PathBuf, /** It was there, but isn't any more. */ pub lost: bool,
+}
+/// What an AppImage is called in the lists begins with that, which no package's name has.
+pub const IMAGE: &str = "/";
+impl Own {
+    pub fn is_image(&self) -> bool { !self.file.as_os_str().is_empty() }
+    /// There's something to start.
+    pub fn can_start(&self) -> bool { self.entry.is_some() && !self.lost }
 }
 
 /// Whether somebody is changing it just now.
@@ -32,16 +41,28 @@ pub fn is_busy() -> bool { Path::new(PACMAN).join(LOCK).exists() }
 /// Changes with anything that's installed or removed.
 pub fn stamp() -> Vec<(i64, i64)> {
     let when = |p: &Path| p.metadata().map_or((0, 0), |m| (m.mtime(), m.mtime_nsec()));
-    std::iter::once(when(&Path::new(PACMAN).join("local"))).chain(flatpaks().iter().map(|d| when(&d.join(".changed")))).collect()
+    std::iter::once(when(&Path::new(PACMAN).join("local"))).chain(flatpaks().iter().map(|d| when(&d.join(".changed")))).chain(home::stamps()).collect()
 }
 
 /// Everything installed.
 pub fn all() -> Vec<Own> {
     let conf = std::thread::spawn(|| std::process::Command::new("/usr/bin/pacman-conf").args(["IgnorePkg", "IgnoreGroup"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default());
+    // One of them may have to be looked into, which others needn't wait for.
+    let images = std::thread::spawn(|| images(home::seen()));
     let mut v = packages(&Path::new(PACMAN).join("local"), Path::new("/"));
     hold(&mut v, &conf.join().unwrap_or_default());
     for (i, d) in flatpaks().iter().enumerate() { v.extend(programs(d, i == 1)); }
+    v.extend(images.join().unwrap_or_default());
     v
+}
+/// The AppImages that we have put into the user's own folders. They look as they do in the menu, and if they aren't in there, as they say themselves.
+fn images(v: Vec<home::Seen>) -> Vec<Own> {
+    let langs = languages();
+    v.into_iter().map(|s| {
+        let icon = s.icon.map_or(String::new(), |i| i.display().to_string());
+        let e = s.menu.as_ref().and_then(|m| entry(m, &langs)).unwrap_or_else(|| Entry { file: s.file.clone(), title: clean(&s.name), icon, ..Default::default() });
+        Own { name: format!("{IMAGE}{}", s.id), version: clean(&s.version), size: s.size.div_ceil(1024).min(u64::from(u32::MAX)) as u32, time: s.time, entry: Some(e), file: s.file, lost: !s.there, ..Default::default() }
+    }).collect()
 }
 
 /// Marks what pacman's settings say to leave alone, by its name or a group, each of which may have a `*`.

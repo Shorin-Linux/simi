@@ -18,6 +18,7 @@ use super::gather::{self, Aur};
 use super::jobs::{self, Lanes};
 use super::menu::{Cmd, Item, Menu};
 use super::setup::{Line, Setup};
+use super::own::IMAGE;
 use super::pics::Pics;
 use super::prefs::{Prefs, Review};
 use super::shelf::Kind;
@@ -27,6 +28,7 @@ use super::tone::{Tone, tone};
 use super::work::{self, Ask, News};
 use super::{seek, shelf};
 use qingqi::pictures::{Got, Pictures};
+use crate::home::{self, Odd};
 use crate::starts;
 use crate::web::Miss;
 
@@ -44,7 +46,7 @@ pub enum Act {
     /** The list of jobs: opens it, and goes to one, or to one that's over. */ Tasks, Task(u64), Over(usize), Stop(u64), /** What has to go for it may go. */ Agree(u64), Again(u64), Log(u64),
     /** Before something is removed. */ Tick(usize), /** The same for what nobody needs any more. */ Spare, Gone, /** Names all that goes along, or only a few. */ Whole, AllGone,
     /** Below the list. */ Unmark(u32), Clear, Full, Many, /** Searches everything instead of what's installed. */ Wider,
-    /** In a dialog. */ Close, Aurs, Reviews, /** Something that's filled in there. */ Line(Line), /** The one that was chosen is to look at recipes, and once more at one it couldn't. */ Chosen, Judge(u64), /** Installs the file, or what fits in its place. */ Take, /** Starts it where it is. */ Run, /** An entry of the menu, or of the one beside it. */ Entry(bool, usize),
+    /** In a dialog. */ Close, Aurs, Reviews, Places, /** Something that's filled in there. */ Line(Line), /** The one that was chosen is to look at recipes, and once more at one it couldn't. */ Chosen, Judge(u64), /** Installs the file, or what fits in its place. */ Take, /** Starts it where it is. */ Run, /** An entry of the menu, or of the one beside it. */ Entry(bool, usize),
 }
 /// What scrolls.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -58,7 +60,7 @@ pub enum Job { Install(Vec<u32>), Remove(Vec<u32>), /** What isn't from the repo
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dialog { Settings, /** Who's to look at recipes, once there's one that needs it. */ Review, File, /** Whether one goes, with what goes along and what it leaves behind. */ Leave, /** Whether several go, with what goes along. */ Many, /** What would be built. */ Files }
 
-pub enum Msg { News(News), Popular(Result<Vec<Liked>, Miss>), Picture(Got), /** The file somebody has chosen, or that nobody could be asked. */ Chosen(Result<Option<PathBuf>, String>), /** A program didn't start: why. */ Cant(String), Interface, /** Something may have been installed or removed. */ Changed, /** How far a job is. */ Job(u64, jobs::News), /** What was looked at before one begins. */ Looked(Looked) }
+pub enum Msg { News(News), Popular(Result<Vec<Liked>, Miss>), Picture(Got), /** The file somebody has chosen, or that nobody could be asked. */ Chosen(Result<Option<PathBuf>, String>), /** The same for the folder for AppImages, and what's the matter with it. */ Folder(Result<Option<PathBuf>, String>, Option<Odd>), /** What's the matter with the one there is. */ Placed(Option<Odd>), /** A program didn't start: why. */ Cant(String), Interface, /** Something may have been installed or removed. */ Changed, /** How far a job is. */ Job(u64, jobs::News), /** What was looked at before one begins. */ Looked(Looked) }
 
 /// What stays where it is when another list comes: the ones in sight, which place the first of them has, and how many are in a row.
 struct Stay { seen: Vec<u32>, from: usize, cols: usize }
@@ -71,7 +73,7 @@ pub struct Manager {
     /** The one that's shown at the right, as it is in the list. */ pub at: Option<u32>, /** Sources that were chosen instead of the first. */ picked: HashMap<u32, u32>,
     /** What's ticked, in that order. */ pub chosen: Vec<u32>, /** Those that were ticked and aren't in the list while the rest of it is still on its way: whether it's flatpak's, where it's from, and its name. */ gone: Vec<(bool, String, String)>, /** All of them are shown. */ pub full: bool,
     liked: Vec<Liked>, pub hot: Vec<u32>, /** Flathub is being asked. */ pub asking: bool,
-    pub dialog: Option<Dialog>, /** What the dialog about a file is about. */ pub file: Option<File>, /** Somebody is choosing one. */ choosing: bool, pub menu: Option<Menu>, /** Something is held over the window. */ pub dropping: bool, /** What's filled in in the settings. */ pub setup: Option<Setup>,
+    pub dialog: Option<Dialog>, /** What the dialog about a file is about. */ pub file: Option<File>, /** Somebody is choosing one. */ choosing: bool, pub menu: Option<Menu>, /** Something is held over the window. */ pub dropping: bool, /** What's filled in in the settings. */ pub setup: Option<Setup>, /** What there is to say about the folder for AppImages there. */ pub place: Placed, /** An AppImage that's asked about as soon as it's known what there is. */ pub first: Option<String>,
     pub ui: super::input::Ui, pub picks: super::pick::Picks,
     /** What was asked for last. */ #[cfg(test)] pub jobs: Vec<Job>,
     /** Who does it. */ pub lanes: Option<Arc<Lanes>>, pub tasks: Vec<Task>, /** Those that are over, the last one first, until somebody has looked at them. */ pub over: Vec<Over>, pub count: u64, /** Those that go on although the last time was cut off. */ pub anyway: Vec<u64>,
@@ -84,7 +86,7 @@ impl Manager {
         let ui = super::input::Ui::new(&prefs, began);
         Manager {
             picks: Default::default(), tone: tone(&theme), pics: Pics::new(&theme.icon_theme, helpers), theme, prefs, stock: Stock::new(nothing(), vec![], Default::default()), blank: true, bare: true, busy: true, missed: false, short: false, tab: Tab::Get(0), words: seek::field(), finding: false, sought: vec![], items: vec![], stale: true, turns: 0, top: false, stay: None, shift: None,
-            at: None, picked: HashMap::new(), chosen: vec![], gone: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, setup: None, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: vec![], reading: None, seen: vec![], judged: vec![], cache, to, from, waker, focus: Focus::default(), work, menus: Cell::new(0),
+            at: None, picked: HashMap::new(), chosen: vec![], gone: vec![], full: false, liked: vec![], hot: vec![], asking: false, dialog: None, file: None, choosing: false, menu: None, dropping: false, setup: None, place: Placed::Fine, first: None, ui, #[cfg(test)] jobs: vec![], lanes, tasks: vec![], over: vec![], count: 0, anyway: vec![], panel: false, loose: None, leaving: None, many: vec![], reading: None, seen: vec![], judged: vec![], cache, to, from, waker, focus: Focus::default(), work, menus: Cell::new(0),
         }
     }
     /// Once the window is there: looks whether the list is still what it should be, and goes on noticing what changes.
@@ -114,6 +116,8 @@ impl Manager {
                 // Without a portal nobody can choose, though a file can still be dropped here.
                 self.complain(tr("Couldn't open the file chooser", "无法打开文件选择窗口").into());
             } } }
+            Msg::Folder(r, odd) => { self.choosing = false; match r { Ok(Some(p)) => self.put_place(p, odd), Ok(None) => {} Err(e) => { eprintln!("simi: {e}"); self.place = Placed::Nobody; } } }
+            Msg::Placed(odd) => if matches!(self.place, Placed::Fine | Placed::Now(_)) { self.place = odd.filter(|o| *o != Odd::Gone || !self.prefs.images.is_empty()).map_or(Placed::Fine, Placed::Now); },
             // What's open by now matters more.
             Msg::Cant(e) => if self.dialog.is_none() { self.complain(e); },
             Msg::Interface => {
@@ -163,6 +167,7 @@ impl Manager {
         if self.menu.as_ref().is_some_and(|m| m.items.iter().any(|i| matches!(i, Item::Do { cmd: Cmd::Source(_), .. }))) { self.menu = None; }
         if self.tab == Tab::Hot { self.warm(); } else { self.hot.clear(); }
         self.recount();
+        if let Some(i) = self.first.take().and_then(|n| self.stock.find(false, &format!("{IMAGE}{n}"))) { self.go(Tab::Has); self.pick(i, i); self.leave(i); }
     }
 
     // What's shown
@@ -236,6 +241,7 @@ impl Manager {
             Kind::Aur => tr("Packages made and uploaded by users, not official ones", "用户制作并上传的软件包，不是官方提供的"),
             Kind::Flat => tr("The Flatpak app store. Its apps run isolated from the system and take more space", "Flatpak 应用商店，和系统隔离运行，占用空间较大"),
             Kind::Repo if OFFICIAL.contains(&self.stock.from(i)) => tr("Software maintained by Arch Linux", "Arch Linux 官方维护的软件"),
+            Kind::Image => tr("A program in one file that simi has installed for you", "由 simi 为你安装的单文件程序"),
             // Put there by hand.
             Kind::Repo if i >= MORE => "",
             Kind::Repo => tr("A third-party repository that was added to this system", "系统里另外添加的第三方软件仓库"),
@@ -244,7 +250,7 @@ impl Manager {
     pub fn site(&self, i: u32) -> Option<String> {
         let u = self.stock.url(i);
         if u.starts_with("https://") || u.starts_with("http://") { return Some(u.into()); }
-        match self.stock.kind(i) { Kind::Aur => Some(format!("https://aur.archlinux.org/packages/{}", self.stock.name(i))), Kind::Flat => Some(format!("https://flathub.org/apps/{}", self.stock.name(i))), Kind::Repo => None }
+        match self.stock.kind(i) { Kind::Aur => Some(format!("https://aur.archlinux.org/packages/{}", self.stock.name(i))), Kind::Flat => Some(format!("https://flathub.org/apps/{}", self.stock.name(i))), Kind::Repo | Kind::Image => None }
     }
     /// What the order is by, where that can be seen.
     pub fn value(&self, i: u32) -> Option<String> {
@@ -324,9 +330,12 @@ impl Manager {
     pub fn install(&mut self, i: u32) { if self.danger(i).is_none() { self.work(Job::Install(vec![i])); } }
     pub fn renew(&mut self, i: u32) { if !self.is_unsafe(i) { self.work(Job::Renew(vec![i])); } }
     pub fn open(&self, i: u32) {
-        let Some(p) = self.stock.has(i).and_then(|o| o.entry.as_ref()).map(|e| e.file.clone()) else { return };
+        let Some(o) = self.stock.has(i).filter(|o| o.can_start()) else { return };
+        let Some(e) = o.entry.clone() else { return };
+        // An AppImage that's in no menu is started as it is.
+        let bare = o.is_image() && e.file == o.file;
         let (t, w) = (self.to.clone(), self.waker.clone());
-        starts::start(&self.focus, move |f| starts::program(&p, f), move |r| if let Err(e) = r.and_then(Started::outcome) { t.send(Msg::Cant(e)).ok(); w.wake(); });
+        starts::start(&self.focus, move |f| if bare { starts::image(&e.file, &e.title, f) } else { starts::program(&e.file, f) }, move |r| if let Err(e) = r.and_then(Started::outcome) { t.send(Msg::Cant(e)).ok(); w.wake(); });
     }
     pub fn many(&mut self) {
         let v = std::mem::take(&mut self.chosen);
@@ -363,6 +372,8 @@ impl Manager {
             Cmd::Remove => self.remove(),
             Cmd::Source(i) => if let Some(a) = self.at { if a == i { self.picked.remove(&a); } else { self.picked.insert(a, i); } },
             Cmd::Aur(a) => self.set_aur(a),
+            Cmd::Place(p) => { let (t, w) = (self.to.clone(), self.waker.clone()); std::thread::spawn(move || { let odd = home::odd(&p); t.send(Msg::Folder(Ok(Some(p)), odd)).ok(); w.wake(); }); }
+            Cmd::Folder => self.pick_folder(),
             Cmd::Review(r) => self.set_review(r),
         }
     }
@@ -380,7 +391,28 @@ impl Manager {
     }
     fn set_review(&mut self, r: Review) { if self.prefs.ai != Some(r) { self.judged.clear(); } self.prefs.ai = Some(r); self.prefs.save(); self.setup = Some(Setup::new(&self.prefs)); }
     /// Opens one where there's something to set.
-    pub fn set(&mut self, d: Dialog) { (self.dialog, self.setup, self.menu) = (Some(d), Some(Setup::new(&self.prefs)), None); }
+    pub fn set(&mut self, d: Dialog) {
+        (self.dialog, self.setup, self.menu, self.place) = (Some(d), Some(Setup::new(&self.prefs)), None, Placed::Fine);
+        if d != Dialog::Settings || cfg!(test) { return; }
+        // It may be on a disk that takes its time.
+        let (t, w, p) = (self.to.clone(), self.waker.clone(), home::place_of(&self.prefs.images));
+        std::thread::spawn(move || { t.send(Msg::Placed(home::odd(&p))).ok(); w.wake(); });
+    }
+    fn pick_folder(&mut self) {
+        if std::mem::replace(&mut self.choosing, true) { return; }
+        let (t, w) = (self.to.clone(), self.waker.clone());
+        std::thread::spawn(move || { let r = super::choose::folder(); let odd = r.as_ref().ok().and_then(|p| home::odd(p.as_ref()?)); t.send(Msg::Folder(r, odd)).ok(); w.wake(); });
+    }
+    /// From now on AppImages go there, if they can. Those that are installed stay where they are.
+    fn put_place(&mut self, p: PathBuf, odd: Option<Odd>) {
+        let s = home::said_of(&p);
+        // The one it is by itself is made once it's needed.
+        if let Some(o) = odd.filter(|o| *o != Odd::Gone || !s.is_empty()) { self.place = Placed::Not(p, o); return; }
+        self.place = Placed::Fine;
+        if home::place_of(&self.prefs.images) != p { self.prefs.images = s; self.prefs.save(); }
+    }
+    /// Some that are installed are in another folder than the next ones.
+    pub fn has_elsewhere(&self) -> bool { let p = home::place_of(&self.prefs.images); self.stock.own.iter().any(|o| o.is_image() && !o.lost && o.file.parent() != Some(&p)) }
     fn pick_file(&mut self) {
         if std::mem::replace(&mut self.choosing, true) { return; }
         let (t, w) = (self.to.clone(), self.waker.clone());
@@ -437,6 +469,10 @@ pub fn source(repo: &str) -> &str { if OFFICIAL.contains(&repo) { tr("Official r
 /// A size in KiB as it's shown.
 pub fn size(k: u32) -> String { let v = f64::from(k); if k < 1 << 10 { format!("{k} KiB") } else if v < 1024.0 * 1024.0 { format!("{:.1} MiB", v / 1024.0) } else { format!("{:.1} GiB", v / 1024.0 / 1024.0) } }
 fn day(t: i64) -> String { let s = qingqi::local(std::time::UNIX_EPOCH + Duration::from_secs(t.max(0) as u64), " ", false); s.split(' ').next().unwrap_or_default().into() }
+
+/// What there is to say about the folder for AppImages.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Placed { Fine, /** The one there is isn't as it should be. */ Now(Odd), /** One that was chosen can't be it. */ Not(PathBuf, Odd), /** There's nobody who could ask for another one. */ Nobody }
 
 /// What's needed before there's a window: the settings, the list of last time on its way, and somebody to draw icons.
 pub struct Start { pub prefs: Prefs, pub to: mpsc::Sender<Msg>, pub from: mpsc::Receiver<Msg>, pub work: mpsc::Sender<Ask>, pub lanes: Arc<Lanes>, pub cache: PathBuf }

@@ -2,7 +2,7 @@
 
 use qingqi::{count, lang::{Tr, tr}, trf};
 use std::collections::{BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -17,7 +17,7 @@ use crate::check::{self, Item, Lock};
 use crate::aur::{self, Before, Odd, Step};
 use crate::find;
 use crate::flat::{self, Rest};
-use crate::home::{self, New};
+use crate::home::{self, Kept, New};
 use crate::install::{self, Doing, End, Log, Put, R, Root, Sent, Shown, Stop, Way, Why};
 use crate::pacman::{self, Stays, Trouble};
 use crate::view::{ahead, some};
@@ -40,16 +40,18 @@ pub enum Work {
     /** An AppImage, which only this user has then, and what has to be installed for it to start. */ Image(Box<Program>, Vec<String>),
     /** Removes a package. What may go with it is what was shown, and these are put into the trash then. */ Drop { name: String, may: Vec<Item>, left: Vec<PathBuf> },
     /** The same for a program of flatpak's, of this user only or of all. What it ran on may go too if nobody needs it then: none if the user wasn't asked about that. */ Out { id: String, user: bool, left: Vec<PathBuf>, spare: Option<Vec<String>> },
+    /** And for an AppImage, which goes into the trash itself. */ Away { id: String, left: Vec<PathBuf> },
 }
 impl std::fmt::Debug for Shown { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "{} {}", self.name, self.version) } }
 /// pacman's, flatpak's, and what needs neither.
 const LANES: usize = 3;
-impl Work { fn lane(&self) -> usize { match self { Work::Flat(_) | Work::Flats(_) | Work::Out { .. } => 1, Work::Image(_, v) if v.is_empty() => 2, _ => 0 } } }
+impl Work { fn lane(&self) -> usize { match self { Work::Flat(_) | Work::Flats(_) | Work::Out { .. } => 1, Work::Image(_, v) if v.is_empty() => 2, Work::Away { .. } => 2, _ => 0 } } }
 
 pub enum News {
     /** It's its turn, and this is its log. */ Began(Arc<Log>),
     /** Somebody has to type the password. */ Password,
     Now(Doing, f32, bool),
+    /** What an AppImage is called from now on, as it's installed. */ Named(String),
     /** What's left to say if it went well, or why it didn't. */ Over(Result<Option<String>, End>),
 }
 
@@ -137,10 +139,17 @@ impl Lanes {
                 }
                 return Ok(None);
             }
-            Work::Image(i, v) if v.is_empty() => return image(i, &way, 0.0),
+            Work::Image(i, v) if v.is_empty() => return self.image(o.id, i, &way, 0.0),
+            Work::Away { id, left } => {
+                tell(install::News::Now(Doing::Install, 0.0, false));
+                // Another window has done that meanwhile, and there it was said what else goes.
+                let Some(k) = home::get(id) else { return Ok(None) };
+                home::remove(&k, &o.stop.now.cancel).map_err(no)?;
+                return Ok(self.away(left, Some(&k.file()), log).then(|| but(o.what, &[LEFT.get()])));
+            }
             Work::Out { id, user, left, spare } => {
                 let rest = self.flat(&way, || flat::remove(id, *user, spare.as_deref(), &|| self.needs(n), &o.stop, &shown, &tell).map_err(none))?;
-                let v: Vec<&str> = [match rest { Rest::Fine => None, Rest::Kept => Some(tr("Runtime kept, may be needed", "运行环境可能仍需使用，已保留")), Rest::Failed => Some(tr("Couldn't uninstall the runtime", "运行环境未能卸载")) }, self.away(left, log).then(|| LEFT.get())].into_iter().flatten().collect();
+                let v: Vec<&str> = [match rest { Rest::Fine => None, Rest::Kept => Some(tr("Runtime kept, may be needed", "运行环境可能仍需使用，已保留")), Rest::Failed => Some(tr("Couldn't uninstall the runtime", "运行环境未能卸载")) }, self.away(left, None, log).then(|| LEFT.get())].into_iter().flatten().collect();
                 return Ok((!v.is_empty()).then(|| but(o.what, &v)));
             }
             _ => {}
@@ -168,7 +177,7 @@ impl Lanes {
                 let want: Vec<Item> = p.items.iter().filter(|i| targets.contains(&format!("{}/{}", i.repo, i.name))).cloned().collect();
                 session(root)?;
                 let bad = root.as_mut().unwrap().get(&way, &want, &p.items, &going(gone, &p.conflicts, &l), false, [(0.0, to * 0.75), (to * 0.75, to)])?;
-                if let Work::Image(i, _) = &o.work { return image(i, &way, to); }
+                if let Work::Image(i, _) = &o.work { return self.image(o.id, i, &way, to); }
                 Ok(bad.then(|| script(o.what)))
             }
             Work::Renew { cache, gone } => {
@@ -212,9 +221,9 @@ impl Lanes {
                     session(root)?;
                     root.as_mut().unwrap().drop(&way, &want, &plan)?;
                 }
-                Ok(self.away(left, log).then(|| but(o.what, &[LEFT.get()])))
+                Ok(self.away(left, None, log).then(|| but(o.what, &[LEFT.get()])))
             }
-            Work::Flat(_) | Work::Flats(_) | Work::Out { .. } => unreachable!("done above"),
+            Work::Flat(_) | Work::Flats(_) | Work::Out { .. } | Work::Away { .. } => unreachable!("done above"),
         }
     }
     /// Waits for another window's flatpak.
@@ -227,7 +236,12 @@ impl Lanes {
         }
     }
     /// True if some of it stays.
-    fn away(&self, v: &[PathBuf], log: &Log) -> bool { !v.is_empty() && left::away(&qingqi::home(), v, &|l| log.note(l)) > 0 }
+    fn away(&self, v: &[PathBuf], image: Option<&Path>, log: &Log) -> bool { !v.is_empty() && left::away(&qingqi::home(), v, image, &|l| log.note(l)) > 0 }
+    fn image(&self, id: u64, i: &Program, w: &Way, from: f32) -> R<Option<String>> {
+        let k = image(i, w, from)?;
+        (self.tell)(id, News::Named(k.id().into()));
+        Ok(None)
+    }
     /// What those that wait behind this one say they need.
     fn needs(&self, n: usize) -> Option<Vec<(String, String)>> {
         let (mut new, mut ups) = (vec![], vec![]);
@@ -342,11 +356,12 @@ fn is_meter(l: &str) -> bool {
 }
 /// How much of all of it is done once an AppImage has what it needs.
 const TOOL: f32 = 0.6;
-fn image(i: &Program, w: &Way, from: f32) -> R<Option<String>> {
+fn image(i: &Program, w: &Way, from: f32) -> R<Kept> {
     (w.tell)(install::News::Now(Doing::Install, from, true));
     let n = New { file: &i.file, path: &i.path, stamp: i.stamp, image: &i.image, icon: i.icon.as_deref() };
-    match home::put(&n, &w.stop.now.cancel, &|p| (w.tell)(install::News::Now(Doing::Install, from + (1.0 - from) * p, true))) { Ok(_) => Ok(None), Err(home::No::Stopped) => Err(End::Back), Err(e) => Err(End::Why(Why::Say(crate::stage::reason(e)))) }
+    home::put(&n, &w.stop.now.cancel, &|p| (w.tell)(install::News::Now(Doing::Install, from + (1.0 - from) * p, true))).map_err(no)
 }
+fn no(e: home::No) -> End { if e == home::No::Stopped { End::Back } else { End::Why(Why::Say(crate::stage::reason(e))) } }
 /// The user has taken back that this one is to go, so it doesn't go along with another one either.
 fn stays_after_all(o: &Order, queue: &mut VecDeque<Order>) { let Work::Drop { name, .. } = &o.work else { return }; for q in queue { if let Work::Drop { may, .. } = &mut q.work { may.retain(|m| m.name != *name); } } }
 /// Without the repository.

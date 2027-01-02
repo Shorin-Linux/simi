@@ -35,7 +35,7 @@ pub struct Rec {
 
 /// Where a package is from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Kind { Repo, Aur, Flat }
+pub enum Kind { Repo, Aur, Flat, /** An AppImage, which is only ever installed and in no list. */ Image }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Source { pub kind: Kind, pub name: String }
 
@@ -83,7 +83,7 @@ pub fn write(stamp: u64, sources: &[Source], drafts: &[Draft], o: &Orders) -> Ve
         recs.extend_from_slice(unsafe { std::slice::from_raw_parts((&raw const r).cast::<u8>(), size_of::<Rec>()) });
     }
     let list = |v: &[u32]| v.iter().flat_map(|n| n.to_ne_bytes()).collect::<Vec<u8>>();
-    let from: String = sources.iter().map(|s| format!("{}\t{}\n", match s.kind { Kind::Repo => "repo", Kind::Aur => "aur", Kind::Flat => "flat" }, clean(&s.name))).collect();
+    let from: String = sources.iter().map(|s| format!("{}\t{}\n", match s.kind { Kind::Repo => "repo", Kind::Aur => "aur", Kind::Flat => "flat", Kind::Image => "image" }, clean(&s.name))).collect();
     let parts: [Vec<u8>; PARTS] = [recs, names, texts, rests, from.into_bytes(), list(&o.cards), list(&o.named), list(&o.all), list(&o.han)];
     let mut out = [MAGIC.to_ne_bytes(), (drafts.len() as u32).to_ne_bytes()].concat();
     out.extend(stamp.to_ne_bytes());
@@ -132,7 +132,7 @@ impl Shelf {
         }
         if (parts[0].1 - parts[0].0) / size_of::<Rec>() != n(4)? as usize { return None; }
         (s.parts, s.stamp) = (parts, stamp);
-        s.sources = String::from_utf8_lossy(s.part(4)).lines().filter_map(|l| { let (k, n) = l.split_once('\t')?; Some(Source { kind: match k { "repo" => Kind::Repo, "aur" => Kind::Aur, _ => Kind::Flat }, name: n.into() }) }).collect();
+        s.sources = String::from_utf8_lossy(s.part(4)).lines().filter_map(|l| { let (k, n) = l.split_once('\t')?; Some(Source { kind: match k { "repo" => Kind::Repo, "aur" => Kind::Aur, "image" => Kind::Image, _ => Kind::Flat }, name: n.into() }) }).collect();
         Some(s)
     }
     fn all(&self) -> &[u8] { unsafe { std::slice::from_raw_parts(self.bytes.at, self.bytes.len) } }

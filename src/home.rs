@@ -23,17 +23,43 @@ use crate::image::{self, Image};
 use crate::install::{Stamp, stamp};
 use qingqi::pictures::{Got, Lib, Want, call};
 
-/// The folder for the programs, in the user's own. `appimages=` in `~/.config/simi/config` names another, which is only set by hand.
+/// The folder for the programs, in the user's own, unless the settings name another.
 const PLACE: &str = "AppImages";
+pub const KEY: &str = "appimages";
 pub fn place() -> PathBuf {
     let s = fs::read_to_string(qingqi::config_dir().join("simi/config")).unwrap_or_default();
-    let own = s.lines().find_map(|l| l.strip_prefix("appimages=")).map(|v| { let v = v.trim(); v.strip_prefix("~/").map_or(v.into(), |v| qingqi::home().join(v)) });
-    own.filter(|p: &PathBuf| p.is_absolute()).unwrap_or_else(|| qingqi::home().join(PLACE))
+    place_of(s.lines().filter_map(|l| l.split_once('=')).find(|l| l.0.trim() == KEY).map_or("", |l| l.1))
 }
+/// The folder that's meant by what the settings say. What makes no sense is the same as nothing.
+pub fn place_of(s: &str) -> PathBuf {
+    let s = s.trim();
+    let p = s.strip_prefix("~/").map_or(s.into(), |s| qingqi::home().join(s));
+    if p.is_absolute() { p } else { qingqi::home().join(PLACE) }
+}
+/// The other way round, as people write it. Nothing for the folder it is anyway.
+pub fn said_of(p: &Path) -> String { if p == qingqi::home().join(PLACE) { String::new() } else { tilde(p) } }
+pub fn tilde(p: &Path) -> String { p.strip_prefix(qingqi::home()).ok().filter(|r| !r.as_os_str().is_empty()).map_or_else(|| p.display().to_string(), |r| format!("~/{}", r.display())) }
+
+/// What's the matter with a folder that programs are to be in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Odd { Gone, /** It's something else. */ File, /** Nothing can be written there. */ Shut, /** Nothing in there can be started. */ Still, /** What's in there is thrown away at some time. */ Fleeting, /** Neither the settings nor a menu entry could have that name. */ Name }
+pub fn odd(p: &Path) -> Option<Odd> {
+    if p.to_str().is_none_or(|s| s.chars().any(char::is_control)) || place_of(&said_of(p)) != p { return Some(Odd::Name); }
+    let m = match p.metadata() { Ok(m) => m, Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Odd::Gone), Err(_) => return Some(Odd::Shut) };
+    if !m.is_dir() { return Some(Odd::File); }
+    let real = p.canonicalize().unwrap_or(p.into());
+    let fleeting = ["/tmp", "/var/tmp", "/dev", "/run"].iter().map(PathBuf::from).chain([qingqi::home().join(".cache"), data_dir().join("Trash")]).any(|d| real.starts_with(&d) || d.canonicalize().is_ok_and(|d| real.starts_with(d)));
+    // Disks that are plugged in are there.
+    if fleeting && !real.starts_with("/run/media") || real.components().any(|c| c.as_os_str().as_bytes().starts_with(b".Trash")) || rustix::fs::statfs(&real).is_ok_and(|s| [0x0102_1994, 0x8584_58f6].contains(&(s.f_type as u64 & 0xffff_ffff))) { return Some(Odd::Fleeting); }
+    if !is_open(&real) { return Some(Odd::Shut); }
+    rustix::fs::statvfs(&real).is_ok_and(|s| s.f_flag.contains(rustix::fs::StatVfsMountFlags::NOEXEC)).then_some(Odd::Still)
+}
+/// Whether something can be put into a folder.
+fn is_open(d: &Path) -> bool { use rustix::fs::{Access, access}; access(d, Access::WRITE_OK | Access::EXEC_OK).is_ok() }
 
 /// Why it can't be done.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum No { /** The program is running. */ Running, Space, /** The file isn't what was looked at any more. */ Changed, Stopped, Write, /** There's something else instead of the folder. */ Place, /** Nothing in there can be started. */ Still, /** It can't go to the trash. */ Trash }
+pub enum No { /** The program is running. */ Running, Space, /** The file isn't what was looked at any more. */ Changed, Stopped, Write, /** There's something else instead of the folder. */ Place, /** Nothing can be written there. */ Shut, /** Nothing in there can be started. */ Still, /** It can't go to the trash. */ Trash }
 type R<T> = Result<T, No>;
 impl From<std::io::Error> for No { fn from(e: std::io::Error) -> Self { if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) { No::Space } else { No::Write } } }
 
@@ -42,6 +68,7 @@ impl From<std::io::Error> for No { fn from(e: std::io::Error) -> Self { if match
 pub struct Kept {
     /** What its note is called. */ id: String, stem: String, name: String, file: String, /** The file's version and what it was like when it got there. It may have renewed itself since. */ version: String, stamp: String,
     /** File names, and what was in them. */ menu: String, menu_sum: String, icon: String, icon_sum: String,
+    /** When this version was installed, in seconds. 0 where that's older than this line. */ time: i64,
 }
 /// What's on the disk: one that's there, or about to be. Then it's also said what was there before, where that one's file goes meanwhile, and the name the new one comes from.
 struct Note { now: Kept, half: bool, was: Option<Kept>, old: String, temp: String, /** What the names of its other files on their way end with. */ part: String }
@@ -68,12 +95,14 @@ fn marked(p: &Path) -> Option<String> { p.symlink_metadata().ok().filter(|m| m.i
 impl Kept {
     fn of(id: &str, s: &str, which: &str) -> Option<Self> {
         let of = |k: &str| s.lines().find_map(|l| l.strip_prefix(which)?.strip_prefix(k)?.strip_prefix(' ')).unwrap_or("").to_owned();
-        let k = Kept { id: id.into(), stem: of("stem"), name: of("name"), file: of("file"), version: of("version"), stamp: of("stamp"), menu: of("menu"), menu_sum: of("menu-sum"), icon: of("icon"), icon_sum: of("icon-sum") };
+        let k = Kept { id: id.into(), stem: of("stem"), name: of("name"), file: of("file"), version: of("version"), stamp: of("stamp"), menu: of("menu"), menu_sum: of("menu-sum"), icon: of("icon"), icon_sum: of("icon-sum"), time: of("time").parse().unwrap_or(0) };
         // Nothing outside of the folders these belong in.
         let fine = |p: &str, n: usize| p.is_empty() || p.split('/').count() == n && p.split('/').all(|p| !p.is_empty() && !p.starts_with('.'));
         (!k.stem.is_empty() && k.file().is_absolute() && fine(&k.menu, 1) && fine(&k.icon, 3)).then_some(k)
     }
-    fn text(&self, which: &str) -> String { [("stem", &self.stem), ("name", &self.name), ("file", &self.file), ("version", &self.version), ("stamp", &self.stamp), ("menu", &self.menu), ("menu-sum", &self.menu_sum), ("icon", &self.icon), ("icon-sum", &self.icon_sum)].map(|(k, v)| format!("{which}{k} {v}\n")).concat() }
+    fn text(&self, which: &str) -> String { [("stem", &self.stem), ("name", &self.name), ("file", &self.file), ("version", &self.version), ("stamp", &self.stamp), ("menu", &self.menu), ("menu-sum", &self.menu_sum), ("icon", &self.icon), ("icon-sum", &self.icon_sum), ("time", &self.time.to_string())].map(|(k, v)| format!("{which}{k} {v}\n")).concat() }
+    /// What tells it from all others.
+    pub fn id(&self) -> &str { &self.id }
     /// What's started.
     pub fn file(&self) -> PathBuf { PathBuf::from(&self.file) }
     pub fn menu(&self) -> PathBuf { menus().join(&self.menu) }
@@ -99,6 +128,24 @@ impl Kept {
             Ok(b) => if entry::is_for(&String::from_utf8_lossy(&b), &self.file) { State::Edited } else { State::Strange },
         }
     }
+    /// Whether an entry somewhere starts this file, whoever has made it, or is only told of it.
+    pub fn is_started_by(&self, entry: &str) -> Option<bool> { entry::starts(entry, &self.file) }
+    /// The names of menu entries that say whose something is, each with what's in it: the one in the program, if that's asked for and still there, and ours. Not what the user has made of it, as that may be anything.
+    pub fn entries(&self, all: bool) -> Vec<(String, String)> {
+        let file = self.file();
+        let own = all.then(|| look(&file)).flatten().filter(|i| self.is_for(i, &file)).map(|i| (format!("{}.desktop", i.stem), i.entry));
+        let ours = (self.menu_state() == State::Own).then(|| fs::read_to_string(self.menu()).ok()).flatten().map(|s| (format!("{}.desktop", self.stem), s.replace(TWIN, "")));
+        [own, ours, Some((format!("{}.desktop", self.stem), format!("[Desktop Entry]\nName={}\n", self.name)))].into_iter().flatten().collect()
+    }
+    /// The folder of settings that it has by its own account, if it's made with Electron.
+    pub fn settings(&self) -> Option<String> {
+        #[cfg(test)]
+        return entry::get(&look(&self.file())?.entry, "X-Settings");
+        #[cfg(not(test))]
+        crate::read::settings(&File::open(self.file()).ok()?)
+    }
+    /// Folders with its settings or all it has, which it uses if they're beside it.
+    pub fn beside(&self) -> Vec<PathBuf> { if self.clone().know() || self.file().symlink_metadata().is_err() { beside(&self.file()).into_iter().filter(|p| is_beside(&self.file(), p)).collect() } else { vec![] } }
     fn has_icon(&self) -> bool { !self.icon.is_empty() && fs::read(icons().join(&self.icon)).is_ok_and(|b| sum(&b) == self.icon_sum) }
 }
 impl Note {
@@ -111,6 +158,14 @@ impl Note {
 /// A menu entry of ours: gone, as it was written, changed by the user, or somebody else's.
 #[derive(PartialEq)]
 enum State { Gone, Own, Edited, Strange }
+/// What the name in an entry ends with where another program has the same.
+const TWIN: &str = " (AppImage)";
+fn beside(file: &Path) -> [PathBuf; 2] { [".home", ".config"].map(|e| { let mut p = file.as_os_str().to_owned(); p.push(e); p.into() }) }
+/// Whether that's one of those, of this user's own.
+pub fn is_beside(file: &Path, p: &Path) -> bool {
+    // SAFETY: only asks.
+    beside(file).iter().any(|b| b == p) && p.symlink_metadata().is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::geteuid() })
+}
 
 /// What an AppImage says about itself.
 fn look(f: &Path) -> Option<Image> {
@@ -125,7 +180,52 @@ fn within(d: PathBuf) -> impl Iterator<Item = PathBuf> { fs::read_dir(d).into_it
 fn is_named(p: &Path, from: &str) -> bool { p.file_name().is_some_and(|n| n.as_bytes().starts_with(from.as_bytes())) }
 fn ids() -> Vec<String> { within(shelf()).filter(|p| !is_named(p, ".")).filter_map(|p| p.file_name()?.to_str()?.strip_suffix(".note").map(str::to_owned)).collect() }
 /// All that are installed. One that isn't finished yet counts as what it was until its file is there.
-fn all() -> Vec<Kept> { ids().iter().filter_map(|i| { let n = Note::read(i)?; if !n.half || n.now.is_there() { Some(n.now) } else { n.was } }).collect() }
+pub fn all() -> Vec<Kept> { ids().iter().filter_map(|i| { let n = Note::read(i)?; if !n.half || n.now.is_there() { Some(n.now) } else { n.was } }).collect() }
+pub fn get(id: &str) -> Option<Kept> { all().into_iter().find(|k| k.id == id) }
+
+/// One that's installed, for a list of all that is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Seen { pub id: String, pub name: String, pub file: PathBuf, /** Its file is where it was, and still this program. */ pub there: bool, pub version: String, pub size: u64, /** When, in seconds. */ pub time: i64, /** Its menu entry and its icon, if they're there. */ pub menu: Option<PathBuf>, pub icon: Option<PathBuf> }
+/// All of them. One whose file somebody has taken away is there for as long as something else of it is, or nobody could get rid of that.
+pub fn seen() -> Vec<Seen> {
+    let mut v: Vec<Seen> = all().into_iter().filter_map(|mut k| {
+        let there = is_known(&mut k);
+        let (menu, icon) = (matches!(k.menu_state(), State::Own | State::Edited).then(|| k.menu()), k.has_icon().then(|| icons().join(&k.icon)));
+        if !there && menu.is_none() && icon.is_none() { return None; }
+        let time = if k.time > 0 { k.time } else { note(&k.id).metadata().map_or(0, |m| m.mtime()) };
+        Some(Seen { size: if there { k.file().metadata().map_or(0, |m| m.len()) } else { 0 }, file: k.file(), id: k.id, name: k.name, version: k.version, there, time, menu, icon })
+    }).collect();
+    v.sort_by(|a, b| a.id.cmp(&b.id));
+    v
+}
+/// The same as `know`. One that has renewed itself is only looked into once.
+fn is_known(k: &mut Kept) -> bool {
+    /// What a file was like, and its version if it was the program it should be.
+    static KNOWN: std::sync::Mutex<Vec<(String, String, Option<String>)>> = std::sync::Mutex::new(vec![]);
+    if k.is_there() { return true; }
+    let Some(m) = marked(&k.file()) else { return false };
+    let Ok(mut v) = KNOWN.lock() else { return false };
+    if let Some(o) = v.iter().find(|o| o.0 == k.file && o.1 == m) { if let Some(n) = &o.2 { k.version.clone_from(n); } return o.2.is_some(); }
+    let is = k.know();
+    v.retain(|o| o.0 != k.file);
+    v.push((k.file.clone(), m, is.then(|| k.version.clone())));
+    is
+}
+/// Changes with anything about them.
+pub fn stamps() -> Vec<(i64, i64)> {
+    let when = |p: &Path| p.symlink_metadata().map_or((0, 0), |m| (m.mtime(), m.mtime_nsec()));
+    let mut v = all();
+    v.sort_by(|a, b| a.id.cmp(&b.id));
+    v.iter().flat_map(|k| [when(&note(&k.id)), when(&k.file()), when(&k.menu())]).collect()
+}
+/// Where something happens if anything about them changes.
+pub fn folders() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = [shelf(), menus(), place()].into_iter().chain(all().iter().filter_map(|k| Some(k.file().parent()?.into()))).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// The last part of a name like `org.kde.krita` that says something.
 fn last<'a>(stem: &'a str, dull: &[&str]) -> &'a str { stem.rsplit('.').find(|p| !p.is_empty() && !dull.iter().any(|d| p.eq_ignore_ascii_case(d))).unwrap_or(stem) }
 fn short(stem: &str) -> &str { last(stem, &["desktop", "app", "client", "application"]) }
@@ -172,11 +272,12 @@ fn fits(file: &Path, plain: &str) -> bool {
     !n.contains(|c: char| c.is_ascii_digit()) || n.strip_prefix(plain).is_some_and(|r| r.is_empty() || r.strip_prefix('-').is_some_and(|r| r.bytes().all(|b| b.is_ascii_digit()))) || has_own(file)
 }
 /// Some programs keep what's theirs beside their file. That would be lost to them under another name.
-fn has_own(file: &Path) -> bool { [".home", ".config"].iter().any(|e| { let mut p = file.as_os_str().to_owned(); p.push(e); Path::new(&p).symlink_metadata().is_ok() }) }
+fn has_own(file: &Path) -> bool { beside(file).iter().any(|p| p.symlink_metadata().is_ok()) }
 
 /// Whether any program of this user's was started from that file.
 pub fn is_running(file: &Path) -> bool {
-    let Ok(f) = file.canonicalize() else { return false };
+    // One that's gone may still run.
+    let Some(f) = file.canonicalize().ok().or_else(|| Some(file.parent()?.canonicalize().ok()?.join(file.file_name()?))) else { return false };
     let gone = { let mut f = f.clone().into_os_string(); f.push(" (deleted)"); PathBuf::from(f) };
     fs::read_dir("/proc").into_iter().flatten().flatten().filter(|e| e.file_name().as_bytes()[0].is_ascii_digit()).filter_map(|e| fs::read_link(e.path().join("exe")).ok()).any(|e| e == f || e == gone)
 }
@@ -460,7 +561,7 @@ pub fn put(n: &New, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<Kept> {
     if stamp(n.file) != Some(n.stamp) { return Err(No::Changed); }
     sweep();
     let place = place();
-    if let Err(e) = fs::create_dir_all(&place) { return Err(if place.symlink_metadata().is_ok() && !place.is_dir() { No::Place } else { e.into() }); }
+    if let Err(e) = fs::create_dir_all(&place) { return Err(if place.symlink_metadata().is_ok() && !place.is_dir() { No::Place } else if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) { No::Shut } else { e.into() }); }
     let (stem, name, meta) = (stem(n.image, n.path), name(n.image, n.path), n.file.metadata()?);
     // Another window may have been here since.
     let mut old = find(n.image, n.path);
@@ -474,11 +575,12 @@ pub fn put(n: &New, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<Kept> {
         && n.path.parent().is_some_and(|d| is_one(d, &place, true)) && !is_named(n.path, ".");
     let own = stays.then(|| Some(place.join(n.path.file_name()?.to_str()?))).flatten();
     if let Some(l) = &last && own.as_ref() != Some(l) && is_running(l) { return Err(No::Running); }
+    if own.is_none() && !is_open(&place) { return Err(No::Shut); }
     let plain = plain(&name, &stem);
     let free = |n: &str| free(&place, n);
     let file = match (&own, &last) { (Some(f), _) => f.clone(), (_, Some(l)) if l.parent() == Some(&place) && fits(l, &plain) => l.clone(), _ => free(&plain)? };
     let id = match &old { Some(o) => o.id.clone(), None => (1..1000).map(|i| if i == 1 { id(&stem).to_owned() } else { format!("{}-{i}", id(&stem)) }).find(|i| note(i).symlink_metadata().is_err()).ok_or(No::Write)? };
-    let mut k = Kept { id: id.clone(), stem: stem.clone(), name: name.clone(), file: file.to_str().ok_or(No::Write)?.into(), version: n.image.version.clone(), ..Default::default() };
+    let mut k = Kept { id: id.clone(), stem: stem.clone(), name: name.clone(), file: file.to_str().ok_or(No::Write)?.into(), version: n.image.version.clone(), time: std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs() as i64), ..Default::default() };
     let mut rest = Rest(vec![(shelf().join(format!(".{id}.note")), None)]);
     let r = (|| {
         // Beside its place, with a name that nobody else has. Which that is is known before there's anything.
@@ -524,7 +626,7 @@ pub fn put(n: &New, stop: &AtomicBool, tell: &dyn Fn(f32)) -> R<Kept> {
         let shown = |e: &str| crate::formats::entry(e, &crate::formats::lang()).map_or(name.clone(), |e| e.name);
         let title = shown(&n.image.entry);
         let twin = k.menu != format!("{stem}.desktop") || qingqi::apps::installed().iter().any(|a| a.name == title && !(a.file.parent() == Some(&menus()) && a.file.file_name().and_then(|f| f.to_str()).is_some_and(mine)));
-        let text = entry::make(&n.image.entry, &Wanted { file: &k.file, name: &name, more: if twin { " (AppImage)" } else { "" }, icon: &mark, class: &stem });
+        let text = entry::make(&n.image.entry, &Wanted { file: &k.file, name: &name, more: if twin { TWIN } else { "" }, icon: &mark, class: &stem });
         // What the user has changed in it stays, as long as it starts the right one.
         let edited = state == State::Edited && old.as_ref().is_some_and(|o| o.menu == k.menu && o.file == k.file);
         k.menu_sum = if edited { old.as_ref().map_or(String::new(), |o| o.menu_sum.clone()) } else { sum(text.as_bytes()) };
@@ -608,7 +710,8 @@ pub fn remove(k: &Kept, stop: &AtomicBool) -> R<()> {
     let file = k.file();
     // Whatever else is there by now isn't ours. It's the only step that may fail.
     if k.know() { if is_running(&file) { return Err(No::Running); } crate::trash::delete(&file).map_err(|_| No::Trash)?; }
-    if matches!(k.menu_state(), State::Own | State::Edited) { fs::remove_file(k.menu()).ok(); }
+    // What its user has made of the entry can be had again.
+    match k.menu_state() { State::Own => { fs::remove_file(k.menu()).ok(); } State::Edited => { crate::trash::delete(&k.menu()).ok(); } _ => {} }
     if k.has_icon() { fs::remove_file(icons().join(&k.icon)).ok(); }
     fs::remove_file(note(&k.id)).ok();
     refresh();
@@ -751,6 +854,72 @@ pub mod tests {
             cut_off_when_swapped();
             odd_folders(&home);
         }
+        all_of_them(&home);
+        where_they_may_go(&home);
+    }
+    /// What a list of everything has of them, whatever happened to their files.
+    fn all_of_them(home: &Path) {
+        empty();
+        assert!(seen().is_empty());
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+        let (one, two) = (install("1.0", "Foo", ""), install("3.5", "Bar", ""));
+        let of = || seen().into_iter().map(|s| (s.id, s.version, s.there, s.size > 0, s.menu.is_some(), s.icon.is_some())).collect::<Vec<_>>();
+        let whole = |id: &str, v: &str| (id.to_owned(), v.to_owned(), true, true, true, true);
+        assert_eq!(of(), [whole("Bar", "3.5"), whole("Foo", "1.0")]);
+        assert!(seen().iter().all(|s| (now..now + 60).contains(&s.time)) && seen()[1].name == "Foo" && seen()[1].file == one.file());
+        // One of an older simi, which didn't write down when that was.
+        let old = fs::read_to_string(note("Foo")).unwrap().lines().filter(|l| !l.starts_with("time ")).map(|l| format!("{l}\n")).collect::<String>();
+        fs::write(note("Foo"), &old).unwrap();
+        File::options().write(true).open(note("Foo")).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+        assert_eq!((seen()[1].time, get("Foo").unwrap().time), (1_700_000_000, 0));
+        // It has renewed itself, and nobody has to write that down.
+        let was = stamps();
+        fs::write(one.file(), text("1.5", "Foo", "foo")).unwrap();
+        for _ in 0..2 { assert_eq!(of()[1], whole("Foo", "1.5")); }
+        assert!(stamps() != was && fs::read_to_string(note("Foo")).unwrap() == old);
+        // Something else has its place by now.
+        for other in ["theirs".to_owned(), text("9", "Quux", "x")] {
+            fs::write(one.file(), other).unwrap();
+            assert_eq!(of()[1], ("Foo".into(), "1.0".into(), false, false, true, true));
+        }
+        // It was moved away, and then it's there again.
+        fs::write(one.file(), text("1.5", "Foo", "foo")).unwrap();
+        fs::rename(one.file(), home.join("else")).unwrap();
+        assert!(!of()[1].2 && of()[0] == whole("Bar", "3.5"));
+        fs::rename(home.join("else"), one.file()).unwrap();
+        assert_eq!(of()[1], whole("Foo", "1.5"));
+        // What's left of it can go, and then there's nothing to say about it.
+        fs::remove_file(one.file()).unwrap();
+        remove(&get("Foo").unwrap(), &NO).unwrap();
+        assert_eq!((of(), rest()), (vec![whole("Bar", "3.5")], ["applications/org.foo.Bar.desktop", "icons/hicolor/scalable/apps/Bar.svg", "simi/.lock", "simi/Bar.note"].map(str::to_owned).to_vec()));
+        for f in [two.file(), two.menu(), icons().join(&two.icon)] { assert!(!of().is_empty()); fs::remove_file(f).unwrap(); }
+        assert!(of().is_empty() && !folders().is_empty());
+        // Notes that somebody has made up.
+        for s in ["", "stem x\nfile rel\n", "stem x\nfile /etc/passwd\nmenu ../../x\n", "\u{0}"] { fs::write(note("odd"), s).unwrap(); assert!(of().is_empty(), "{s:?}"); }
+        fs::write(note("odd"), "stem x\nname X\nfile /etc/passwd\nversion 1\n").unwrap();
+        assert!(of().is_empty() && get("odd").unwrap().beside().is_empty());
+        empty();
+    }
+    fn where_they_may_go(home: &Path) {
+        let config = qingqi::config_dir().join("simi/config");
+        for (s, want) in [("appimages = ~/B\n", home.join("B")), ("appimages=~/\n", home.join("")), ("x=appimages=/a\n", home.join("AppImages"))] { fs::write(&config, s).unwrap(); assert_eq!(place(), want, "{s}"); }
+        fs::remove_file(&config).unwrap();
+        for p in ["AppImages", "My Apps/a=b"] { let p = home.join(p); assert_eq!(place_of(&said_of(&p)), p); }
+        assert_eq!((said_of(&home.join("AppImages")), said_of(Path::new("/opt/x")), said_of(home)), (String::new(), "/opt/x".into(), home.display().to_string()));
+        // This home is in a folder for what's only there for a while, and so is everything in it.
+        let (d, f) = (home.join("dir"), home.join("file"));
+        fs::create_dir(&d).unwrap();
+        fs::write(&f, "").unwrap();
+        assert_eq!([&d, &f, &home.join("none"), &home.join("a\nb"), &data_dir().join("Trash")].map(|p| odd(p)), [Some(Odd::Fleeting), Some(Odd::File), Some(Odd::Gone), Some(Odd::Name), if data_dir().join("Trash").exists() { Some(Odd::Fleeting) } else { Some(Odd::Gone) }]);
+        assert_eq!((odd(Path::new("/proc")), odd(Path::new("/usr"))), (Some(Odd::Shut), Some(Odd::Shut)));
+        let here = std::env::current_dir().unwrap();
+        if is_open(&here) && !here.starts_with("/tmp") { assert_eq!(odd(&here), None); }
+    }
+    /// One that's installed, with more in its entry.
+    pub fn install(version: &str, name: &str, more: &str) -> Kept {
+        let d = Down::at(qingqi::home().join(format!("down/{name}-{version}.AppImage")), version, name, name);
+        fs::write(&d.path, text(version, name, name) + more).unwrap();
+        Down { file: File::open(&d.path).unwrap(), image: look(&d.path).unwrap(), ..d }.put().unwrap()
     }
     fn one_after_the_other() {
         // The downloaded file becomes the installed one, under a name without a version.
@@ -792,7 +961,7 @@ pub mod tests {
         for _ in 0..2 {
             remove(&k, &NO).unwrap();
             assert_eq!((rest(), tree(&place())), (["icons/hicolor/scalable/apps/foo.svg", "simi/.lock"].map(str::to_owned).to_vec(), vec!["Foo.AppImage.config".to_owned()]));
-            assert_eq!(trash(), ["Foo-1.0.AppImage", "Foo-2.0.AppImage", "Foo-3.0.AppImage", "Foo.AppImage"]);
+            assert_eq!(trash(), ["Foo-1.0.AppImage", "Foo-2.0.AppImage", "Foo-3.0.AppImage", "Foo.AppImage", "foo.desktop"]);
         }
         empty();
 
@@ -922,7 +1091,7 @@ pub mod tests {
             let shut = |d: &Path, on: bool| { fs::create_dir_all(d).unwrap(); fs::set_permissions(d, fs::Permissions::from_mode(if on { 0o500 } else { 0o755 })).unwrap(); };
             for f in [menus(), icons().join("scalable/apps"), place(), shelf()] {
                 shut(&f, true);
-                assert_eq!(d.put().err(), Some(No::Write), "{f:?}");
+                assert_eq!(d.put().err(), Some(if f == place() { No::Shut } else { No::Write }), "{f:?}");
                 shut(&f, false);
                 assert_eq!(both(), before, "{f:?}");
                 assert_eq!(d.path.metadata().unwrap().mode() & 0o777, 0o644);

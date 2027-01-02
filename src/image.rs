@@ -6,6 +6,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use crate::formats::{self, clean};
+use crate::web::Json;
 use qingqi::pictures::Lib;
 use crate::squash::{self, Limit, Squash, Tree};
 use crate::unpack::{Archive, Broken};
@@ -210,6 +211,26 @@ pub fn version_in(name: &str) -> Option<String> {
 /// A file's name without its end.
 pub fn bare(name: &str) -> &str { let n = name.len().wrapping_sub(9); if name.get(n..).is_some_and(|e| e.eq_ignore_ascii_case(".appimage")) { &name[..n] } else { name } }
 
+/// The folder in `~/.config` that a program made with Electron has: what it calls itself, where it says so. None for all others.
+pub fn settings(f: &File) -> Option<String> {
+    let (Kind::Squash, at) = folder(f, front(f)?.end, f.metadata().ok()?.len())? else { return None };
+    let t = &mut Squash::open(f, at)?;
+    let mut all = vec!["resources".to_owned(), "usr/bin/resources".into()];
+    for d in ["usr/lib", "usr/share", "opt"] { all.extend(t.names(d).unwrap_or_default().into_iter().take(64).map(|n| format!("{d}/{n}/resources"))); }
+    let said = all.iter().find_map(|d| packed(t, &format!("{d}/app.asar")).or_else(|| t.file(&format!("{d}/app/package.json"), ENTRY)))?;
+    let j = Json::read(std::str::from_utf8(&said).ok()?)?;
+    j.text("productName").filter(|n| !n.is_empty()).or_else(|| j.text("name")).map(str::to_owned)
+}
+/// The same file in an archive of Electron's: a list of all that's in there comes first, and how long that is before it.
+fn packed(t: &mut dyn Tree, path: &str) -> Option<Vec<u8>> {
+    const LIST: u64 = 16 << 20;
+    let h = t.piece(path, 0, 16)?;
+    let (after, n) = (num(&h, 4, 4)?, num(&h, 12, 4).filter(|n| *n <= LIST)?);
+    let list = Json::read(std::str::from_utf8(&t.piece(path, 16, n as usize)?).ok()?)?;
+    let e = list.get("files")?.get("package.json")?;
+    let n = e.number("size").filter(|n| *n <= ENTRY as f64)?;
+    t.piece(path, e.text("offset")?.parse::<u64>().ok()?.checked_add(after)?.checked_add(8)?, n as usize)
+}
 /// Everything in one that can be read whole.
 pub fn all(f: &File, each: impl FnMut(String, Result<Vec<u8>, String>)) {
     let at = f.metadata().ok().and_then(|m| folder(f, front(f)?.end, m.len()));
@@ -344,6 +365,28 @@ mod tests {
             for k in 0..33 { std::fs::remove_file(d.join(format!("{k}.desktop"))).ok(); }
             std::fs::write(d.join("0.desktop"), "[Desktop Entry]\nName=Foo\nIcon=foo\n").unwrap();
             for (k, n) in ["foo.png", "foo.svg", ".DirIcon"].into_iter().enumerate() { if i == 0 { link(&format!("{k}-0"), n); } }
+        }
+    }
+    /// Its list names everything in there, and what it says itself may be far behind that.
+    #[test]
+    fn what_electron_calls_its_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("AppDir");
+        let asar = |list: &str, rest: &[u8]| { let n = list.len() as u32; let room = n.next_multiple_of(4); [&4u32.to_le_bytes()[..], &(room + 8).to_le_bytes(), &(room + 4).to_le_bytes(), &n.to_le_bytes(), list.as_bytes(), &vec![0; (room - n) as usize], rest].concat() };
+        let own = br#"{"name":"@foo/pad-desktop","version":"1"}"#;
+        let far = 400_001;
+        let list = format!(r#"{{"files":{{"node_modules":{{"files":{{"package.json":{{"size":3,"offset":"0"}}}}}},"package.json":{{"size":{},"offset":"{far}"}}}}}}"#, own.len());
+        let data = [&(0..far).map(|i| (i * 7 % 251) as u8).collect::<Vec<_>>()[..], own, b"more"].concat();
+        for (at, body, want) in [("resources/app.asar", asar(&list, &data), Some("@foo/pad-desktop")), ("usr/lib/foo/resources/app.asar", asar(&list, &data), Some("@foo/pad-desktop")), ("resources/app/package.json", br#"{"name":"a","productName":"A b"}"#.to_vec(), Some("A b")), ("resources/app.asar", asar(&list, &data[..far]), None), ("resources/app.asar", b"no".to_vec(), None), ("resources/app.asar", asar("{}", b""), None), ("x", vec![], None)] {
+            std::fs::remove_dir_all(&d).ok();
+            std::fs::create_dir_all(d.join(at).parent().unwrap()).unwrap();
+            std::fs::write(d.join(at), body).unwrap();
+            for how in [&["zstd"][..], &["gzip", "-b", "4096"], &["gzip", "-no-fragments"]] {
+                let Some(b) = packed(&d, how) else { continue };
+                let mut f = tempfile::tempfile().unwrap();
+                f.write_all(&b).unwrap();
+                assert_eq!((settings(&f).as_deref(), crate::read::settings(&f).as_deref()), (want, want), "{at} {how:?}");
+            }
         }
     }
     #[test]

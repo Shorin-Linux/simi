@@ -38,8 +38,8 @@ use std::sync::{Arc, Mutex};
 
 /// More would only be faster if many threads asked for memory all the time.
 const HEAPS: i32 = 2;
-/// The window, until it's closed. It may come to the front with the token.
-pub fn run(token: Option<String>) {
+/// The window, until it's closed. It may come to the front with the token. `gone`: an AppImage that's asked about right away.
+pub fn run(token: Option<String>, gone: Option<String>) {
     // Nobody else of this user's may look over our shoulder.
     // SAFETY: only tells the kernel.
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0); }
@@ -69,7 +69,9 @@ pub fn run(token: Option<String>) {
         if token.is_some() { w.activate(token.as_deref()); }
         // What was sent before there was one.
         w.waker().wake();
-        state::Manager::new(theme, s.prefs, pics, w.waker(), (s.to, s.from), (Some(s.work), Some(s.lanes)), s.cache, began)
+        let mut m = state::Manager::new(theme, s.prefs, pics, w.waker(), (s.to, s.from), (Some(s.work), Some(s.lanes)), s.cache, began);
+        m.first = gone;
+        m
     });
     // The window is gone, but what was asked for is still done.
     let (mut fine, mut say): (Vec<String>, Vec<String>) = (vec![], vec![]);

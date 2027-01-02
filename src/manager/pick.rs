@@ -52,7 +52,7 @@ impl Manager {
         match (self.stock.has(i), self.danger(i)) {
             // What programs run on goes once none of them needs it any more.
             (Some(_), _) if i >= PARTS => vec![],
-            (Some(o), _) => std::iter::once(does("remove", tr("Uninstall", "卸载"), Kindly::Red, Act::Remove)).chain(o.entry.is_some().then(|| does("start", tr("Open", "打开"), Kindly::Plain, Act::Start))).collect(),
+            (Some(o), _) => std::iter::once(does("remove", tr("Uninstall", "卸载"), Kindly::Red, Act::Remove)).chain(o.can_start().then(|| does("start", tr("Open", "打开"), Kindly::Plain, Act::Start))).collect(),
             (None, Some(_)) => vec![does("install", tr("Install anyway", "仍然安装"), Kindly::Red, Act::Install)],
             _ => vec![does("install", tr("Install", "安装"), Kindly::Main, Act::Install)],
         }

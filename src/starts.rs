@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use qingqi::apps::{App, Busy, Focus, Started, installed};
+use qingqi::lang::tr;
 
 /// Does it away from the window's thread, as the compositor is asked first. `then` hears once it's on its way.
 pub fn start(focus: &Focus, f: impl FnOnce(&Focus) -> Result<Started, String> + Send + 'static, then: impl FnOnce(Result<Started, String>) + Send + 'static) {
@@ -18,6 +19,14 @@ pub fn program(entry: &Path, focus: &Focus) -> Result<Started, String> {
     let name = std::fs::read_to_string(entry).ok().and_then(|s| crate::formats::entry(&s, &crate::formats::lang())).map_or(String::new(), |e| e.name);
     focus.open_with(&App { id, name, icon: String::new(), file: entry.into(), mimes: vec![] }, &[])
 }
+
+/// An AppImage without a menu entry.
+pub fn image(file: &Path, name: &str, focus: &Focus) -> Result<Started, String> {
+    if !file.exists() { return Err(tr("File not found", "文件不存在").into()); }
+    focus.spawn(Command::new(file).env("DESKTOPINTEGRATION", "1").current_dir(qingqi::home()), name)
+}
+/// Asks whether an AppImage is to go, in the window where all of them are.
+pub fn uninstall(id: &str, focus: &Focus) -> Result<Started, String> { focus.spawn(Command::new("/proc/self/exe").args(["--uninstall", id]), "") }
 
 /// A page on the web, with the user's browser.
 pub fn page(url: String, focus: &Focus) { start(focus, move |f| f.spawn(Command::new("gio").args(["open", &url]), ""), |_| {}); }

@@ -181,9 +181,15 @@ fn gather(cache: &Path, aur: Aur) -> bool {
 
 /// Tells when something was installed or removed, by whomever. It only sleeps meanwhile.
 pub fn watch(changed: impl Fn() + Send + 'static) -> Watcher {
-    let w = Watcher::new(move |_| changed());
+    let it = std::sync::Arc::new(std::sync::OnceLock::<Watcher>::new());
+    let own = it.clone();
+    // AppImages may be somewhere else by now. What's watched already stays as it is.
+    let w = Watcher::new(move |_| { if let Some(w) = own.get() { for d in crate::home::folders() { w.add(&d); } } changed(); });
+    it.set(w.clone()).ok();
     w.add(Path::new(own::PACMAN));
-    for d in super::gather::flatpaks() { w.add(&d); }
+    // Some may be on a disk that takes its time.
+    let all = w.clone();
+    std::thread::spawn(move || for d in super::gather::flatpaks().into_iter().chain(crate::home::folders()) { all.add(&d); });
     w
 }
 

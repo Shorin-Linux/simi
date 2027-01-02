@@ -30,6 +30,12 @@ simi [选项] [软件包]
 
 系统语言为中文时，界面显示中文，其他语言显示英文。单独改变 simi 的语言，用 `LANGUAGE` 启动，例如 `LANGUAGE=en simi`。
 
+## AppImage
+
+双击下载的 AppImage 可以安装，安装后的程序放在 `~/AppImages`，位置可以在设置里更改，已安装的留在原来的位置。
+
+simi 安装的 AppImage 会出现在已安装列表里。卸载时，程序文件和选中的残留文件会移入回收站。不是由 simi 安装的 AppImage 不会列出，双击安装后即可管理。
+
 ## 配置文件
 
 设置保存在 `~/.config/simi/config`，AI 供应商的密钥保存在 `~/.config/simi/keys`，只有你能读取。
@@ -37,8 +43,6 @@ simi [选项] [软件包]
 下面几项只能在 `~/.config/simi/config` 里设置，每行一个：
 
 ```ini
-# 存放 AppImage 的文件夹，默认为 ~/AppImages
-appimages=~/Apps
 # 软件列表隔多少小时更新一次，默认为 24
 list-hours=6
 # 不检查 -git 软件包的更新

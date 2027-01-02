@@ -22,7 +22,7 @@ use crate::image::{Fuse, Image};
 use crate::install::{Doing, Job, News, Why};
 use crate::pacman::Trouble;
 use crate::look::Look;
-use crate::view::{self, El, Face, LARGE, Pen, Plain, SIZE, SMALL, ahead, at_work, behind, failed, installed, installing, why, words};
+use crate::view::{self, El, Face, LARGE, Pen, Plain, SIZE, SMALL, at_work, behind, failed, installed, installing, why, words};
 use crate::{entry, formats, starts, turn};
 
 /// What's installed of the same program.
@@ -33,7 +33,7 @@ pub enum Now { Nothing, /** The very same. */ This(Kept), /** Another version, i
 enum Aim { Put, Run, Open, Remove }
 #[derive(Clone, PartialEq, Debug)]
 enum Scene {
-    Reading, /** It can be dragged. */ Ask, /** It's installed: since just now, or since before. */ Here(bool), Gone,
+    Reading, /** It can be dragged. */ Ask, /** It's installed: since just now, or since before. */ Here(bool),
     /** What's missing. */ Fuse, /** That's being installed. */ Getting(Option<Doing>, f32, bool), /** An installation before was cut off. */ Left,
     /** It's running. */ Quit, /** It takes longer than usual, mostly since it's copied. */ Busy,
     /** It can't be used at all. */ Bad(&'static str), /** Why, and whether it may work another time. */ Failed(String, String, bool),
@@ -96,7 +96,7 @@ fn is_in_terminal(i: &Image) -> bool { entry::get(&i.entry, "Terminal").as_deref
 /// Why it couldn't be put into its place, or taken away.
 pub fn reason(n: No) -> String {
     let folder = || home::place().file_name().unwrap_or_default().to_string_lossy().into_owned();
-    match n { No::Space => words(&Trouble::Space), No::Changed => tr("The file has changed, open it again", "文件已有变化，请重新打开").into(), No::Place => trf!("“{}” isn't a folder", "“{}”不是文件夹", folder()), No::Still => trf!("Files in “{}” can't be run", "“{}”中的文件不能运行", folder()), No::Trash => tr("Couldn't move it to Trash", "无法移到回收站").into(), No::Running => tr("Please quit the running program first", "请先退出正在运行的程序").into(), No::Write | No::Stopped => words(&Trouble::Write) }
+    match n { No::Space => words(&Trouble::Space), No::Changed => tr("The file has changed, open it again", "文件已有变化，请重新打开").into(), No::Place => trf!("“{}” isn't a folder", "“{}”不是文件夹", folder()), No::Shut => trf!("No permission to write to “{}”", "没有“{}”文件夹的写入权限", folder()), No::Still => trf!("Files in “{}” can't be run", "“{}”中的文件不能运行", folder()), No::Trash => tr("Couldn't move it to Trash", "无法移到回收站").into(), No::Running => tr("Please quit the running program first", "请先退出正在运行的程序").into(), No::Write | No::Stopped => words(&Trouble::Write) }
 }
 
 /// Whether two files are the same, by their sizes and both ends. What a folder in a file has inside is listed at its end.
@@ -206,9 +206,9 @@ impl App {
         match a {
             Aim::Put => self.put(),
             Aim::Remove => {
+                // What it leaves behind is asked about there.
                 let Now::This(k) = s.now.clone() else { return };
-                let stop = Arc::new(AtomicBool::new(false));
-                self.start(stop.clone(), move |_| Msg::Put(home::remove(&k, &stop).map(|()| k)));
+                self.leave_for(move |f| starts::uninstall(k.id(), f));
             }
             Aim::Open => {
                 let Now::This(k) = s.now.clone() else { return };
@@ -250,16 +250,14 @@ impl App {
         if let Some((_, h, _)) = s.job.take() { h.join().ok(); }
         // First it has to arrive.
         if s.drop.is_some_and(|d| d.0.elapsed().as_secs_f32() < FLY) { s.came = Some(r); return; }
-        let (aim, name) = (s.aim, s.name.clone());
+        let name = s.name.clone();
         match r {
-            Ok(_) if aim == Aim::Remove => self.show(Scene::Gone),
             Ok(k) => { s.now = Now::This(k); self.icons = qingqi::icons::Icons::new(&self.theme.icon_theme); self.show(Scene::Here(true)); }
             Err(No::Running) => self.show(Scene::Quit),
             Err(No::Stopped) => self.show(Scene::Ask),
             Err(n) => {
                 let again = n != No::Changed;
-                let title = if aim == Aim::Remove { let n = ahead(&name); trf!("Couldn't uninstall {name}", "{n}卸载失败") } else { failed(&name) };
-                self.fail(title, reason(n), again);
+                self.fail(failed(&name), reason(n), again);
             }
         }
     }
@@ -322,7 +320,7 @@ impl App {
             Scene::Getting(..) => vec![],
             Scene::Ask => vec![(tr("Run", "直接运行"), false, Act::Run, true)],
             Scene::Here(new) => (!new).then_some((tr("Uninstall", "卸载"), false, Act::Remove, s.job.is_none())).into_iter().chain([close, (tr("Open", "打开"), true, Act::Open, true)]).collect(),
-            Scene::Gone | Scene::Bad(_) | Scene::Failed(.., false) => vec![close],
+            Scene::Bad(_) | Scene::Failed(.., false) => vec![close],
             Scene::Fuse => vec![leave, again(tr("Install", "安装"))], Scene::Left => vec![leave, again(tr("Continue", "继续"))],
             Scene::Failed(.., true) if !self.lines.is_empty() => vec![(tr("View log", "查看日志"), false, Act::Log, true), leave, again(tr("Retry", "重试"))],
             Scene::Quit | Scene::Failed(.., true) => vec![leave, again(tr("Retry", "重试"))],
@@ -457,7 +455,7 @@ impl App {
                 return v.child(el().key(CARRY)).child(p.buttons(self.stage_buttons()));
             }
             Scene::Reading => Plain { face: Face::Large, title: self.file_name.clone(), note: String::new(), file: true },
-            Scene::Here(_) => of(Face::Large, installed(&s.name), s.image.version.clone()), Scene::Gone => of(Face::Large, { let (name, n) = (&s.name, ahead(&s.name)); trf!("{name} was uninstalled", "{n}已卸载") }, String::new()),
+            Scene::Here(_) => of(Face::Large, installed(&s.name), s.image.version.clone()),
             Scene::Fuse => of(Face::Large, trf!("This needs {} to run", "需要安装 {} 才能运行", s.tool), String::new()),
             Scene::Left => of(Face::Sign, words(&Trouble::Left), tr("Install it anyway?", "是否仍要安装？").into()),
             Scene::Quit => of(Face::Large, { let (name, n) = (&s.name, behind(&s.name)); trf!("Please quit {name} first", "请先退出{n}") }, String::new()),
@@ -506,7 +504,7 @@ mod tests {
         s.on().job = Some((Arc::default(), std::thread::spawn(|| ()), Instant::now()));
         assert!(can(&s).is_empty() && s.allows(Act::Leave));
         // Enter doesn't stop what's at work.
-        for (scene, main) in [(Scene::Reading, false), (Scene::Busy, false), (Scene::Getting(None, 0.0, true), false), (Scene::Gone, true)] {
+        for (scene, main) in [(Scene::Reading, false), (Scene::Busy, false), (Scene::Getting(None, 0.0, true), false), (Scene::Bad("x"), true)] {
             s.on().scene = scene;
             let a = s.stage_main();
             assert_eq!(s.allows(a), main);

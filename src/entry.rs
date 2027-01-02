@@ -155,6 +155,14 @@ const REMOVE: &str = "simi-uninstall";
 
 /// Whether an entry still starts this file, whatever else somebody has changed in it.
 pub fn is_for(s: &str, file: &str) -> bool { let w = place(file); parts(s).iter().any(|p| p.0 == "Desktop Entry" && p.1.iter().any(|l| l.0 == "Exec" && l.1.contains(&w))) }
+/// Whether it's this very file that an entry starts, and not only something that's told of it: then it's false. None if it has nothing to do with it.
+pub fn starts(s: &str, file: &str) -> Option<bool> {
+    let w: Vec<String> = words(&get(s, "Exec")?)?.iter().map(|w| w.replace("%%", "%")).collect();
+    let mut v = &w[..];
+    if let [e, r @ ..] = v && matches!(&**e, "env" | "/usr/bin/env") { v = r; while let [e, r @ ..] = v && e != file && is_set(e).is_some() { v = r; } }
+    if let [a, b, c, r @ ..] = v && [a, b, c] == ["nice", "-n", "0"] { v = r; }
+    if v.first().is_some_and(|p| p == file) { Some(true) } else { w.iter().any(|p| p == file).then_some(false) }
+}
 /// A key of the entry itself.
 pub fn get(s: &str, k: &str) -> Option<String> { parts(s).into_iter().find(|p| p.0 == "Desktop Entry")?.1.into_iter().find(|l| l.0 == k).map(|l| l.1) }
 
@@ -164,6 +172,12 @@ mod tests {
     fn w<'a>(file: &'a str) -> Wanted<'a> { Wanted { file, name: "x", more: "", icon: "i", class: "c" } }
     fn exec(own: &str) -> String { get(&make(&format!("[Desktop Entry]\nName=a\nExec={own}\n"), &w("/a b/X.AppImage")), "Exec").unwrap() }
 
+    #[test]
+    fn starts_it_or_is_told_of_it() {
+        for (e, want) in [("/a/X", Some(true)), ("/a/X --hidden %U", Some(true)), ("env A=1 B=2 /a/X", Some(true)), ("/usr/bin/env /a/X", Some(true)), ("\"/a/X\" x", Some(true)), ("env A=1 nice -n 0 /a/X", Some(true)), ("/b/save --but /a/X", Some(false)), ("gamemoderun /a/X", Some(false)), ("sh -c \"/b/s; /a/X\"", None), ("/b/s /a/X.sum", None), ("/a/X-Next", None), ("", None), ("\"/a/X", None)] { assert_eq!(starts(&format!("[Desktop Entry]\nExec={e}\n"), "/a/X"), want, "{e}"); }
+        // Whatever we write ourselves starts it.
+        for f in ["/a b/X%20.AppImage", "/a=b/X.AppImage", "/a/$X`\\\"'.AppImage"] { assert_eq!(starts(&make("[Desktop Entry]\nName=a\nExec=a %U\n", &w(f)), f), Some(true), "{f}"); }
+    }
     #[test]
     fn starts_our_file() {
         let own = "env DESKTOPINTEGRATION=1 \"/a b/X.AppImage\"";

@@ -91,14 +91,17 @@ fn main() {
     qingqi::set_name("simi");
     // Before there are threads, or programs that would find it too.
     let token = qingqi::apps::own_token();
-    let Some(mut a) = std::env::args_os().nth(1) else { return manager::run(token) };
+    let Some(mut a) = std::env::args_os().nth(1) else { return manager::run(token, None) };
     match a.to_str() {
         Some("-h" | "--help") => { use std::io::Write; std::io::stdout().write_all(HELP.get().as_bytes()).ok(); return }
         Some("--read") => return read::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
         Some("--list") => return read::serve_list(),
+        Some("--settings") => return read::serve_settings(),
         Some("--gather") => return manager::gather::serve(&std::env::args_os().nth(2).unwrap_or_default().to_string_lossy()),
         Some("--sift") => return manager::fetch::sift(),
-        Some("--choose") => return manager::choose::serve(),
+        Some("--choose") => return manager::choose::serve(std::env::args_os().nth(2).is_some()),
+        // Asks whether that one is to go, in the window where all of them are.
+        Some("--uninstall") => return manager::run(token, std::env::args_os().nth(2).map(|i| i.to_string_lossy().into_owned())),
         Some("--spare") => std::process::exit(spare::serve(std::env::args().skip(2))),
         Some("--drop") => std::process::exit(spare::drop(std::env::args().skip(2))),
         Some("--pictures") => return pictures::serve(true, |_| None),
@@ -106,7 +109,7 @@ fn main() {
         Some("--icon") => { shut::shut_in(shut::Needs::Nothing); return pictures::serve(true, |_| None) }
         Some("--thumbnail") => std::process::exit(thumb::make(std::env::args_os().skip(2)).map_or(1, |()| 0)),
         Some("-V" | "--version") => return println!("simi {}", option_env!("SIMI_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))),
-        Some("--") => { let Some(f) = std::env::args_os().nth(2) else { return manager::run(token) }; a = f; }
+        Some("--") => { let Some(f) = std::env::args_os().nth(2) else { return manager::run(token, None) }; a = f; }
         _ if a.as_encoded_bytes().starts_with(b"-") => { eprintln!("{}", trf!("simi: no such option: {}\nSee simi --help for the usage.", "simi: 没有这个选项：{}\n用 simi --help 查看用法。", a.to_string_lossy())); std::process::exit(2) }
         _ => {}
     }

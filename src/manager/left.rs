@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 
-use crate::pacman::Local;
+use crate::home::{self, Kept};
+use crate::pacman::{self, Local, read_text};
 
 /// Something it has written: where, how many bytes, and whether it's called just like the program.
 #[derive(Clone, PartialEq, Debug)]
@@ -26,6 +27,8 @@ const PLACES: [&str; 6] = [".config", ".cache", ".local/share", ".local/state", 
 const ANYBODYS: &str = " linux arch tool tools client app apps desktop the and for with gnu gtk qt git bin lib libs x86 wine proton official unofficial free open source software program launcher manager viewer player editor plugin plugins theme themes common core data config cache shared update updater browser terminal music video image images photo photos office mail calendar notes files file system user users org com net io github gitlab electron python node java default main test ";
 /// What packages have at their end that says nothing about the program.
 const ENDS: [&str; 18] = ["-git", "-bin", "-appimage", "-electron", "-wayland", "-qt", "-gtk", "-nightly", "-beta", "-dev", "-stable", "-desktop", "-app", "-cli", "-gui", "-cn", "-fresh", "-still"];
+/// Those of them that say it's another edition, which may be there beside the usual one.
+const EDITIONS: [&str; 3] = ["-nightly", "-beta", "-dev"];
 /// At least so long is a name that something else may begin with.
 const LONG: usize = 4;
 /// No more than so many are shown. The largest home has fewer.
@@ -33,16 +36,18 @@ const MOST: usize = 40;
 
 /// What a program goes by: its package's names, and those of its menu entries. In small letters.
 #[derive(Clone, Default, Debug, PartialEq)]
-pub struct Names(Vec<String>);
+pub struct Names(Vec<String>, /** What's called like it at first has to go on with something that's no letter, and another edition is another program. */ bool, /** What the other editions may go by. */ Vec<String>);
 impl Names {
     fn add(&mut self, n: &str) {
         let n = n.trim().to_lowercase().replace(' ', "-");
-        let mut n = n.as_str();
+        let (mut n, mut perhaps) = (n.as_str(), false);
         loop {
-            if n.chars().count() > 1 && !n.starts_with('.') && !n.contains('/') && !ANYBODYS.contains(&format!(" {n} ")) && !self.0.iter().any(|o| o == n) { self.0.push(n.into()); }
-            match ENDS.iter().find_map(|e| n.strip_suffix(e)) { Some(r) => n = r, None => return }
+            let v = if perhaps { &mut self.2 } else { &mut self.0 };
+            if n.chars().count() > 1 && !n.starts_with('.') && !n.contains('/') && !ANYBODYS.contains(&format!(" {n} ")) && !v.iter().any(|o| o == n) { v.push(n.into()); }
+            match ENDS.iter().find_map(|e| Some((n.strip_suffix(e)?, e))) { Some((r, e)) => { n = r; perhaps |= self.1 && EDITIONS.contains(e); } None => return }
         }
     }
+    fn all(self) -> impl Iterator<Item = String> { self.0.into_iter().chain(self.2) }
     pub fn package(&mut self, name: &str) { self.add(name); }
     /// A menu entry, by its file's name and what's in it.
     pub fn entry(&mut self, file: &str, text: &str) {
@@ -56,13 +61,20 @@ impl Names {
     }
     /// Whether something with this name is this program's: surely, perhaps, or not.
     fn fits(&self, file: &str) -> Option<bool> {
-        let n = file.trim_start_matches('.').to_lowercase().replace(' ', "-");
-        let n = n.trim_end_matches(".desktop");
-        // How settings that are one file are called.
-        let root = ["rc", ".conf", ".ini", ".json", ".toml", ".yaml", ".yml", ".cfg", ".config", ".log", ".db"].iter().find_map(|e| n.strip_suffix(e)).unwrap_or(n);
-        if self.0.iter().any(|o| o == n || o == root) { return Some(true); }
-        self.0.iter().any(|o| o.len() >= LONG && n.starts_with(o.as_str())).then_some(false)
+        let (n, root) = called(file);
+        let n = n.as_str();
+        if self.0.iter().any(|o| *o == n || *o == root) { return Some(true); }
+        if self.2.iter().any(|o| *o == n || *o == root) { return Some(false); }
+        self.0.iter().any(|o| o.len() >= LONG && n.strip_prefix(o.as_str()).is_some_and(|r| !self.1 || !r.starts_with(char::is_alphanumeric))).then_some(false)
     }
+}
+
+/// What a file or a folder there is called, and the same without what settings that are one file have at their end.
+fn called(file: &str) -> (String, String) {
+    let n = file.trim_start_matches('.').to_lowercase().replace(' ', "-");
+    let n = n.trim_end_matches(".desktop");
+    let root = ["rc", ".conf", ".ini", ".json", ".toml", ".yaml", ".yml", ".cfg", ".config", ".log", ".db"].iter().find_map(|e| n.strip_suffix(e)).unwrap_or(n);
+    (n.into(), root.into())
 }
 
 /// Whether that's something of the user's own that may go: nothing that's protected, nothing that leads elsewhere, on the way there or itself, and nothing another disk is at.
@@ -116,9 +128,8 @@ pub fn find(home: &Path, own: &Names, others: &HashSet<String>, stop: &AtomicBoo
         let Some(n) = name.to_str().filter(|n| !dots || n.starts_with('.')) else { continue };
         let Some(sure) = own.fits(n) else { continue };
         // Another program goes by that name as well, or by a longer one that fits better.
-        let small = n.trim_start_matches('.').to_lowercase().replace(' ', "-");
-        let small = small.trim_end_matches(".desktop");
-        if others.contains(small) || !sure && others.iter().any(|o| o.len() >= LONG && small.starts_with(o.as_str()) && !own.0.iter().any(|w| w.starts_with(o.as_str()))) { continue; }
+        let (small, root) = called(n);
+        if others.contains(&small) || others.contains(&root) || !sure && others.iter().any(|o| o.len() >= LONG && small.starts_with(o.as_str()) && !own.0.iter().any(|w| w.starts_with(o.as_str()))) { continue; }
         if is_fair(home, &e.path()) { v.push((e.path(), sure)); }
     };
     for p in PLACES { look(&home.join(p), false); }
@@ -143,6 +154,64 @@ pub fn names(l: &Local) -> Names {
     for e in crate::pacman::entries(&l.name, &l.version) { if let Some(f) = e.file_name().and_then(|f| f.to_str()) { n.entry(f, &crate::pacman::read_text(&e).unwrap_or_default()); } }
     n
 }
+/// What AppImages that are installed go by.
+pub fn images() -> HashSet<String> { home::all().iter().flat_map(|k| image(k, false).all()).collect() }
+/// What an AppImage goes by. `all`: also by what it says itself, which it has to be opened for.
+fn image(k: &Kept, all: bool) -> Names {
+    let mut n = Names(vec![], true, vec![]);
+    for (f, text) in k.entries(all) { n.entry(&f, &text); }
+    n
+}
+/// A name that Electron makes a folder of: who it's from, if it says so, and what it's called.
+fn folder(s: &str) -> Option<(Option<&str>, &str)> {
+    let fine = |s: &&str| !s.is_empty() && !s.starts_with('.') && !s.contains(['/', '\\']) && !s.chars().any(char::is_control);
+    match s.split_once('/') { Some((by, n)) => Some((Some(by).filter(|b| b.strip_prefix('@').is_some_and(|b| fine(&b))), Some(n).filter(fine)?)).filter(|f| f.0.is_some()), None => Some((None, Some(s).filter(fine)?)) }
+}
+/// What an AppImage has left. Nobody lists its files, and everybody can call one as they like. So whatever any other program could go by isn't its own: packages, other AppImages, what's in the menu, and what can be run.
+pub fn of_image(home: &Path, k: &Kept, stop: &AtomicBool) -> Vec<Left> {
+    let (mut own, mut theirs) = (image(k, true), Names::default());
+    let mut others = others(&pacman::locals(), &[]);
+    let said = k.settings();
+    let mut taken = false;
+    for o in home::all().iter().filter(|o| o.id() != k.id()) {
+        others.extend(image(o, true).all());
+        let s = o.settings();
+        taken |= s.is_some() && s == said;
+        if let Some((None, n)) = s.as_deref().and_then(folder) { theirs.add(n); }
+    }
+    let files = |d: PathBuf| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path());
+    // What starts it is its own, whatever that's called. Ours goes anyway.
+    let mut starts: Vec<(PathBuf, bool)> = vec![];
+    for d in qingqi::data_dirs().into_iter().map(|d| d.join("applications")).chain([home.join(PLACES[5])]) {
+        for f in files(d).filter(|f| f.extension().is_some_and(|e| e == "desktop")) {
+            let (Some(text), Some(n)) = (read_text(&f), f.file_name().and_then(|n| n.to_str())) else { continue };
+            match k.is_started_by(&text) { Some(sure) => if f != k.menu() { starts.push((f, sure)); }, None if f == k.menu() => {} None => theirs.entry(n, &text) }
+        }
+    }
+    starts.extend(files(home.join(PLACES[4])).filter_map(|f| { let sure = k.is_started_by(&read_text(&f)?)?; Some((f, sure)) }));
+    let file = k.file();
+    for d in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).chain(["/usr/bin".into(), "/usr/local/bin".into(), home.join(".local/bin"), home.join(".cargo/bin"), home.join("bin")]).collect::<HashSet<_>>() {
+        others.extend(files(d).filter(|f| !(f.read_link().is_ok_and(|t| t == file) || f.is_symlink() && f.canonicalize().is_ok_and(|f| f == file))).filter_map(|f| Some(f.file_name()?.to_str()?.to_lowercase())));
+    }
+    others.extend(theirs.0);
+    let said = said.as_deref().and_then(folder).filter(|_| !taken);
+    if let Some((None, n)) = said { own.add(n); }
+    // While it runs it's somewhere else, and some have themselves started from there.
+    let is_own = |p: &Path| !(p.starts_with(home.join(PLACES[4])) || p.starts_with(home.join(PLACES[5]))) || read_text(p).is_some_and(|t| t.contains("/.mount_"));
+    let mut v = find(home, &own, &others, stop);
+    v.retain(|l| is_own(&l.path) && l.path != k.menu() && !starts.iter().any(|s| s.0 == l.path));
+    let m = mounts();
+    // The same program may be there as a package too, with the same folder.
+    let alone = !own.0.iter().any(|n| others.contains(n)) && !said.is_some_and(|(_, n)| others.contains(&called(n).0));
+    let named = if let Some((Some(by), n)) = said { [".config", ".cache"].map(|d| home.join(d).join(by).join(n)).to_vec() } else { vec![] };
+    let more = starts.into_iter().chain(named.into_iter().map(|p| (p, alone))).filter(|(p, _)| is_fair(home, p)).chain(k.beside().into_iter().map(|p| (p, false)));
+    v.extend(more.filter(|(p, _)| is_whole(p, &m, stop)).map(|(path, sure)| Left { size: crate::trash::total_size(&path, stop).0, path, sure }));
+    // Its user may have put the file somewhere else, and goes on with all of that there.
+    if !k.clone().know() { for l in &mut v { l.sure = false; } }
+    v.sort_by(|a, b| b.sure.cmp(&a.sure).then_with(|| a.path.cmp(&b.path)));
+    v.dedup_by(|a, b| a.path == b.path);
+    v
+}
 /// What flatpak keeps for a program.
 pub fn of_flat(home: &Path, id: &str, stop: &AtomicBool) -> Vec<Left> {
     let path = home.join(".var/app").join(id);
@@ -150,12 +219,12 @@ pub fn of_flat(home: &Path, id: &str, stop: &AtomicBool) -> Vec<Left> {
     vec![Left { size: crate::trash::total_size(&path, stop).0, path, sure: true }]
 }
 
-/// Puts them into the trash, each looked at once more. How many couldn't be.
-pub fn away(home: &Path, v: &[PathBuf], log: &dyn Fn(&str)) -> usize {
+/// Puts them into the trash, each looked at once more. How many couldn't be. `image`: the AppImage they're of, which may have some beside it.
+pub fn away(home: &Path, v: &[PathBuf], image: Option<&Path>, log: &dyn Fn(&str)) -> usize {
     v.iter().filter(|p| {
         // Gone already is as good.
         if p.symlink_metadata().is_err() { return false; }
-        let r = if is_fair(home, p) && is_whole(p, &mounts(), &AtomicBool::new(false)) { crate::trash::delete(p).map(|_| ()).map_err(|e| e.to_string()) } else { Err("?".into()) };
+        let r = if (is_fair(home, p) || image.is_some_and(|f| home::is_beside(f, p))) && is_whole(p, &mounts(), &AtomicBool::new(false)) { crate::trash::delete(p).map(|_| ()).map_err(|e| e.to_string()) } else { Err("?".into()) };
         log(&crate::formats::clean(&format!("trash: {}{}", p.display(), r.as_ref().err().map_or(String::new(), |e| format!(": {e}")))));
         r.is_err()
     }).count()
@@ -213,8 +282,74 @@ mod tests {
         std::os::unix::fs::symlink(h.join("Documents"), h.join(".cache")).unwrap();
         put(&h, "Documents/krita/x");
         assert!(!ok(".config/krita") && !ok(".cache/krita") && find(&h, &named(&["krita"]), &HashSet::new(), &AtomicBool::new(false)).is_empty());
-        assert_eq!(away(&h, &[h.join(".ssh"), h.join(".config/krita"), h.join("gone")], &|_| {}), 2);
+        assert_eq!(away(&h, &[h.join(".ssh"), h.join(".config/krita"), h.join("gone")], None, &|_| {}), 2);
         assert!(h.join(".ssh/id").exists() && h.join("Documents/krita/x").exists());
+    }
+    #[test]
+    fn what_an_appimage_leaves() {
+        let (_d, h) = home();
+        let o = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "manager::left::tests::inside", "--ignored", "--nocapture"]).env("SIMI_HOME", &h).env("HOME", &h).env("XDG_DATA_HOME", h.join(".local/share")).env("XDG_CONFIG_HOME", h.join(".config")).env("XDG_DATA_DIRS", h.join("system")).env("PATH", format!("{}:/usr/bin", h.join("path").display())).env("LANG", "C").output().unwrap();
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("1 passed"), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    }
+    #[test]
+    #[ignore = "run by what_an_appimage_leaves"]
+    fn inside() {
+        let Some(h) = std::env::var_os("SIMI_HOME").map(PathBuf::from) else { return };
+        let no = AtomicBool::new(false);
+        let k = home::tests::install("1.0", "Foo Pad", "X-Settings=@foo/pad-desktop\n");
+        let (app, starts) = (k.file(), format!("[Desktop Entry]\nType=Application\nName=x\nExec={} --hidden\n", k.file().display()));
+        let text = |p: &str, s: &str| { put(&h, p); std::fs::write(h.join(p), s).unwrap(); };
+        for f in [".config/Foo Pad/a", ".cache/foo-pad/a", ".config/foo-pad-updater/a", ".config/foo-padding/a", ".config/foo/a", ".config/pad/a", ".config/@foo/pad-desktop/a", ".config/@foo/other/a", ".local/share/org.foo.foo-pad/a", "AppImages/Foo-Pad.AppImage.home/a", "AppImages/Foo-Pad.AppImage.config", "Documents/foo-pad/a", ".foo-pad/a", ".foo-padrc", ".config/foo-pad.conf"] { put(&h, f); }
+        for (f, s) in [(".config/autostart/any.desktop", &*starts), (".config/autostart/foo-pad.desktop", "[Desktop Entry]\nExec=/usr/bin/other\n"), (".config/autostart/Foo Pad.desktop", "[Desktop Entry]\nExec=/tmp/.mount_FooPadx1y2/foo\n"), (".local/share/applications/mine.desktop", &*starts), (".local/share/applications/foo-pad-tool.desktop", "[Desktop Entry]\nType=Application\nName=Tool\nExec=/usr/bin/true\n")] { text(f, s); }
+        let of = |sure: bool| of_image(&h, &k, &no).into_iter().filter(|l| l.sure == sure).map(|l| l.path.strip_prefix(&h).unwrap().to_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let own = [".cache/foo-pad", ".config/@foo/pad-desktop", ".config/Foo Pad", ".config/autostart/Foo Pad.desktop", ".config/autostart/any.desktop", ".config/foo-pad.conf", ".foo-pad", ".foo-padrc", ".local/share/applications/mine.desktop", ".local/share/org.foo.foo-pad"];
+        assert_eq!(of(true), own);
+        assert_eq!(of(false), [".config/foo-pad-updater", "AppImages/Foo-Pad.AppImage.home"]);
+        assert!(k.menu().is_file() && of_image(&h, &k, &no).iter().all(|l| l.size > 0));
+        // Something else goes by that name as well: something to run, in the menu, or another AppImage. What's surely its own is still found.
+        let named = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let surely = named(&[".config/autostart/any.desktop", ".local/share/applications/mine.desktop"]);
+        for (f, s) in [("path/foo-pad", ""), (".local/bin/foo-pad", ""), ("system/applications/other.desktop", "[Desktop Entry]\nName=Foo Pad\nExec=/usr/bin/true\n"), ("system/applications/foo-pad.desktop", "")] {
+            text(f, s);
+            let v = of(true);
+            assert!(surely.iter().all(|p| v.contains(p)) && !v.iter().any(|p| [".config/@foo/pad-desktop", ".config/Foo Pad", ".cache/foo-pad", ".foo-pad", ".foo-padrc", ".config/foo-pad.conf"].contains(&p.as_str())), "{f} {v:?}");
+            assert!(of(false).contains(&".config/@foo/pad-desktop".to_owned()), "{f}");
+            std::fs::remove_file(h.join(f)).unwrap();
+        }
+        // What's only told of it isn't its own, and what runs something else isn't even shown.
+        for (n, e) in [("save", "/h/save --but FILE"), ("sync", "sh -c \"/h/sync; FILE\""), ("sum", "/h/check FILE.sum")] { text(&format!(".config/autostart/{n}.desktop"), &format!("[Desktop Entry]\nName=x\nExec={}\n", e.replace("FILE", &app.display().to_string()))); }
+        assert_eq!((of(true), of(false)), (named(&own), named(&[".config/autostart/save.desktop", ".config/foo-pad-updater", "AppImages/Foo-Pad.AppImage.home"])));
+        // A link to the file itself is nobody else.
+        std::os::unix::fs::symlink(&app, h.join(".local/bin/foo-pad")).unwrap();
+        assert_eq!(of(true), own);
+        let other = home::tests::install("2.0", "Foo Pad Next", "X-Settings=@foo/pad-desktop\n");
+        assert!(!of(true).contains(&own[1].to_owned()));
+        home::remove(&other, &no).unwrap();
+        // Another edition has its own, and the usual one may be there as well.
+        let beta = home::tests::install("1.0", "Bar Pad Beta", "");
+        for f in [".config/Bar Pad/a", ".config/Bar Pad Beta/a"] { put(&h, f); }
+        assert_eq!(of_image(&h, &beta, &no).into_iter().map(|l| (l.path.strip_prefix(&h).unwrap().to_str().unwrap().to_owned(), l.sure)).collect::<Vec<_>>(), [(".config/Bar Pad Beta".to_owned(), true), (".config/Bar Pad".into(), false)]);
+        home::remove(&beta, &no).unwrap();
+        // While it's installed, a package that's called like it leaves its folders alone.
+        assert!(images().contains("foo-pad"));
+        assert!(!find(&h, &named_(&["foo-pad"]), &images(), &no).iter().any(|l| l.sure));
+        // Without its file there's only what we know of it.
+        std::fs::rename(&app, h.join("away")).unwrap();
+        assert!(of(true).is_empty() && of(false).contains(&own[2].to_owned()));
+        std::fs::rename(h.join("away"), &app).unwrap();
+        // What's beside it only goes as something of it, and nothing else there does.
+        let b = h.join("AppImages/Foo-Pad.AppImage.home");
+        assert_eq!(away(&h, &[h.join("AppImages/Foo-Pad.AppImage.config"), h.join("Documents/foo-pad")], Some(&app), &|_| {}), 1);
+        std::fs::create_dir_all(h.join("Documents/foo-pad")).unwrap();
+        std::os::unix::fs::symlink(h.join("Documents"), h.join("AppImages/X.AppImage.home")).unwrap();
+        assert!(!home::is_beside(&h.join("AppImages/X.AppImage"), &h.join("AppImages/X.AppImage.home")));
+        assert_eq!(away(&h, std::slice::from_ref(&b), Some(&app), &|_| {}), 0);
+        assert!(!b.exists() && h.join(".local/share/Trash/files/Foo-Pad.AppImage.home/a").exists());
+    }
+    fn named_(v: &[&str]) -> Names { named(v) }
+    #[test]
+    fn what_electron_may_call_a_folder() {
+        for (s, want) in [("Foo", Some((None, "Foo"))), ("@a/b c", Some((Some("@a"), "b c"))), ("a/b", None), ("@a/b/c", None), ("..", None), ("@../x", None), ("@a/..", None), ("@/x", None), ("@a/", None), ("", None), (".ssh", None), ("a\nb", None), ("@a/.", None)] { assert_eq!(folder(s), want, "{s:?}"); }
     }
     /// The test itself once more, where one folder is another one and one is on another disk.
     #[test]
@@ -244,7 +379,7 @@ mod tests {
         assert_eq!(v.iter().map(|l| l.path.strip_prefix(&h).unwrap().to_str().unwrap()).collect::<Vec<_>>(), [".config/steam"]);
         assert!(of_flat(&h, "com.valvesoftware.Steam", &no).is_empty());
         // Those that were chosen before that was mounted.
-        assert_eq!(away(&h, &[h.join(".local/share/Steam"), h.join(".cache/steam"), h.join(".steam"), h.join(".var/app/com.valvesoftware.Steam")], &|_| {}), 4);
+        assert_eq!(away(&h, &[h.join(".local/share/Steam"), h.join(".cache/steam"), h.join(".steam"), h.join(".var/app/com.valvesoftware.Steam")], None, &|_| {}), 4);
         // One that nobody lists, as btrfs has them, is seen by its number.
         assert!(!is_whole(&h.join(".cache/steam"), &[], &no) && is_whole(&h.join(".config/steam"), &[], &no));
     }

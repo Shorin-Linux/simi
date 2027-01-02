@@ -12,6 +12,7 @@ use qingqi::process::Progress;
 use super::jobs::{self, News, Work};
 use super::file::File;
 use super::left::{self, Left};
+use super::own::IMAGE;
 use super::prefs::Review;
 use super::recipe::{self, Known, Make, Recipe, Wish, is_same};
 use super::review::{self, Level, Verdict};
@@ -22,6 +23,7 @@ use super::viewer::{self, Reading};
 use super::work::Ask;
 use crate::aur::Odd;
 use crate::check::Item;
+use crate::home;
 use crate::install::{Doing, End, Log, MANY, Shown, Why};
 use crate::pacman::{self, Trouble};
 use crate::spare::{self, Spare};
@@ -145,10 +147,10 @@ impl Found {
 }
 /// Several that are to be removed, and take others along.
 #[derive(Default)]
-pub struct Many { /** Their jobs, in the order they have to go in. */ tasks: Vec<u64>, may: Vec<Item>, pub along: Vec<String>, /** Those of flatpak, each with its name there and whether it's only this user's. */ flats: Vec<(u64, String, bool)>, /** What nobody needs any more after all of those. */ pub spare: Option<(Spare, bool)> }
+pub struct Many { /** Their jobs, in the order they have to go in. */ tasks: Vec<u64>, may: Vec<Item>, pub along: Vec<String>, /** Those of flatpak, each with its name there and whether it's only this user's. */ flats: Vec<(u64, String, bool)>, /** What nobody needs any more after all of those. */ pub spare: Option<(Spare, bool)>, /** AppImages, which only go along with the others. */ images: Vec<(u64, String)> }
 impl Many {
-    pub fn count(&self) -> usize { self.tasks.len() + self.flats.len() }
-    fn has(&self, id: u64) -> bool { self.tasks.contains(&id) || self.flats.iter().any(|f| f.0 == id) }
+    pub fn count(&self) -> usize { self.tasks.len() + self.flats.len() + self.images.len() }
+    fn has(&self, id: u64) -> bool { self.tasks.contains(&id) || self.flats.iter().any(|f| f.0 == id) || self.images.iter().any(|f| f.0 == id) }
 }
 
 /// What somebody else has found out for a job.
@@ -341,7 +343,7 @@ impl Manager {
     /// How long the question still waits before it's there.
     pub fn holds(&self) -> Option<Duration> { self.leaving.as_ref().filter(|l| l.found.is_none()).and_then(|l| HOLD.checked_sub(l.since.elapsed())).filter(|d| !d.is_zero()) }
     /// The question that's asked just now, once it says all that goes.
-    pub fn question(&self) -> Option<u64> { match self.dialog? { Dialog::Leave => self.leaving.as_ref().filter(|l| l.found.is_some()).map(|l| l.id), Dialog::Many => self.many.first().and_then(|m| m.tasks.first().copied().or(m.flats.first().map(|f| f.0))), _ => None } }
+    pub fn question(&self) -> Option<u64> { match self.dialog? { Dialog::Leave => self.leaving.as_ref().filter(|l| l.found.is_some()).map(|l| l.id), Dialog::Many => self.many.first().and_then(|m| m.tasks.first().copied().or(m.flats.first().map(|f| f.0)).or(m.images.first().map(|f| f.0))), _ => None } }
     /// It isn't asked any more whether that one goes.
     pub fn stay(&mut self) { self.leaving = None; self.dialog.take_if(|d| *d == Dialog::Leave); }
     pub fn tick(&mut self, n: usize) { if let Some(l) = self.leaving.as_mut().and_then(|l| l.found.as_mut()?.left.get_mut(n)) { l.1 ^= true; } }
@@ -357,41 +359,43 @@ impl Manager {
         let title = i.map_or_else(|| name.1.clone(), |i| self.stock.title(i).to_owned());
         let user = i.and_then(|i| self.stock.has(i)).is_some_and(|o| o.user);
         let Some(id) = self.note(name.clone(), title, What::Remove, Again::Listed) else { return };
-        self.queue(id, if name.0 { Work::Out { id: name.1, user, left, spare: spare.agreed(user) } } else { Work::Drop { name: name.1, may, left } }, false);
+        self.queue(id, if name.0 { Work::Out { id: name.1, user, left, spare: spare.agreed(user) } } else if let Some(i) = image(&name) { Work::Away { id: i.into(), left } } else { Work::Drop { name: name.1, may, left } }, false);
     }
     /// Several at once, without asking for each. Only if they take others along that's said first.
     fn remove_many(&mut self, v: Vec<u32>) {
-        let (mut tasks, mut flats) = (vec![], vec![]);
+        let (mut tasks, mut flats, mut images) = (vec![], vec![], vec![]);
         for i in v {
             let (name, title, user) = (self.name_of(i), self.stock.title(i).to_owned(), self.stock.has(i).is_some_and(|o| o.user));
             let Some(id) = self.note(name.clone(), title, What::Remove, Again::Listed) else { continue };
-            if name.0 { flats.push((id, name.1, user)); } else { tasks.push((id, name.1)); }
+            if name.0 { flats.push((id, name.1, user)); } else if let Some(i) = image(&name) { images.push((id, i.to_owned())); } else { tasks.push((id, name.1)); }
         }
         // None of them goes before it's known whether there's something to ask.
-        if !(tasks.is_empty() && flats.is_empty()) { self.look_many(tasks, flats); }
+        if !(tasks.is_empty() && flats.is_empty()) { self.look_many(tasks, flats, images); } else { self.go_all(Many { images, ..Default::default() }); }
     }
-    fn look_many(&self, tasks: Vec<(u64, String)>, flats: Vec<(u64, String, bool)>) { let gone = self.going(); self.look(move || {
+    fn look_many(&self, tasks: Vec<(u64, String)>, flats: Vec<(u64, String, bool)>, images: Vec<(u64, String)>) { let gone = self.going(); self.look(move || {
         let names: Vec<_> = flats.iter().map(|f| (f.1.clone(), f.2)).collect();
         let ((to, from), end) = (channel(), Instant::now() + LATE);
         std::thread::spawn(move || spare::without(&names, &gone, &|s| { to.send(s).ok(); }));
         let (m, bad) = many(tasks);
         // The others don't wait for a flatpak that says nothing.
         let free = soon(&from, end).flatten();
-        Looked::Many(Many { flats, spare: free.map(|s| (s, true)), ..m }, bad)
+        Looked::Many(Many { flats, images, spare: free.map(|s| (s, true)), ..m }, bad)
     }); }
     /// Without those that were taken back meanwhile. None if nothing is left, or if it has to be found out once more what goes: that was for all of them together.
     fn still(&self, m: Many) -> Option<Many> {
         let name = |id: &u64| self.tasks.iter().find(|t| t.id == *id).map(|t| (*id, t.name.1.clone()));
         let (tasks, flats): (Vec<_>, Vec<_>) = (m.tasks.iter().filter_map(name).collect(), m.flats.iter().filter(|f| name(&f.0).is_some()).cloned().collect());
-        if tasks.len() < m.tasks.len() && !tasks.is_empty() || flats.len() < m.flats.len() && !flats.is_empty() && m.spare.is_some() { self.look_many(tasks, flats); return None; }
+        let images: Vec<_> = m.images.iter().filter(|f| name(&f.0).is_some()).cloned().collect();
+        if tasks.len() < m.tasks.len() && !tasks.is_empty() || flats.len() < m.flats.len() && !flats.is_empty() && m.spare.is_some() { self.look_many(tasks, flats, images); return None; }
         let spare = m.spare.filter(|_| !flats.is_empty());
-        Some(Many { flats, spare, ..m }).filter(|m| !tasks.is_empty() || !m.flats.is_empty())
+        Some(Many { flats, spare, images, ..m }).filter(|m| !tasks.is_empty() || !m.flats.is_empty() || !m.images.is_empty())
     }
     fn go_all(&mut self, m: Many) {
         for id in m.tasks { if let Some(n) = self.task_mut(id).map(|t| t.name.1.clone()) { self.queue(id, Work::Drop { name: n, may: m.may.clone(), left: vec![] }, false); } }
         // Each may take all of it along. It's the last one that leaves nobody who needs it.
         let spare = m.spare.map_or(Runs::None, |(s, on)| Runs::Free(s, on));
         for (t, id, user) in m.flats { self.queue(t, Work::Out { id, user, left: vec![], spare: spare.agreed(user) }, false); }
+        for (t, id) in m.images { self.queue(t, Work::Away { id, left: vec![] }, false); }
     }
     pub fn all_gone(&mut self) {
         if self.many.is_empty() || self.dialog.take_if(|d| *d == Dialog::Many).is_none() { return; }
@@ -549,6 +553,7 @@ impl Manager {
                 if !matches!(&t.at, At::Run(o) if crate::app::same(o, &d)) { t.since = Instant::now(); }
                 (t.at, t.part, t.free) = (At::Run(d), t.part.max(p), free);
             }
+            News::Named(i) => { let n = (false, format!("{IMAGE}{i}")); t.name.clone_from(&n); self.tasks.retain(|t| t.id == id || t.name != n || t.is_on()); }
             // The list has to know as well before it's over. Otherwise it would be installed and not installed for a moment.
             News::Over(Ok(say)) => { (t.at, t.part, t.free) = (At::Done(say), 1.0, false); self.ask(Ask::Over); }
             News::Over(Err(End::Back)) => self.drop_task(id),
@@ -660,18 +665,28 @@ pub fn may_go(p: &pacman::Plan, names: &[&str], l: &[pacman::Local]) -> Result<V
 
 fn found(n: &Name, no: &AtomicBool, spare: Runs) -> Found {
     let home = qingqi::home();
+    if let Some(i) = image(n) {
+        let k = home::get(i);
+        // It says so before anything is asked, as nothing could go then.
+        if k.as_ref().is_some_and(|k| home::is_running(&k.file())) { return Found { plan: Err(Why::Say(crate::stage::reason(home::No::Running))), left: vec![], spare: Runs::None }; }
+        return Found { plan: Ok(vec![]), left: k.map_or(vec![], |k| left::of_image(&home, &k, no)).into_iter().map(|l| { let on = l.sure; (l, on) }).collect(), spare: Runs::None };
+    }
     if n.0 { return Found { plan: Ok(vec![]), left: left::of_flat(&home, &n.1, no).into_iter().map(|l| (l, true)).collect(), spare }; }
     let plan = pacman::removal(std::slice::from_ref(&n.1)).map_err(jobs::stays);
     let left = match &plan {
         Ok(p) => {
             let l = pacman::locals();
             let own = l.iter().find(|l| l.name == n.1).map(left::names).unwrap_or_default();
-            left::find(&home, &own, &left::others(&l, &p.iter().map(|i| i.name.clone()).collect::<Vec<_>>()), no).into_iter().map(|l| { let on = l.sure; (l, on) }).collect()
+            let mut others = left::others(&l, &p.iter().map(|i| i.name.clone()).collect::<Vec<_>>());
+            others.extend(left::images());
+            left::find(&home, &own, &others, no).into_iter().map(|l| { let on = l.sure; (l, on) }).collect()
         }
         Err(_) => vec![],
     };
     Found { plan, left, spare }
 }
+/// Which AppImage that is, if it's one.
+fn image(n: &Name) -> Option<&str> { n.1.strip_prefix(IMAGE).filter(|_| !n.0) }
 /// Which of them can go, in which order, and what goes along.
 fn many(v: Vec<(u64, String)>) -> (Many, Vec<(u64, Why)>) {
     if v.is_empty() { return Default::default(); }
@@ -779,6 +794,59 @@ pub mod tests {
         let id = s.task(3).filter(|t| t.what == What::Renew).unwrap().id;
         s.looked(Looked::Make(id, Ok((make("delta-bin", &[("delta-bin", Known::Unsafe(8, "y".into()))]), vec![]))));
         assert!(matches!(&s.task(3).unwrap().at, At::Decide(d) if !d.is_calm()));
+    }
+    fn with_images() -> Manager { let mut s = manager(View::List); s.take(Msg::News(work::News::Stock(Box::new(super::super::stock::tests::with_images()), true))); s.go(Tab::Has); s.settle(); s }
+    /// One is asked about with what it leaves, and several go right away, unless others have something to ask.
+    #[test]
+    fn appimages_go_like_all_others() {
+        let mut s = with_images();
+        let (a, z, p) = (s.stock.find(false, "/alpha").unwrap(), s.stock.find(false, "/zed").unwrap(), s.stock.find(false, "alpha").unwrap());
+        s.pick(a, a);
+        s.leave(a);
+        let id = s.leaving.as_ref().unwrap().id;
+        s.looked(Looked::Leave(id, Found { plan: Ok(vec![]), left: vec![(Left { path: "/h/.config/alpha".into(), size: 1, sure: true }, true)], spare: Runs::None }));
+        assert!(s.dialog == Some(Dialog::Leave) && s.question() == Some(id));
+        s.gone();
+        // The package of that name has nothing to do with it.
+        assert!(s.task(a).is_some_and(|t| t.at == At::Wait && t.what == What::Remove) && s.task(p).is_none());
+        let mut s = with_images();
+        s.start(Job::Remove(vec![a, z]));
+        assert!(s.dialog.is_none() && s.tasks.iter().all(|t| t.at == At::Wait) && s.tasks.len() == 2);
+        let mut s = with_images();
+        s.start(Job::Remove(vec![p, z]));
+        let ids: Vec<u64> = s.tasks.iter().map(|t| t.id).collect();
+        assert!(s.tasks.iter().all(|t| t.at == At::Look));
+        let m = || Many { tasks: vec![ids[0]], along: vec!["lib".into()], images: vec![(ids[1], "zed".into())], ..Default::default() };
+        s.looked(Looked::Many(m(), vec![]));
+        s.ask_next();
+        assert!(s.dialog == Some(Dialog::Many) && s.many[0].count() == 2);
+        s.close();
+        assert!(s.tasks.is_empty());
+    }
+    /// What's installed has another name than its file, and the list goes to it.
+    #[test]
+    fn one_that_was_installed_is_shown() {
+        let mut s = with_images();
+        let id = s.note((false, "/home/x/Down.AppImage".into()), "Zed".into(), What::Install, Again::File("/home/x/Down.AppImage".into())).unwrap();
+        s.loose = Some(id);
+        s.job_news(id, News::Named("zed".into()));
+        over(&mut s, id, Ok(None));
+        s.settle_tasks();
+        s.settle();
+        assert_eq!((s.now().map(|i| s.stock.name(i)), s.loose, s.over[0].name.1.as_str()), (Some("/zed"), None, "/zed"));
+    }
+    /// What was asked for outside is asked about as soon as there's a list, once.
+    #[test]
+    fn asked_about_from_outside() {
+        let mut s = manager(View::Cards);
+        s.first = Some("zed".into());
+        let new = || Msg::News(work::News::Stock(Box::new(super::super::stock::tests::with_images()), false));
+        s.take(new());
+        s.settle();
+        assert!(s.tab == Tab::Has && s.dialog == Some(Dialog::Leave) && s.leaving.as_ref().unwrap().name == (false, "/zed".into()) && s.now().map(|i| s.stock.name(i)) == Some("/zed"));
+        s.close();
+        s.take(new());
+        assert!(s.dialog.is_none());
     }
     #[test]
     fn what_shows_once_it_is_built_is_asked_about() {
@@ -1012,7 +1080,7 @@ pub mod tests {
             // One of flatpak needs nothing to be found out, but waits for the answer like the others.
             assert_eq!(s.tasks[2].at, At::Look);
             let go = if bad { vec![ids[1]] } else { ids[..2].to_vec() };
-            s.looked(Looked::Many(Many { tasks: go, may: vec![], along: along.iter().map(|n| (*n).to_owned()).collect(), flats: vec![(ids[2], "org.g.Gamma".into(), true)], spare: None }, if bad { vec![(ids[0], Why::Say("no".into()))] } else { vec![] }));
+            s.looked(Looked::Many(Many { tasks: go, may: vec![], along: along.iter().map(|n| (*n).to_owned()).collect(), flats: vec![(ids[2], "org.g.Gamma".into(), true)], ..Default::default() }, if bad { vec![(ids[0], Why::Say("no".into()))] } else { vec![] }));
             s.ask_next();
             (s.dialog, s.tasks.iter().map(|t| t.phase(true)).collect::<Vec<_>>())
         };

@@ -181,7 +181,7 @@ pub fn find(s: &Shelf, words: &[String], together: bool, wanted: impl Fn(u32) ->
 }
 
 /// What a package is called in the list.
-pub fn shown(s: &Shelf, i: u32) -> &str { if s.kind(i) == Kind::Flat { s.title(i) } else { s.name(i) } }
+pub fn shown(s: &Shelf, i: u32) -> &str { if matches!(s.kind(i), Kind::Flat | Kind::Image) { s.title(i) } else { s.name(i) } }
 
 /// Which characters of a name are what's typed.
 pub fn marks(name: &str, words: &[String]) -> Vec<bool> {

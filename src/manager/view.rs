@@ -295,7 +295,7 @@ fn card(s: &Manager, l: &Tone, i: u32) -> El {
     let job = s.task(c);
     let (say, ink) = match job { Some(t) => (t.phase(true), if t.is_on() { l.mute } else { l.red }), None => (say, ink) };
     let on = job.filter(|t| t.is_on());
-    let b = if on.is_some() || bad.is_some() { None } else if step.is_some() { s.can_renew(c).then_some((tr("Update", "更新"), Kindly::Card, Act::Renew(c))) } else if has.is_none() { Some((tr("Install", "安装"), Kindly::Card, Act::Get(c))) } else { has.and_then(|o| o.entry.as_ref()).map(|_| (tr("Open", "打开"), Kindly::Quiet, Act::Open(c))) };
+    let b = if on.is_some() || bad.is_some() { None } else if step.is_some() { s.can_renew(c).then_some((tr("Update", "更新"), Kindly::Card, Act::Renew(c))) } else if has.is_none() { Some((tr("Install", "安装"), Kindly::Card, Act::Get(c))) } else { has.filter(|o| o.can_start()).map(|_| (tr("Open", "打开"), Kindly::Quiet, Act::Open(c))) };
     let e = row().key(&*key).label(title).pl(12.0).pr(10.0).gap(12.0).center_y().radius(12.0).fill(if s.at == Some(i) { l.pick } else { l.card }).on_press(Act::Item(i))
         .child(on.map_or_else(|| face(s, l, c, 40.0, 1.1), |t| super::pages::busy(s, l, Some(c), 40.0, 1.1, 5.0, t.part)))
         .child(col().grow(1.0).gap(1.0).child(t(title, l.ink).bold().line(20.0).cut(Cut::End)).child(small(say, ink).line(18.0).cut(Cut::End)))
@@ -307,7 +307,7 @@ fn card(s: &Manager, l: &Tone, i: u32) -> El {
 fn line(s: &Manager, p: &mut Painter, k: f32, l: &Tone, i: u32, low: bool, from: f32) -> El {
     let (key, own) = (format!("item-{i}"), format!("mark-{i}"));
     let (name, has, on) = (s.stock.plain(i), s.stock.has(i).is_some(), s.chosen.contains(&i));
-    let hue = match s.stock.kind(i) { Kind::Repo => l.repo, Kind::Aur => l.aur, Kind::Flat => l.flat };
+    let hue = match s.stock.kind(i) { Kind::Repo => l.repo, Kind::Aur => l.aur, Kind::Flat => l.flat, Kind::Image => l.image };
     let (say, ink) = if let Some(n) = s.danger(i) { (trf!("Danger level {n}", "危险等级 {n}"), l.red) } else if let Some(v) = s.step(i).or_else(|| s.value(i)) { (v, l.mute) } else if s.is_unseen(i) && !has { (tr("Not reviewed", "未审查").into(), l.amber) } else { (s.stock.version(i).into(), l.mute) };
     let job = s.task(i);
     let (say, ink) = match job { Some(t) => (t.phase(true), if t.is_on() { l.mute } else { l.red }), None => (say, ink) };
@@ -392,7 +392,7 @@ fn inline(e: El, high: f32, out: f32) -> El { el().grow(1.0).h(LINE).child(e.pin
 /// What it's called, with its icon and version.
 pub fn title(s: &Manager, l: &Tone, i: u32) -> El {
     let (k, title) = (&s.stock, s.stock.title(i));
-    let sub = [Some(k.name(i)).filter(|n| *n != title), Some(k.version(i)).filter(|v| !v.is_empty())].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let sub = [Some(k.name(i)).filter(|n| *n != title && k.file(i).is_none()), Some(k.version(i)).filter(|v| !v.is_empty())].into_iter().flatten().collect::<Vec<_>>().join(" ");
     row().w_full().gap(14.0).center_y().child(face(s, l, i, 56.0, 1.1)).child(col().grow(1.0).child(text(title, HEAD, l.ink).bold().line(21.6).cut(Cut::Wrap(4)).w_full()).child(small(sub, l.mute).line(LINE).cut(Cut::Wrap(4)).w_full()))
 }
 /// How dangerous something is, and why.
@@ -418,7 +418,7 @@ fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
     let (Some(at), Some(i)) = (s.at, s.now()) else { return el().key("side") };
     let (k_, list) = (&s.stock, s.prefs.view == View::List);
     let (has, bad, kind) = (k_.has(i), s.danger(i), k_.kind(i));
-    let words = if let Some(n) = bad { danger(l, n, k_.why(i)) } else {
+    let words = if let Some(n) = bad { danger(l, n, k_.why(i)) } else if has.is_some_and(|o| o.lost) { t(tr("The file is no longer where it was installed. Uninstalling removes what's left of it.", "程序文件已不在安装位置，卸载可以清除剩下的内容。"), l.amber).line(LINE).cut(Cut::Wrap(40)).w_full() } else {
         let (about, own) = (k_.about(i), k_.own_words(i));
         col().w_full().child(t(about, l.ink).line(LINE).cut(Cut::Wrap(40)).w_full()).children((list && !own.is_empty() && own != about).then(|| t(own, l.mute).line(LINE).cut(Cut::Wrap(40)).w_full()))
     };
@@ -430,6 +430,7 @@ fn details(s: &Manager, p: &mut Painter, k: f32, l: &Tone, r: Rect) -> El {
     } else { row().grow(1.0).child(el().grow(1.0)).child(t(from, l.ink).line(LINE).key(format!("from-{at}")).hint(about)) }));
     let mut add = |n: &'static str, x: String| if !x.is_empty() { v.push((n, said(x, l.ink))); };
     if k_.size(i) > 0 { add(tr("Installed size", "占用空间"), super::state::size(k_.size(i))); }
+    if let Some(f) = k_.file(i) { add(tr("Location", "位置"), crate::home::tilde(f)); }
     if has.is_none() && k_.rec(i).load > 0 { add(tr("Download size", "下载"), super::state::size(k_.rec(i).load)); }
     if kind == Kind::Aur && has.is_none() {
         if bad.is_none() { v.push((SAFE.get(), if s.is_unseen(i) { said(tr("Not reviewed", "未审查"), l.amber) } else { said(tr("Reviewed by VAUR", "VAUR 已审查"), l.ink) })); }
@@ -472,17 +473,39 @@ fn dialog(s: &Manager, p: &mut Painter, k: f32, l: &Tone, d: Dialog, size: (f32,
 const FILL: f32 = 220.0;
 /// What can be set: all of it, or only who's to look at recipes.
 fn sets(s: &Manager, l: &Tone, all: bool) -> El {
-    let choice = |key: &str, now: &'static str, act: Act| {
+    let choice = |key: &str, now: &str, act: Act| {
         let hot = s.ui.is_hot(key);
         row().key(key).label(now).h(32.0).pl(10.0).pr(8.0).gap(4.0).radius(10.0).center_y().fill(if hot { l.full } else { l.fill }).on_press(act).child(t(now, l.ink)).child(sign(s, Sign::Below, 14.0, l.ink))
     };
     let write = |n: Line, e: &TextEdit| row().w(FILL).h(32.0).px(10.0).radius(10.0).center_y().fill(l.full).child(field(e, "", TEXT, l.ink, l.mute, l.select).key(n.key()).label(n.title()).grow(1.0).on_press(Act::Line(n)));
     let first = all.then(|| (tr("AUR source", "AUR 来源"), choice("aurs", s.prefs.aur.title(), Act::Aurs)));
-    let lines = Line::of(s.prefs.ai).iter().filter_map(|n| Some((n.title(), write(*n, s.setup.as_ref()?.line(*n)))));
-    facts(l, vec![]).children(first.into_iter().chain([(tr("AI review", "AI 审查"), choice("reviews", s.prefs.ai.unwrap_or_default().title(), Act::Reviews))]).chain(lines).enumerate().map(|(n, (name, e))| {
-        let one = row().w_full().h(46.0).gap(14.0).center_y().child(t(name, l.ink).grow(1.0)).child(e);
+    let lines = Line::of(s.prefs.ai).iter().filter_map(|n| Some((n.title(), write(*n, s.setup.as_ref()?.line(*n)), None)));
+    let place = all.then(|| (tr("AppImage location", "AppImage 位置"), choice("places", &brief(&crate::home::tilde(&crate::home::place_of(&s.prefs.images))), Act::Places), placed(s, l)));
+    facts(l, vec![]).children(first.into_iter().map(|(n, e)| (n, e, None)).chain(place).chain([(tr("AI review", "AI 审查"), choice("reviews", s.prefs.ai.unwrap_or_default().title(), Act::Reviews), None)]).chain(lines).enumerate().map(|(n, (name, e, note))| {
+        let one = col().w_full().child(row().w_full().h(46.0).gap(14.0).center_y().child(t(name, l.ink).grow(1.0)).child(e)).children(note.map(|n| col().w_full().pb(12.0).child(n.line(18.0).cut(Cut::Wrap(4)).w_full())));
         if n == 0 { one } else { one.child(el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(1.0).fill(l.line)) }
     }))
+}
+/// A path where there isn't much room: if it's long, only where it ends.
+fn brief(p: &str) -> String {
+    const MOST: usize = 24;
+    let n = p.chars().count();
+    if n <= MOST { return p.into(); }
+    let end: String = p.chars().skip(n - MOST).collect();
+    // Only whole names, if the last one isn't too long itself.
+    format!("…{}", end.find('/').map_or(&*end, |i| &end[i..]))
+}
+/// What there is to say about the folder for AppImages.
+fn placed(s: &Manager, l: &Tone) -> Option<El> {
+    use super::state::Placed;
+    use crate::home::Odd;
+    let why = |o: Odd| match o { Odd::Gone => tr("the folder doesn't exist", "文件夹不存在"), Odd::File => tr("it isn't a folder", "它不是文件夹"), Odd::Shut => tr("no permission to write there", "没有写入权限"), Odd::Still => tr("files there can't be run", "其中的文件不能运行"), Odd::Fleeting => tr("files there get cleaned up", "其中的文件会被清理"), Odd::Name => tr("its name has unsupported characters", "名称中有不支持的字符") };
+    Some(match &s.place {
+        Placed::Not(p, o) => { let (p, o) = (crate::home::tilde(p), why(*o)); let p: String = p.chars().map(|c| if crate::formats::is_unseen(c) { '\u{fffd}' } else { c }).collect(); small(trf!("Can't use {p}: {o}", "无法使用 {p}：{o}"), l.red) }
+        Placed::Now(o) => { let o = why(*o); small(trf!("Can't install there now: {o}", "现在无法安装到这里：{o}"), l.amber) }
+        Placed::Nobody => small(tr("Couldn't open the file chooser", "无法打开文件选择窗口"), l.red),
+        Placed::Fine => if s.has_elsewhere() { small(tr("Installed AppImages stay where they are", "已安装的 AppImage 留在原来的位置"), l.mute) } else { return None },
+    })
 }
 /// What the file is that somebody has chosen, and what there is to do with it.
 fn file(s: &Manager, l: &Tone, c: El) -> El {

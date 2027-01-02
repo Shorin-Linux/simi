@@ -3,6 +3,7 @@
 use qingqi::{lang::tr, trf};
 use qingqi::window::Side;
 
+use crate::home;
 use super::gather::Aur;
 use super::prefs::Review;
 use super::signs::Sign;
@@ -10,7 +11,7 @@ use super::state::Manager;
 use super::stock::{Sort, View};
 
 #[derive(Clone, PartialEq, Debug)]
-pub enum Cmd { File, Refresh, View(View), Side, Sort(Sort), Down, Settings, Open, Renew, Get, Why, /** How far its job is. */ Look, Mark, Copy, Site, Remove, /** Another source of the program that's shown. */ Source(u32), Aur(Aur), Review(Review) }
+pub enum Cmd { File, Refresh, View(View), Side, Sort(Sort), Down, Settings, Open, Renew, Get, Why, /** How far its job is. */ Look, Mark, Copy, Site, Remove, /** Another source of the program that's shown. */ Source(u32), Aur(Aur), Review(Review), /** The folder for AppImages: this one, or one that's still to be chosen. */ Place(std::path::PathBuf), Folder }
 #[derive(Clone, PartialEq, Debug)]
 pub enum Item { Do { label: String, sign: Option<Sign>, /** The key that does the same. */ key: &'static str, /** What there is to say about it. */ about: &'static str, cmd: Cmd }, Sub { label: &'static str, sign: Sign, items: Vec<Item> }, Line }
 
@@ -54,14 +55,17 @@ pub fn program(s: &Manager) -> Vec<Item> {
     let (has, list, bad) = (s.stock.has(i), s.prefs.view == View::List, s.danger(i).is_some());
     let mut v = vec![];
     if s.task(i).is_some_and(super::tasks::Task::is_on) { return vec![item(tr("View progress", "查看进度"), Sign::Info, "", Cmd::Look)]; }
-    if has.is_some_and(|o| o.entry.is_some()) { v.push(item(tr("Open", "打开"), Sign::Open, "", Cmd::Open)); }
+    if has.is_some_and(super::own::Own::can_start) { v.push(item(tr("Open", "打开"), Sign::Open, "", Cmd::Open)); }
     if s.can_renew(i) { v.push(item(tr("Update", "更新"), Sign::Renew, "", Cmd::Renew)); }
     if has.is_none() { v.push(if bad { item(tr("View reason", "查看原因"), Sign::Info, "", Cmd::Why) } else { item(tr("Install", "安装"), Sign::Get, if list { "Enter" } else { "" }, Cmd::Get) }); }
     if list && s.can_mark(at) { v.push(item(if s.chosen.contains(&at) { tr("Deselect", "取消选择") } else { tr("Select", "选择") }, Sign::Mark, "Tab", Cmd::Mark)); }
-    if !v.is_empty() { v.push(Item::Line); }
-    v.push(item(tr("Copy package name", "复制包名"), Sign::Copy, "", Cmd::Copy));
-    if s.site(i).is_some() { v.push(item(tr("Open website", "打开网站"), Sign::Web, "", Cmd::Site)); }
-    if has.is_some() { v.extend([Item::Line, item(tr("Uninstall…", "卸载…"), Sign::Remove, "Delete", Cmd::Remove)]); }
+    // An AppImage has neither.
+    if s.stock.file(i).is_none() {
+        if !v.is_empty() { v.push(Item::Line); }
+        v.push(item(tr("Copy package name", "复制包名"), Sign::Copy, "", Cmd::Copy));
+        if s.site(i).is_some() { v.push(item(tr("Open website", "打开网站"), Sign::Web, "", Cmd::Site)); }
+    }
+    if has.is_some() { if !v.is_empty() { v.push(Item::Line); } v.extend([item(tr("Uninstall…", "卸载…"), Sign::Remove, "Delete", Cmd::Remove)]); }
     v
 }
 
@@ -71,6 +75,14 @@ pub fn sources(s: &Manager) -> Vec<Item> {
     // Two of the AUR's own are told apart by their packages.
     let label = |i: u32| { let n = s.source(i); if all.iter().filter(|o| s.source(**o) == n).count() > 1 { trf!("{n} ({})", "{n}（{}）", s.stock.name(i)) } else { n.to_owned() } };
     all.iter().map(|&i| Item::Do { label: label(i), sign: (Some(i) == now).then_some(Sign::Tick), key: "", about: s.about_source(i), cmd: Cmd::Source(i) }).collect()
+}
+/// The folders that AppImages may go to.
+pub fn places(s: &Manager) -> Vec<Item> {
+    let (now, first) = (home::place_of(&s.prefs.images), home::place_of(""));
+    let mut v = vec![tick(&home::tilde(&first), now == first, "", Cmd::Place(first.clone()))];
+    if now != first { v.push(tick(&home::tilde(&now), true, "", Cmd::Place(now))); }
+    v.extend([Item::Line, item(tr("Choose folder…", "选择文件夹…"), Sign::File, "", Cmd::Folder)]);
+    v
 }
 pub fn aurs(s: &Manager) -> Vec<Item> { Aur::ALL.iter().map(|a| tick(a.title(), s.prefs.aur == *a, "", Cmd::Aur(*a))).collect() }
 pub fn reviews(s: &Manager) -> Vec<Item> { let now = s.prefs.ai.unwrap_or_default(); Review::ALL.iter().filter(|(r, ..)| *r == now || super::ai::is_there(*r)).map(|(r, ..)| tick(r.title(), now == *r, "", Cmd::Review(*r))).collect() }

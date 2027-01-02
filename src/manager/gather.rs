@@ -500,7 +500,7 @@ fn arrange(sources: &[Source], v: &mut [Draft], flat: u32, sites: &[Vec<String>]
     let mut common = vec![];
     for l in groups.values_mut() {
         // What isn't safe comes last. The others are as our list has them, and what isn't in it only comes before Flathub if somebody has looked at it and many know it.
-        l.sort_by_key(|i| { let d = &v[*i as usize]; let k = match sources[d.rec.source as usize].kind { Kind::Repo => 0, Kind::Aur if first(d) => 1, Kind::Flat => 2, Kind::Aur => 3 }; (!matches!(d.rec.mark, 0 | UNSEEN), place.get(i).map_or(usize::MAX, |p| p.1), k, d.rec.mark == UNSEEN, if k % 2 == 1 { u32::MAX - d.rec.votes } else { 0 }, *i) });
+        l.sort_by_key(|i| { let d = &v[*i as usize]; let k = match sources[d.rec.source as usize].kind { Kind::Repo => 0, Kind::Aur if first(d) => 1, Kind::Flat | Kind::Image => 2, Kind::Aur => 3 }; (!matches!(d.rec.mark, 0 | UNSEEN), place.get(i).map_or(usize::MAX, |p| p.1), k, d.rec.mark == UNSEEN, if k % 2 == 1 { u32::MAX - d.rec.votes } else { 0 }, *i) });
         let row = l.iter().find_map(|i| place.get(i)).map(|p| p.0);
         if let Some(n) = row { common.push((n, l[0])); }
         // What one of them knows is true of all. What comes first counts more, and what we say ourselves most.
